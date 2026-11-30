@@ -6,7 +6,7 @@ the preferred choice for cloud and containerized environments.
 It’s highly configurable via plugins and is commonly used in cloud-native environments (like Kubernetes) for centralized
 and structured logging.
 
-For more details, visit https://www.fluentbit.io/
+For more details, visit https://fluentbit.io/
 
 ## About Docker Hardened Images
 
