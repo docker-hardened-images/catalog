@@ -2,7 +2,7 @@
 
 ### Prerequisites
 
-- Kubernetes 1.22+
+- Kubernetes 1.30+
 
 ### Installation steps
 
