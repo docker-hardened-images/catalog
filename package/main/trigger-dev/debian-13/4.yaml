@@ -1,0 +1,282 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-trigger-dev
+variant: runtime
+tags:
+  - 4.8.5
+  - 4.8.5-r0
+  - 4.8.5-debian13
+  - 4.8.5-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-03-04"
+vars:
+  COMMIT_SHA: d412e08a8ab97131816c18a5cdb39bb74ced0eb0
+  COREPACK_VERSION: 0.36.0-0
+  GOLANG_VERSION: 1.26.11-9
+  GOOSE_COMMIT_SHA: ded3331f49ba36e8986082b8b74918571d420d0e
+  GOOSE_VERSION: 3.30.1
+  NODEJS_VERSION: 24.22.3-0
+  PACKAGE_HOME: /usr/lib/trigger-dev
+  PACKAGE_NAME: trigger-dev-4
+  PNPM_VERSION: 10.33.2
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "4.8"
+  SEMVER_MAJOR_VERSION: "4"
+  SEMVER_VERSION: 4.8.5
+  VERSION: 4.8.5
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: trigger-dev
+      work-dir: /triggerdotdev
+      caches:
+        - path: /go/pkg/mod
+        - path: /root/.local/share/pnpm/store
+      contents:
+        repositories:
+          - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+        keyring:
+          - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+        packages:
+          - base-files
+          - bash
+          - build-essential
+          - ca-certificates
+          - coreutils
+          - findutils
+          - g++
+          - gcc
+          - git
+          - golang-1.26=1.26.11-9
+          - golang-1.26-oci-config=1.26.11-9
+          - libc6
+          - libstdc++6
+          - make
+          - mawk
+          - nodejs-24=24.22.3-0
+          - node-corepack=0.36.0-0
+          - patch
+          - python3
+          - sed
+        files:
+          - url: git+https://github.com/pressly/goose.git#v3.30.1
+            checksum: ded3331f49ba36e8986082b8b74918571d420d0e
+            path: /go/src/github.com/pressly/goose
+            spdx:
+              name: goose
+              version: 3.30.1
+              packages:
+                - name: goose
+                  purl: pkg:golang/github.com/pressly/goose/v3@3.30.1
+                  license: MIT
+            uid: 0
+            gid: 0
+          - url: git+https://github.com/triggerdotdev/trigger.dev.git#v4.8.5
+            checksum: d412e08a8ab97131816c18a5cdb39bb74ced0eb0
+            path: /triggerdotdev
+            spdx:
+              name: trigger-dev
+              version: 4.8.5
+              packages:
+                - name: trigger-dev
+                  purl: pkg:dhi/trigger-dev@4.8.5
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          work-dir: /go/src/github.com/pressly/goose
+          with:
+            deps: []
+            download: true
+        - name: build
+          uses: go/build@v1
+          work-dir: /go/src/github.com/pressly/goose
+          with:
+            ldflags: -X main.version=3.30.1 -X main.gitCommit=ded3331f49ba36e8986082b8b74918571d420d0e
+            output: ${target.dir}/usr/bin/goose
+            packages: ./cmd/goose
+        - name: prepare pnpm
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            patch -p1 --forward -d /triggerdotdev < /triggerdotdev/patch/cli-v3-externals-minimatch11.patch
+
+            corepack enable
+            corepack prepare pnpm@10.33.2 --activate
+
+            if [ "$(printf '%s\n%s' "4.8.5" '4.8.999' | sort -V | tail -1)" != '4.8.999' ]; then
+              echo "VERSION 4.8.5 exceeds reviewed baseline 4.8.x — re-validate patch/pnpm-bumps.json before proceeding"
+              exit 1
+            fi
+
+            pnpm install --frozen-lockfile --ignore-scripts
+        - name: bump pnpm dependencies
+          uses: pnpm/bump@v1
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/pnpm-bumps.json
+            override-location: package.json
+            pnpm-root: /triggerdotdev
+        - name: install dependencies
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            pnpm install --frozen-lockfile --ignore-scripts
+            pnpx prisma@6.14.0 generate --schema internal-packages/database/prisma/schema.prisma
+            pnpx prisma@6.14.0 generate --schema internal-packages/run-ops-database/prisma/schema.prisma
+        - name: cli-v3 externals esbuild regression
+          runs: |
+            set -eux -o pipefail
+
+            pnpm --dir packages/cli-v3 exec tsx src/build/forcedExternalResolve.esbuild.test.ts
+        - name: build webapp
+          runs: |
+            set -eux -o pipefail
+
+            # Sentry sourcemap upload no-ops without SENTRY_AUTH_TOKEN; we then
+            # delete the .map files that upstream's upload path would itself
+            # delete after a successful upload.
+            pnpm run build --filter=webapp...
+            rm -rf apps/webapp/build/*.map
+        - name: production dependencies
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            rm -rf node_modules apps/*/node_modules internal-packages/*/node_modules packages/*/node_modules
+            corepack enable
+            corepack prepare pnpm@10.33.2 --activate
+            pnpm install --prod --no-frozen-lockfile
+
+            # Phantom-binary purge — same pattern kyverno-policy-reporter-ui uses
+            # for esbuild. These npm packages ship platform-specific compiled
+            # binaries (Go/Rust) that surface as pkg:golang/* CVEs in the SBOM
+            # even though they're never invoked at runtime:
+            #
+            # - @esbuild/<platform> and esbuild  -> bundled Go binary, build tool only
+            # - @swc/core-<platform>             -> bundled Rust binary, build tool only
+            # - @sentry/cli, @sentry+cli-<arch>  -> bundled Go binary; we no-op the
+            #                                       sourcemap upload (no SENTRY_AUTH_TOKEN)
+            # - @depot/cli's <platform> binaries -> only used by Trigger.dev cloud's
+            #                                       deploy path; the webapp imports
+            #                                       the JS shim but self-hosted
+            #                                       instances never invoke the binary
+            # - @typescript/typescript-<platform> -> native tsc binary (Go-compiled);
+            #                                       build-time only; surfaces as
+            #                                       phantom pkg:golang/stdlib CVEs in SBOM
+            #
+            # Each find matches both the workspace symlink view (e.g.
+            # node_modules/@esbuild/<platform>) AND pnpm's content-addressable
+            # store (e.g. node_modules/.pnpm/@esbuild+<platform>@<ver>) — the
+            # latter is where the actual binary lives in pnpm-installed trees.
+            find node_modules -type d \( -name 'esbuild' -o -name 'esbuild@*' \) -exec rm -rf {} + 2> /dev/null || true
+            find node_modules -type d \( -name '@esbuild' -o -name '@esbuild+*' \) -exec rm -rf {} + 2> /dev/null || true
+            # Remove @swc/core platform binaries (Rust-compiled) but keep
+            # @swc/helpers (pure JS, needed transitively by @react-aria).
+            find node_modules/.pnpm -maxdepth 1 -type d \( -name '@swc+core@*' -o -name '@swc+core-*' \) -exec rm -rf {} + 2> /dev/null || true
+            rm -rf node_modules/@swc/core node_modules/.pnpm/node_modules/@swc/core 2> /dev/null || true
+            find node_modules -type d -name '@next+swc-*' -exec rm -rf {} + 2> /dev/null || true
+            find node_modules -type d \( -name '@sentry+cli*' \) -exec rm -rf {} + 2> /dev/null || true
+            rm -rf node_modules/@sentry/cli 2> /dev/null || true
+            # @depot/cli's <platform> packages ship the Go binary; we also
+            # need to remove bin/depot from the main @depot/cli package
+            # itself (where install.js downloads it post-install). Keep the
+            # JS shim (webapp imports @depot/cli at module init) and
+            # @depot/sdk-node (JS-only — webapp imports it too).
+            find node_modules/.pnpm -maxdepth 1 -type d -name '@depot+cli-*' -exec rm -rf {} + 2> /dev/null || true
+            find node_modules -path '*/@depot/cli/bin/depot' -type f -exec rm -f {} + 2> /dev/null || true
+            find node_modules/.pnpm -maxdepth 1 -type d -name '@typescript+typescript-*' -exec rm -rf {} + 2> /dev/null || true
+        - name: dependencies sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: javascript-package-cataloger
+            prefix: trigger-dev-deps
+            source: /triggerdotdev/node_modules
+        - name: copy app files
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p "${target.dir}/usr/lib/trigger-dev"
+            cp -a node_modules "${target.dir}/usr/lib/trigger-dev/"
+            cp -a apps "${target.dir}/usr/lib/trigger-dev/"
+            cp -a internal-packages "${target.dir}/usr/lib/trigger-dev/"
+            cp -a packages "${target.dir}/usr/lib/trigger-dev/"
+            cp package.json "${target.dir}/usr/lib/trigger-dev/"
+            if [ -d patches ]; then cp -a patches "${target.dir}/usr/lib/trigger-dev/"; fi
+
+            find "${target.dir}/usr/lib/trigger-dev" -type d \( -name e2e -o -name tests -o -name test -o -name __tests__ -o -name fixtures \) -exec rm -rf {} + 2> /dev/null || true
+            find "${target.dir}/usr/lib/trigger-dev" -type f \( -name 'pnpm-lock.yaml' -o -name 'package-lock.json' -o -name 'yarn.lock' \) -delete 2> /dev/null || true
+            find "${target.dir}/usr/lib/trigger-dev/node_modules" \( -type d \( -name test -o -name tests -o -name __tests__ \) -prune -exec rm -rf {} + \)
+            find "${target.dir}/usr/lib/trigger-dev/node_modules" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
+
+            mkdir -p "${target.dir}/usr/lib/trigger-dev/scripts"
+            cp "${source.dir}/entrypoint.sh" "${target.dir}/usr/lib/trigger-dev/scripts/entrypoint.sh"
+            chmod 755 "${target.dir}/usr/lib/trigger-dev/scripts/entrypoint.sh"
+        - name: encode bracket paths for packaging
+          runs: |
+            set -eux -o pipefail
+
+            find "${target.dir}/usr/lib/trigger-dev" -depth -name '*\[*' | while IFS= read -r f; do
+              dir=$(dirname "$f")
+              base=$(basename "$f")
+              safe=$(printf '%s' "$base" | sed 's/\[/__DHI_LB__/g; s/\]/__DHI_RB__/g')
+              mv "$f" "${dir}/${safe}"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - nodejs-24
+              - dash
+              - coreutils
+              - findutils
+              - sed
+              - grep
+              - netcat-openbsd
+            description: Trigger.dev self-hosted webapp
+            files:
+              - usr/lib/trigger-dev
+              - usr/bin/goose
+            formats:
+              - deb
+            license: Apache-2.0
+            name: trigger-dev-4
+            rel: 0
+            url: https://trigger.dev
+            version: 4.8.5
+      paths:
+        - type: file
+          path: ${source.dir}/entrypoint.sh
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/trigger-dev/scripts/entrypoint.sh
+        - type: file
+          path: ${source.dir}/patch/pnpm-bumps.json
+          uid: 0
+          gid: 0
+          source: package/main/trigger-dev/patch/pnpm-bumps.json
+        - type: file
+          path: /triggerdotdev/patch/cli-v3-externals-minimatch11.patch
+          uid: 0
+          gid: 0
+          source: package/main/trigger-dev/patch/cli-v3-externals-minimatch11.patch
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
