@@ -40,6 +40,14 @@ remain proxy-managed.
 The sandbox supplies the isolation for agent tool execution. Launch the kit through Docker Sandboxes and configure extra
 tool or MCP destinations in the runtime network policy as needed.
 
+When SSH agent forwarding is enabled on the host (the default) and the host agent answers when the sandbox is created,
+the sandbox gets that agent at runtime, so SSH and git can authenticate with your keys. Otherwise it runs without one
+until it is recreated, unless a composed kit requires the agent, in which case the sandbox is not created. The grant is
+unrestricted: private keys stay on the host, but any key the agent exposes can sign for anything the sandbox asks.
+Composed with `sbx/git-ssh-sign` or `sbx/github-ssh`, those mixins still set up commit signing and GitHub's host keys,
+but their bounds on the runtime agent no longer apply. `sbx settings set ssh.agentForwardingEnabled false` blocks new
+agent connections in every sandbox.
+
 The agent owns the Codex install. To move to a newer release inside a sandbox, run `codex update`. A new sandbox starts
 from the release this Kit pins.
 
