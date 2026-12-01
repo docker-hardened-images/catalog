@@ -63,6 +63,9 @@ Install the chart with a release name and namespace. You typically install istio
 `global.pilotCertProvider`). Use `pilotCertProvider: istiod` (default; istiod as CA). The legacy `kubernetes` value is
 no longer supported.
 
+Do not set `meshConfig.defaultConfig.image.imageType` or the `sidecar.istio.io/proxyImageType` pod annotation with these
+digest-pinned images; Istio appends the image type after the digest, producing an invalid image reference.
+
 Make sure you use `helm login` to log in before running `helm install`. Optionally, you can also use the `--dry-run`
 flag to test the installation without actually installing anything.
 
