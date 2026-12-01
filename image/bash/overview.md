@@ -5,7 +5,7 @@ Bash is the GNU⁠ Project's Bourne Again SHell, a complete implementation of th
 interactive command line editing, job control on architectures that support it, csh-like features such as history
 substitution and brace expansion, and a slew of other features.
 
-For more details, visit http://www.case.edu/php/chet/bash/bashtop.html.
+For more details, visit https://www.gnu.org/software/bash/
 
 ## About Docker Hardened Images
 
