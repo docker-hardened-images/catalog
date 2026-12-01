@@ -1,0 +1,59 @@
+Subject: Backport upstream 8.17 test timing fixes to 8.16
+Origin: backport, https://github.com/launchdarkly/ld-relay/commit/2ebb357971092aa82e0d617767505ba96fcaa7de
+Description: Test-only. Two racy tests are made tolerant of timing on the 8.16 line: TestOfflineModeSDKKeyCanExpire waits for the deprecated credential to be cleaned up instead of sleeping a fixed interval, and TestStartHTTPServerInsecure / TestStartHTTPServerSecure retry on connection refused for five seconds instead of failing on the first dial. The server code is identical between 8.16.4 and 8.17.8. Nothing here is compiled into the binary.
+Adaptation: none; the hunks apply unchanged to v8.16.4 and the server and test code is identical between v8.16.4 and v8.17.8.
+Forwarded: not-needed (backport of an upstream 8.17 change to test code)
+Drop-When: never: applies only to the 8.16 line, where upstream 8.17 and later carry these tests; the patch is not applied on 8.17 and later
+Base-Tree: git https://github.com/launchdarkly/ld-relay.git ac2839be699e58a04944ea3a1c1594d25a53ffd2
+Verify: cmd `grep -c 'assert.Eventually' relay/filedata_actions_test.go` expect "1"
+
+Target: launchdarkly/ld-relay v8.16.4 (relay/filedata_actions_test.go, internal/application/server_test.go).
+
+---
+diff --git a/internal/application/server_test.go b/internal/application/server_test.go
+--- a/internal/application/server_test.go
++++ b/internal/application/server_test.go
+@@ -53,9 +53,11 @@ func TestStartHTTPServerInsecure(t *testing.T) {
+ 	require.NotNil(t, errCh)
+ 	require.Eventually(t, func() bool {
+ 		resp, err := http.Get(fmt.Sprintf("http://localhost:%d", port))
+-		require.NoError(t, err)
++		if err != nil {
++			return false
++		}
+ 		return resp.StatusCode == http.StatusOK
+-	}, time.Second, time.Millisecond*10)
++	}, 5*time.Second, time.Millisecond*10)
+ 	mockLog.AssertMessageMatch(t, true, ldlog.Info, fmt.Sprintf("listening on port %d", port))
+ 	mockLog.AssertMessageMatch(t, false, ldlog.Info, "TLS enabled")
+ }
+@@ -78,9 +80,11 @@ func TestStartHTTPServerSecure(t *testing.T) {
+ 
+ 		require.Eventually(t, func() bool {
+ 			resp, err := client.Get(fmt.Sprintf("https://127.0.0.1:%d", port))
+-			require.NoError(t, err)
++			if err != nil {
++				return false
++			}
+ 			return resp.StatusCode == http.StatusOK
+-		}, time.Second, time.Millisecond*10)
++		}, 5*time.Second, time.Millisecond*10)
+ 		mockLog.AssertMessageMatch(t, true, ldlog.Info, fmt.Sprintf("listening on port %d", port))
+ 		mockLog.AssertMessageMatch(t, true, ldlog.Info, "TLS enabled for server")
+ 	})
+diff --git a/relay/filedata_actions_test.go b/relay/filedata_actions_test.go
+--- a/relay/filedata_actions_test.go
++++ b/relay/filedata_actions_test.go
+@@ -299,9 +299,10 @@ func TestOfflineModeSDKKeyCanExpire(t *testing.T) {
+ 			assert.ElementsMatch(t, []credential.SDKCredential{update1.Params.SDKKey, update1.Params.EnvID}, env.GetCredentials())
+ 			assert.ElementsMatch(t, []credential.SDKCredential{update1.Params.ExpiringSDKKey.Key}, env.GetDeprecatedCredentials())
+ 
+-			time.Sleep(minimumCleanupInterval)
++			assert.Eventually(t, func() bool {
++				return len(env.GetDeprecatedCredentials()) == 0
++			}, time.Second, 10*time.Millisecond, "deprecated credentials should be cleaned up after expiry")
+ 			assert.ElementsMatch(t, []credential.SDKCredential{update1.Params.SDKKey, update1.Params.EnvID}, env.GetCredentials())
+-			assert.Empty(t, env.GetDeprecatedCredentials())
+ 		}
+ 	})
+ }

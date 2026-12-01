@@ -1,0 +1,328 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-launchdarkly-ld-relay
+variant: runtime
+tags:
+  - 8.23.4-alpine3.24
+  - 8.23.4-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: e1c511ee7e821c7a4a80f2b41b60f4d38cd63b81
+  GO_RELEASE: 1.27.4
+  GOLANG_VERSION: 1.27.4-r1
+  PACKAGE_NAME: launchdarkly-ld-relay-8.23
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "8.23"
+  SEMVER_MAJOR_VERSION: "8"
+  SEMVER_VERSION: 8.23.4
+  VERSION: 8.23.4
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: launchdarkly-ld-relay-8.23
+      work-dir: /go/src/github.com/launchdarkly/ld-relay
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - golang-1.27=1.27.4-r1
+          - golang-1.27-oci-config=1.27.4-r1
+        files:
+          - url: git+https://github.com/launchdarkly/ld-relay.git#v8.23.4
+            checksum: e1c511ee7e821c7a4a80f2b41b60f4d38cd63b81
+            path: /go/src/github.com/launchdarkly/ld-relay
+            spdx:
+              name: ld-relay
+              version: 8.23.4
+              packages:
+                - name: ld-relay
+                  purl: pkg:golang/github.com/launchdarkly/ld-relay/v8@8.23.4
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://www.apache.org/licenses/LICENSE-2.0.txt
+            checksum: sha256:cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+            path: /tmp/lic/LICENSE-2.0.txt
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.4/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /tmp/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.4/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /tmp/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: disable diagnostic and usage events
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/v8-0001-disable-diagnostic-and-usage-events.patch
+        - name: set minimum Go version for security dependencies
+          runs: |
+            set -eux -o pipefail
+
+            current=$(awk '$1 == "go" {print $2; exit}' go.mod)
+            test -n "$current"
+            minimum=$(printf '%s\n' "$current" 1.26.0 | sort -V | tail -n 1)
+            go mod edit -go="$minimum"
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/crypto@v0.59.0
+              - github.com/klauspost/compress@v1.20.3
+              - golang.org/x/net@v0.62.0
+              - google.golang.org/grpc@v1.83.2
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/trace@v1.47.0
+            download: true
+            pin-only: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go test -short -p 1 ./... -count=1 -skip '^TestMetricsAreExportedForEnvironment$'
+        - name: check telemetry patch applied
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/launchdarkly/ld-relay/internal/relayenv/env_context_impl.go
+            test "$(grep -cF 'enableDiagnostics := false' "$src")" = 1
+            test "$(grep -cF 'enableDiagnostics := !offlineMode' "$src")" = 0
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s
+            output: ${target.dir}/usr/bin/ldr
+            packages: .
+        - name: build dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags: []
+            output: ${target.dir}/usr/bin/ldr-dev
+            packages: .
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            work=$(mktemp -d)
+            test -n "$work"
+            for bin in "${target.dir}/usr/bin/ldr" "${target.dir}/usr/bin/ldr-dev"; do
+              test -x "$bin"
+              go version -m "$bin" > "$work/buildinfo"
+              grep -qF "$(printf '\tbuild\tCGO_ENABLED=0')" "$work/buildinfo"
+              awk '$1 == "dep" {print $2, $3}' "$work/buildinfo" | LC_ALL=C sort -u > "$work/deps"
+              grep -qxF 'golang.org/x/net v0.62.0' "$work/deps"
+              grep -qxF 'google.golang.org/grpc v1.83.2' "$work/deps"
+              grep -qxF 'github.com/klauspost/compress v1.20.3' "$work/deps"
+              grep -qxF 'golang.org/x/crypto v0.59.0' "$work/deps"
+              grep -qxF 'go.opentelemetry.io/otel v1.47.0' "$work/deps"
+              grep -qxF 'go.opentelemetry.io/otel/trace v1.47.0' "$work/deps"
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=' "$work/buildinfo"
+              elif grep -q 'GOFIPS140' "$work/buildinfo"; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+            done
+            go version -m "${target.dir}/usr/bin/ldr" | grep -qF "$(printf '\tbuild\t-trimpath=true')"
+        - name: collect and verify dependency licenses
+          runs: |
+            set -eux -o pipefail
+
+            repo=/go/src/github.com/launchdarkly/ld-relay
+            bin="${target.dir}/usr/bin/ldr"
+            lic="${target.dir}/usr/share/licenses/launchdarkly-ld-relay"
+            work=$(mktemp -d)
+            test -n "$work"
+
+            list_files() {
+              find "$1" -maxdepth 1 -type f | while read -r f; do
+                if basename "$f" | grep -qiE "^$2\$"; then
+                  echo "$f"
+                fi
+              done
+            }
+
+            classify() {
+              norm=$(tr '\n\t' '  ' < "$1" | tr -s ' ')
+              test -n "$norm"
+              case "$norm" in
+                *'Apache License'*'Version 2.0, January 2004'*) echo Apache-2.0 ;;
+                *'Licensed under the Apache License, Version 2.0'*) echo Apache-2.0 ;;
+                *'Mozilla Public License Version 2.0'*) echo MPL-2.0 ;;
+                *'Mozilla Public License, version 2.0'*) echo MPL-2.0 ;;
+                *'Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted'*) echo ISC ;;
+                *'Permission is hereby granted, free of charge, to any person obtaining a copy'*) echo MIT ;;
+                *'Altered source versions must be plainly marked'*) echo Zlib ;;
+                *'Redistribution and use in source and binary forms'*)
+                  case "$norm" in
+                    *'endorse'* | *'Neither the name'*) echo BSD-3-Clause ;;
+                    *) echo BSD-2-Clause ;;
+                  esac
+                  ;;
+                *) echo UNKNOWN ;;
+              esac
+            }
+
+            go version -m "$bin" | awk '$1 == "dep" {print $2, $3}' | LC_ALL=C sort -u > "$work/deps"
+            test -s "$work/deps"
+            test "$(go env GOVERSION)" = "go1.27.4"
+            go version "$bin" | grep -qxF "$bin: go1.27.4"
+
+            modcache=$(go env GOMODCACHE)
+            test -n "$modcache"
+            rm -rf "$lic"
+            mkdir -p "$lic/modules"
+            : > "$work/modules.txt"
+
+            while read -r path version; do
+              escaped=$(printf '%s' "$path" | awk '{ out = ""; for (i = 1; i <= length($0); i++) { c = substr($0, i, 1); out = out (c ~ /[A-Z]/ ? "!" tolower(c) : c) }; print out }')
+              dir="$modcache/$escaped@$version"
+              test -d "$dir"
+              dest="$lic/modules/$path@$version"
+              mkdir -p "$dest"
+              list_files "$dir" '(LICEN[CS]E|COPYING|NOTICE|PATENTS|AUTHORS|COPYRIGHT)([._-].*)?' > "$work/files"
+              while read -r f; do
+                install -m 0644 "$f" "$dest/$(basename "$f")"
+              done < "$work/files"
+
+              list_files "$dest" '(LICEN[CS]E|COPYING)([._-].*)?' > "$work/lic-files"
+              : > "$work/classes"
+              while read -r f; do
+                case "$f" in
+                  *.csv) continue ;;
+                esac
+                c=$(classify "$f")
+                if [ "$c" = UNKNOWN ]; then
+                  echo "unreviewed license text: $path $version $(basename "$f")" >&2
+                  exit 1
+                fi
+                echo "$c" >> "$work/classes"
+              done < "$work/lic-files"
+              spdx=$(LC_ALL=C sort -u "$work/classes" | paste -sd, -)
+              names=$(cd "$dest" && ls -1 | LC_ALL=C sort | paste -sd, -)
+              printf '%s %s %s %s\n' "$path" "$version" "$spdx" "$names" >> "$work/modules.txt"
+            done < "$work/deps"
+
+            install -d "$lic/modules/stdlib@go1.27.4"
+            install -m 0644 /tmp/go-license/LICENSE "$lic/modules/stdlib@go1.27.4/LICENSE"
+            install -m 0644 /tmp/go-license/PATENTS "$lic/modules/stdlib@go1.27.4/PATENTS"
+            printf 'stdlib go%s BSD-3-Clause LICENSE,PATENTS\n' "1.27.4" >> "$work/modules.txt"
+            LC_ALL=C sort -o "$work/modules.txt" "$work/modules.txt"
+            install -m 0644 "$work/modules.txt" "$lic/modules.txt"
+            install -m 0644 "$repo/LICENSE.txt" "$lic/LICENSE.txt"
+            grep -qF 'Licensed under the Apache License' "$lic/LICENSE.txt"
+            install -m 0644 /tmp/lic/LICENSE-2.0.txt "$lic/LICENSE-2.0.txt"
+            test "$(sha256sum "$lic/LICENSE-2.0.txt" | cut -d' ' -f1)" = cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+            {
+              printf 'Modified files (Apache-2.0 section 4(b)):\n\n'
+              printf '%s\n' "- internal/relayenv/env_context_impl.go: diagnostic and usage events are disabled (patch v8-0001-disable-diagnostic-and-usage-events.patch)."
+              if [ "8.23" = 8.16 ] || [ "8.23" = 8.17 ] || [ "8.23" = 8.18 ]; then
+                printf '%s\n' "- internal/metrics/stackdriver_test.go: test-only backport (patch v8-0002-stackdriver-test-credentials-for-cloud-auth.patch); not compiled into the binary."
+              fi
+              if [ "8.23" = 8.16 ]; then
+                printf '%s\n' "- relay/filedata_actions_test.go and internal/application/server_test.go: test-only backport (patch v8.16-0003-backport-8.17-test-timing-fixes.patch); not compiled into the binary."
+              fi
+              printf '\nDependency pins (go/bump), each with the advisory it removes:\n\n'
+              printf '%s\n' "- golang.org/x/crypto v0.59.0: GO-2026-5932"
+              printf '%s\n' "- github.com/klauspost/compress v1.20.3: CVE-2026-116591"
+              printf '%s\n' "- golang.org/x/net v0.62.0: CVE-2026-78661, CVE-2026-97045"
+              printf '%s\n' "- google.golang.org/grpc v1.83.2: CVE-2026-84303, CVE-2026-84304, CVE-2026-84445, GHSA-hrxh-6v49-42gf, CVE-2026-33186"
+              printf '%s\n' "- go.opentelemetry.io/otel v1.47.0: CVE-2026-128086"
+              printf '%s\n' "- go.opentelemetry.io/otel/trace v1.47.0: CVE-2026-128085"
+              if [ "8.23" = 8.16 ] || [ "8.23" = 8.17 ] || [ "8.23" = 8.18 ]; then
+                printf '%s\n' "- github.com/prometheus/prometheus v0.311.3: CVE-2026-40179, CVE-2026-42151, CVE-2026-42154, CVE-2026-44903"
+              fi
+            } > "$lic/MODIFICATIONS.txt"
+            printf 'Source: https://github.com/launchdarkly/ld-relay at tag v%s, commit %s.\n' "8.23.4" "e1c511ee7e821c7a4a80f2b41b60f4d38cd63b81" > "$lic/SOURCE.txt"
+            printf 'Every module listed in modules.txt is available unmodified at https://proxy.golang.org/<module>/@v/<version>.zip.\n' >> "$lic/SOURCE.txt"
+
+            rm -rf "${target.dir}/usr/share/licenses-dev/launchdarkly-ld-relay"
+            install -d "${target.dir}/usr/share/licenses-dev"
+            cp -a "$lic" "${target.dir}/usr/share/licenses-dev/launchdarkly-ld-relay"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/ld-relay/.spdx.ld-relay.json
+            install -d "${target.dir}/opt/docker/sbom" "${target.dir}/opt/docker/sbom-dev"
+            cp -a /opt/docker/sbom/ld-relay "${target.dir}/opt/docker/sbom/"
+            cp -a /opt/docker/sbom/ld-relay "${target.dir}/opt/docker/sbom-dev/"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - ca-certificates-bundle
+            deb:
+              depends:
+                - ca-certificates-bundle
+            description: LaunchDarkly Relay Proxy, which proxies LaunchDarkly flag data to SDKs
+            files:
+              - usr/bin/ldr
+              - usr/share/licenses/launchdarkly-ld-relay
+              - opt/docker/sbom/ld-relay
+            license: Apache-2.0
+            name: launchdarkly-ld-relay-8.23
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - ca-certificates-bundle
+                deb:
+                  depends:
+                    - ca-certificates-bundle
+                files:
+                  - path: usr/bin/ldr
+                    source: usr/bin/ldr-dev
+                  - path: usr/share/licenses/launchdarkly-ld-relay
+                    source: usr/share/licenses-dev/launchdarkly-ld-relay
+                  - path: opt/docker/sbom/ld-relay
+                    source: opt/docker/sbom-dev/ld-relay
+                name: launchdarkly-ld-relay-8.23-dev
+            url: https://github.com/launchdarkly/ld-relay
+            version: 8.23.4
+      paths:
+        - type: file
+          path: ${source.dir}/patch/v8-0001-disable-diagnostic-and-usage-events.patch
+          uid: 0
+          gid: 0
+          source: package/main/launchdarkly-ld-relay/patch/v8-0001-disable-diagnostic-and-usage-events.patch
+        - type: file
+          path: ${source.dir}/patch/v8-0002-stackdriver-test-credentials-for-cloud-auth.patch
+          uid: 0
+          gid: 0
+          source: package/main/launchdarkly-ld-relay/patch/v8-0002-stackdriver-test-credentials-for-cloud-auth.patch
+        - type: file
+          path: ${source.dir}/patch/v8.16-0003-backport-8.17-test-timing-fixes.patch
+          uid: 0
+          gid: 0
+          source: package/main/launchdarkly-ld-relay/patch/v8.16-0003-backport-8.17-test-timing-fixes.patch
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
