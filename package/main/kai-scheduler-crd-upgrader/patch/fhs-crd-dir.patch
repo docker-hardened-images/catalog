@@ -1,0 +1,39 @@
+Subject: Apply the CRD manifests in CRD_DIR, defaulting to /usr/share/kai-scheduler-crd-upgrader/crds
+
+Origin: DHI-internal (package filesystem layout)
+Base-Tree: git https://github.com/kai-scheduler/KAI-Scheduler a7588e86c5431a16b74b219fff05ab3145558270
+Verify: cmd `go test ./package/main/kai-scheduler-crd-upgrader/tests -run TestClosureRoot -count=1` expect "ok"
+Forwarded: not-needed (packaging layout only)
+Drop-When: never: upstream's image reads the manifests from the top-level /internal-crds path, which a package cannot ship
+
+Upstream's crd-upgrader image copies the chart CRD manifests to /internal-crds and apply-crds.sh passes that directory
+to both kubectl apply calls: the server-side dry-run preflight and the real server-side apply. The package installs the
+manifests under /usr/share/kai-scheduler-crd-upgrader/crds and the script under /usr/lib/kai-scheduler-crd-upgrader,
+so the script reads CRD_DIR and defaults to the packaged directory. The image sets CRD_DIR to /internal-crds, so a
+directory mounted there is applied by the default command, as upstream applies it. The script is byte-identical at
+v0.12.29 (c0fd15f5988b57259ee9c8357536e6a1c3564ecf), v0.14.14 and v0.16.18, so the same change applies to all three
+packaged release lines.
+
+--- a/deployments/crd-upgrader/apply-crds.sh
++++ b/deployments/crd-upgrader/apply-crds.sh
+@@ -2,9 +2,13 @@
+ # Copyright 2025 NVIDIA CORPORATION
+ # SPDX-License-Identifier: Apache-2.0
+ 
++# CRD_DIR names the directory of CRD manifests to apply. It defaults to the directory the package ships them in. The
++# image sets CRD_DIR to /internal-crds, where upstream's image reads them, so a directory mounted there is applied.
++crd_dir="${CRD_DIR:-/usr/share/kai-scheduler-crd-upgrader/crds}"
++
+ # Dry-run every CRD first: the API server rejects a CRD whose status.storedVersions lists a version
+ # the new CRD no longer declares, and a real apply would fail midway with the CRDs half upgraded.
+-if ! kubectl apply --server-side=true --force-conflicts --dry-run=server -f /internal-crds; then
++if ! kubectl apply --server-side=true --force-conflicts --dry-run=server -f "${crd_dir}"; then
+   echo "CRD preflight failed, no CRD was changed. If the error above is status.storedVersions: re-save the" \
+     "objects of that CRD (kubectl get <resource> -A -o yaml | kubectl replace -f -) and then run:" \
+     "kubectl patch crd <crd> --subresource=status --type=json" \
+@@ -13,4 +17,4 @@
+ fi
+ 
+ # Using --force-conflicts to claim ownership of the CRDs from helm
+-kubectl apply --server-side=true --force-conflicts -f /internal-crds
++kubectl apply --server-side=true --force-conflicts -f "${crd_dir}"

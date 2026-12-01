@@ -1,0 +1,135 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-kai-scheduler-crd-upgrader
+variant: runtime
+tags:
+  - 0.16.18
+  - 0.16.18-r0
+  - 0.16.18-debian13
+  - 0.16.18-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-06-24"
+  end-of-life: "2027-06-24"
+vars:
+  BASE_FILES_VERSION: 13.8+deb13u8+dhi0
+  BUILD_ENTITLEMENT: ""
+  COMMIT_SHA: a7588e86c5431a16b74b219fff05ab3145558270
+  KUBECTL_MAJOR_MINOR_VERSION: "1.35"
+  KUBECTL_PACKAGE: kubectl-1.35
+  PACKAGE_NAME: kai-scheduler-crd-upgrader-0.16
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.16"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.16.18
+  VERSION: 0.16.18
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files=13.8+deb13u8+dhi0
+  builds:
+    - name: kai-scheduler-crd-upgrader-0.16
+      shell: bash
+      contents:
+        packages:
+          - bash
+          - coreutils
+          - findutils
+          - grep
+          - patch
+        files:
+          - url: git+https://github.com/kai-scheduler/KAI-Scheduler.git#v0.16.18
+            checksum: a7588e86c5431a16b74b219fff05ab3145558270
+            path: ${source.dir}/kai-scheduler
+            spdx:
+              name: kai-scheduler
+              version: 0.16.18
+              packages:
+                - name: kai-scheduler
+                  purl: pkg:github/kai-scheduler/kai-scheduler@0.16.18
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: apply DHI crd-upgrader patches
+          uses: patch@v1
+          work-dir: ${source.dir}/kai-scheduler
+          with:
+            options: -p1 --fuzz=0
+            patches:
+              - ${source.dir}/patch/fhs-crd-dir.patch
+        - name: verify patched crd-upgrader
+          work-dir: ${source.dir}/kai-scheduler/deployments/crd-upgrader
+          runs: |
+            set -eux -o pipefail
+
+            if grep -nF -- '-f /internal-crds' apply-crds.sh; then
+              exit 1
+            fi
+            grep -qF -- 'CRD_DIR:-/usr/share/kai-scheduler-crd-upgrader/crds}' apply-crds.sh
+            test "$(grep -c -- '-f "[$][{]crd_dir[}]"' apply-crds.sh)" -eq 2
+            test "$(head -n 1 apply-crds.sh)" = '#!/bin/bash'
+        - name: stage crd-upgrader payload
+          work-dir: ${source.dir}/kai-scheduler
+          runs: |
+            set -eux -o pipefail
+
+            install -d -m 0755 \
+              "${target.dir}/usr/lib/kai-scheduler-crd-upgrader" \
+              "${target.dir}/usr/share/kai-scheduler-crd-upgrader/crds" \
+              "${target.dir}/usr/share/licenses/kai-scheduler-crd-upgrader" \
+              "${target.dir}/opt/docker/sbom"
+            install -m 0755 \
+              deployments/crd-upgrader/apply-crds.sh \
+              "${target.dir}/usr/lib/kai-scheduler-crd-upgrader/"
+            install -m 0644 \
+              deployments/kai-scheduler/crds/*.yaml \
+              "${target.dir}/usr/share/kai-scheduler-crd-upgrader/crds/"
+            install -m 0644 \
+              LICENSE \
+              NOTICE \
+              "${target.dir}/usr/share/licenses/kai-scheduler-crd-upgrader/"
+            cp -a /opt/docker/sbom/kai-scheduler "${target.dir}/opt/docker/sbom/"
+            test "$(find "${target.dir}/usr/share/kai-scheduler-crd-upgrader/crds" -type f | wc -l)" -eq 6
+            test "$(find "${target.dir}/usr/lib/kai-scheduler-crd-upgrader" -type f | wc -l)" -eq 1
+            test -z "$(find "${target.dir}/usr" -perm /022 ! -type l)"
+            grep -rqF "pkg:github/kai-scheduler/kai-scheduler@0.16.18" "${target.dir}/opt/docker/sbom/kai-scheduler"
+        - uses: dhi/build-pkg:0
+          with:
+            deb:
+              depends:
+                - base-files
+            depends:
+              - bash
+              - kubectl-1.35
+            description: KAI Scheduler CRD upgrader hook script and CRD manifests
+            files:
+              - usr/lib/kai-scheduler-crd-upgrader
+              - usr/share/kai-scheduler-crd-upgrader
+              - usr/share/licenses/kai-scheduler-crd-upgrader
+              - opt/docker/sbom/kai-scheduler
+            license: Apache-2.0
+            name: kai-scheduler-crd-upgrader-0.16
+            rel: 0
+            url: https://github.com/kai-scheduler/KAI-Scheduler
+            version: 0.16.18
+      paths:
+        - type: file
+          path: ${source.dir}/patch/fhs-crd-dir.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kai-scheduler-crd-upgrader/patch/fhs-crd-dir.patch
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
