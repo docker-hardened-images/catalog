@@ -227,6 +227,15 @@ EXPOSE 8080
 CMD ["java", "-jar", "myapp.jar"]
 ```
 
+On the Debian variants, the Java installation lives in `/usr/lib/jvm/temurin-N`, and `JAVA_HOME` points there.
+`/opt/java/openjdk/N` (and `-jre`) are symlinks into it, so a `COPY --from` of `/opt/java/openjdk/N` copies a dangling
+symlink. Copy `$JAVA_HOME` from `/usr/lib/jvm/temurin-N` instead, or install the `eclipse-temurin-N-jdk` or
+`eclipse-temurin-N-jre` package in your own image.
+
+On the Debian FIPS variants, `/opt/bouncycastle` is a symlink to `/usr/lib/bouncycastle`, and the Bouncy Castle jars
+live there. The FIPS trust store moved too: the old `$JAVA_HOME/lib/security/cacerts.bcfks` path no longer exists, and
+the file is `/usr/lib/bouncycastle/cacerts.bcfks`.
+
 ### Development environment for Java compilation
 
 Create and compile Java applications using the development environment. Here's a complete hello world example:
