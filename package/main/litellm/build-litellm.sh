@@ -252,9 +252,15 @@ fi
 "${VENV}/bin/pip" --version
 
 mkdir -p "${APP}/docker"
-cp docker/entrypoint.sh "${APP}/docker/"
-cp docker/prod_entrypoint.sh "${APP}/docker/"
-cp schema.prisma "${APP}/"
+ENTRYPOINT="${SRC}/litellm/deploy/docker/docker-entrypoint.sh"
+SCHEMA="${SRC}/litellm/schema.prisma"
+test -f "${ENTRYPOINT}"
+test -f "${SCHEMA}"
+# Upstream consolidated both legacy scripts into one entrypoint and moved it.
+# Keep the published image paths while carrying the current upstream behavior.
+cp "${ENTRYPOINT}" "${APP}/docker/entrypoint.sh"
+cp "${ENTRYPOINT}" "${APP}/docker/prod_entrypoint.sh"
+cp "${SCHEMA}" "${APP}/schema.prisma"
 chmod +x "${APP}/docker/entrypoint.sh" "${APP}/docker/prod_entrypoint.sh"
 
 # The generated Prisma client bakes absolute paths for the schema and the query engines.
