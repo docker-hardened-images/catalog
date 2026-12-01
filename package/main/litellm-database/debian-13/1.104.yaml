@@ -4,9 +4,9 @@ image: dhi.io/pkg-litellm-database
 variant: runtime
 tags:
   - 1.104.9
-  - 1.104.9-r12
+  - 1.104.9-r13
   - 1.104.9-debian13
-  - 1.104.9-r12-debian13
+  - 1.104.9-r13-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -19,8 +19,7 @@ vars:
   NODEJS_VERSION_SUFFIX: "-24"
   NODEJS_VERSION_SUFFIX_FULL: -24=24.23.0-0
   PACKAGE_NAME: litellm-database-1.104
-  PYTHON_VERSION: "8.4"
-  REL: "12"
+  REL: "13"
   RUST_LINKER: '#{ target.arch == "amd64" ? "x86_64-linux-gnu-gcc-14" : "aarch64-linux-gnu-gcc-14" }'
   RUSTC_VERSION: 1.100.1-0
   SEMVER_MAJOR_MINOR_VERSION: "1.104"
@@ -102,7 +101,7 @@ contents:
             npm run build --prefix ui/litellm-dashboard
             rm -rf litellm/proxy/_experimental/out
             cp -a ui/litellm-dashboard/out litellm/proxy/_experimental/out
-        - name: install litellm runtime environment
+        - name: prepare litellm python project
           privileged: true
           runs: |
             set -eux -o pipefail
@@ -112,49 +111,19 @@ contents:
 
             sed -i 's/requires-python = ">=3.10, </requires-python = ">=3.11, </' pyproject.toml
             grep -q 'requires-python = ">=3.11, <' pyproject.toml
-            sed -i 's/"aiohttp>=3\.14\.1,<4\.0"/"aiohttp>=3.14.4,<4.0"/' pyproject.toml
             sed -i 's/pypdf = "2026-10-21T17:00:00Z"/pypdf = "2026-10-31T00:00:00Z"/' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "anyio==4.14.2",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "certifi==2026.10.19",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "cryptography==50.0.0",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "ddtrace==4.15.6",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "dnspython==2.9.2",' pyproject.toml
-            fsspec_locked="$(python3 -c 'import tomllib; d=tomllib.load(open("uv.lock","rb")); print(next((p["version"] for p in d["package"] if p["name"] == "fsspec"), ""))')"
-            if [ -z "$fsspec_locked" ]; then
-              echo "fsspec missing from uv.lock" >&2
-              exit 1
-            fi
-            fsspec_upgrade=""
-            if python3 -c 'import sys; a=tuple(int(x) for x in sys.argv[1].split(".")); sys.exit(0 if a < (2026, 6, 0) else 1)' "$fsspec_locked"; then
-              sed -i '/^override-dependencies = \[/a\ "fsspec==2026.6.0",' pyproject.toml
-              fsspec_upgrade="--upgrade-package fsspec==2026.6.0"
-            fi
-            sed -i '/^override-dependencies = \[/a\ "oauthlib==4.0.1",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "opentelemetry-api==1.45.2",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "pyasn1==0.6.5",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "pyjwt==2.15.1",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "pypdf==6.21.4",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "restrictedpython==8.4",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "soundfile==0.13.1",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "tornado==6.6.1",' pyproject.toml
-            sed -i '/^override-dependencies = \[/a\ "urllib3==2.8.0",' pyproject.toml
-            /tmp/litellm-build/bin/uv lock \
-              --upgrade-package aiohttp==3.14.4 \
-              --upgrade-package anyio==4.14.2 \
-              --upgrade-package certifi==2026.10.19 \
-              --upgrade-package cryptography==50.0.0 \
-              --upgrade-package ddtrace==4.15.6 \
-              --upgrade-package dnspython==2.9.2 \
-              $fsspec_upgrade \
-              --upgrade-package oauthlib==4.0.1 \
-              --upgrade-package opentelemetry-api==1.45.2 \
-              --upgrade-package pyasn1==0.6.5 \
-              --upgrade-package pyjwt==2.15.1 \
-              --upgrade-package pypdf==6.21.4 \
-              --upgrade-package restrictedpython==8.4 \
-              --upgrade-package soundfile==0.13.1 \
-              --upgrade-package tornado==6.6.1 \
-              --upgrade-package urllib3==2.8.0
+            /tmp/litellm-build/bin/uv lock --python /usr/bin/python3.13
+        - name: bump python dependencies
+          uses: python/bump@v1
+          work-dir: ${source.dir}/litellm-src
+          privileged: true
+          with:
+            bumps: patch/python-bumps.json
+            python: /usr/bin/python3.13
+        - name: install litellm runtime environment
+          privileged: true
+          runs: |
+            set -eux -o pipefail
 
             /tmp/litellm-build/bin/uv sync --no-default-groups --no-editable \
               --extra proxy \
@@ -163,11 +132,18 @@ contents:
               --extra semantic-router \
               --python python3.13
 
-            /tmp/litellm-build/bin/uv pip install --python /app/.venv/bin/python 'filelock==4.2.4'
             test "$(/app/.venv/bin/python -c 'import oauthlib; print(oauthlib.__version__)')" = 4.0.1
             test "$(/app/.venv/bin/python -c 'import pyasn1; print(pyasn1.__version__)')" = 0.6.5
             test "$(/app/.venv/bin/python -c 'import pypdf; print(pypdf.__version__)')" = 6.21.4
             test "$(/app/.venv/bin/python -c 'import importlib.metadata as m; print(m.version("opentelemetry-api"))')" = 1.45.2
+        - name: bump filelock in runtime venv
+          uses: python/bump@v1
+          work-dir: ${source.dir}/litellm-src
+          privileged: true
+          with:
+            bumps: patch/python-filelock-bump.json
+            mode: env
+            python: /app/.venv/bin/python
         - name: prepare runtime files
           runs: |
             set -eux -o pipefail
@@ -277,9 +253,22 @@ contents:
               - deb
             license: MIT AND LicenseRef-Proprietary
             name: litellm-database-1.104
-            rel: 12
+            rel: 13
             url: https://github.com/BerriAI/litellm
             version: 1.104.9
+      paths:
+        - type: file
+          path: ${source.dir}/litellm-src/patch/python-bumps.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/litellm-database/patch/python-bumps.json
+        - type: file
+          path: ${source.dir}/litellm-src/patch/python-filelock-bump.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/litellm-database/patch/python-filelock-bump.json
 os-release:
   name: Docker Hardened Images (Debian)
   id: debian
