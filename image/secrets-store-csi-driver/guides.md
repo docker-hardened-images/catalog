@@ -35,6 +35,16 @@ helm upgrade --install csi-secrets-store secrets-store-csi-driver/secrets-store-
   --set "imagePullSecrets[0].name=registry-credentials"
 ```
 
+The upstream chart sets `privileged: true` on the `secrets-store` container and relies on the upstream image running as
+root, while this hardened image defaults to the nonroot user (`65532`). The CSI node plugin requires root privileges to
+create its Unix domain socket in the kubelet plugin directory and to mount and unmount `tmpfs` secret volumes. After
+installing the chart, patch the `secrets-store` container in the DaemonSet to run as root:
+
+```bash
+kubectl -n kube-system patch daemonset csi-secrets-store-secrets-store-csi-driver --patch \
+  '{"spec":{"template":{"spec":{"containers":[{"name":"secrets-store","securityContext":{"runAsUser":0,"runAsNonRoot":false}}]}}}}'
+```
+
 Verify the DaemonSet is running:
 
 ```bash
@@ -54,6 +64,15 @@ documentation:
 - [Sync mounted content as Kubernetes Secrets](https://secrets-store-csi-driver.sigs.k8s.io/topics/sync-as-kubernetes-secret.html)
 - [Secret auto-rotation](https://secrets-store-csi-driver.sigs.k8s.io/topics/secret-auto-rotation.html)
 - [Driver flag reference](https://secrets-store-csi-driver.sigs.k8s.io/getting-started/usage.html)
+
+## Non-hardened images vs. Docker Hardened Images
+
+- The upstream image runs as root; this image runs as the nonroot user (`65532`) by default. Because the upstream Helm
+  chart sets `privileged: true` without exposing a `securityContext` value, patch `runAsUser: 0` on the `secrets-store`
+  container as shown in [Deploy with Helm](#deploy-with-helm).
+- The hardened runtime images include the `secrets-store-csi` binary (with a `/secrets-store-csi` compatibility symlink
+  matching the upstream path), `mount` and `umount` from `util-linux`, and CA certificates, without a shell or package
+  manager.
 
 ## Image variants
 
