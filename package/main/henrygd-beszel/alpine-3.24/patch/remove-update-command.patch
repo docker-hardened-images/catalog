@@ -1,33 +1,48 @@
 Subject: Remove the hub self-update command
 
 Origin: DHI-internal (packaged hub must not replace its own executable)
-Description: Drop the always-registered update command and the file that downloads a release and replaces the running executable.
-Base-Tree: git https://github.com/henrygd/beszel.git e2ed147a5aa6472e6462521632ccc7101668132c
+Description: Drop the always-registered update command, its bootstrap bypass, the file that downloads a release and replaces the running executable, and the test that asserted the command was registered.
+Base-Tree: git https://github.com/henrygd/beszel.git c97759f0ca4badc824ab0ff43f1571cc3c8f3a72
 Verify: cmd `go test ./package/main/henrygd-beszel/tests -count=1 -run TestHubServes` expect "ok"
 Forwarded: not-needed (a distro package must not download a release and overwrite its executable)
 Drop-When: never: upstream registers this command on every hub build and the packaged binary must not replace itself
 
-The hub command is registered unconditionally. Leaving it in the binary would let `beszel update` fetch a GitHub release and overwrite the installed executable. The HTTP update route stays in source and stays unregistered unless CHECK_UPDATES is set, which this package does not set.
+The hub command is registered unconditionally. Leaving it in the binary would let `beszel update` bypass normal hub startup, fetch a GitHub release, and overwrite the installed executable. The HTTP update route stays in source and stays unregistered unless CHECK_UPDATES is set, which this package does not set.
 
 diff --git a/internal/cmd/hub/hub.go b/internal/cmd/hub/hub.go
-index 1fbfcbd..73f8f72 100644
+index 398153b..b82e645 100644
 --- a/internal/cmd/hub/hub.go
 +++ b/internal/cmd/hub/hub.go
-@@ -45,14 +45,6 @@ func getBaseApp() *pocketbase.PocketBase {
- 	baseApp.RootCmd.Version = beszel.Version
- 	baseApp.RootCmd.Use = beszel.AppName
- 	baseApp.RootCmd.Short = ""
+@@ -11 +10,0 @@ import (
+-	"github.com/henrygd/beszel/internal/ghupdate"
+@@ -33,10 +31,0 @@ func main() {
+-	// The update command doesn't use the database, so run it without bootstrapping
+-	// PocketBase. Bootstrapping would create the data dir relative to the working
+-	// directory and open the database as the updater's user (usually root).
+-	if isUpdateCmd(baseApp.RootCmd, os.Args[1:]) {
+-		if err := baseApp.RootCmd.Execute(); err != nil {
+-			log.Fatal(err)
+-		}
+-		return
+-	}
+-
+@@ -60,9 +48,0 @@ func getBaseApp() *pocketbase.PocketBase {
 -	// add update command
 -	updateCmd := &cobra.Command{
--		Use:   "update",
--		Short: "Update " + beszel.AppName + " to the latest version",
--		Run:   hub.Update,
+-		Use:    "update",
+-		Short:  "Update " + beszel.AppName + " to the latest version",
+-		Run:    hub.Update,
+-		Hidden: ghupdate.SelfUpdateDisabled,
 -	}
 -	updateCmd.Flags().Bool("china-mirrors", false, "Use mirror (gh.beszel.dev) instead of GitHub")
 -	baseApp.RootCmd.AddCommand(updateCmd)
- 	// add health command
- 	baseApp.RootCmd.AddCommand(newHealthCmd())
- 
+@@ -81,6 +60,0 @@ func getBaseApp() *pocketbase.PocketBase {
+-// isUpdateCmd reports whether args resolve to the update command.
+-func isUpdateCmd(rootCmd *cobra.Command, args []string) bool {
+-	cmd, _, err := rootCmd.Find(args)
+-	return err == nil && cmd.Name() == "update"
+-}
+-
 diff --git a/internal/hub/update.go b/internal/hub/update.go
 deleted file mode 100644
 index 2ba1060..0000000
@@ -129,3 +144,42 @@ index 2ba1060..0000000
 -		ghupdate.ColorPrint(ghupdate.ColorGreen, "Service restarted successfully")
 -	}
 -}
+diff --git a/internal/cmd/hub/hub_test.go b/internal/cmd/hub/hub_test.go
+index e94804e..907ffb5 100644
+--- a/internal/cmd/hub/hub_test.go
++++ b/internal/cmd/hub/hub_test.go
+@@ -8,27 +8,23 @@ import (
+ 	"github.com/stretchr/testify/assert"
+ )
+ 
+-func TestIsUpdateCmd(t *testing.T) {
++func TestUpdateCmdNotRegistered(t *testing.T) {
+ 	rootCmd := getBaseApp().RootCmd
+ 
+ 	tests := []struct {
+ 		name string
+ 		args []string
+-		want bool
+ 	}{
+-		{"update", []string{"update"}, true},
+-		{"update with flag", []string{"update", "--china-mirrors"}, true},
+-		{"update with global flag first", []string{"--dir", "/tmp/x", "update"}, true},
+-		{"update help", []string{"update", "--help"}, true},
+-		{"serve", []string{"serve"}, false},
+-		{"health", []string{"health", "--url", "http://localhost"}, false},
+-		{"no args", []string{}, false},
+-		{"unknown", []string{"nope"}, false},
++		{"update", []string{"update"}},
++		{"update with flag", []string{"update", "--china-mirrors"}},
++		{"update with global flag first", []string{"--dir", "/tmp/x", "update"}},
++		{"update help", []string{"update", "--help"}},
+ 	}
+ 
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+-			assert.Equal(t, tt.want, isUpdateCmd(rootCmd, tt.args))
++			cmd, _, _ := rootCmd.Find(tt.args)
++			assert.NotEqual(t, "update", cmd.Name())
+ 		})
+ 	}
+ }
