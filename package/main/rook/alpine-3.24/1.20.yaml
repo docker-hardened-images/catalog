@@ -1,0 +1,163 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-rook
+variant: runtime
+tags:
+  - 1.20-alpine3.24
+  - 1.20.10-alpine3.24
+  - 1.20.10-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: cf2dbb3611e2d3dd2893a1b6526b8c1da04733f3
+  GOLANG_MAJOR_MINOR_VERSION: "1.26"
+  GOLANG_VERSION: 1.26.11-r1
+  PACKAGE_NAME: rook-1.20
+  REL: "0"
+  ROOK_GO_BUILD_TAGS: ceph_preview
+  SEMVER_MAJOR_MINOR_VERSION: "1.20"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.20.10
+  VERSION: 1.20.10
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: rook-1.20
+      work-dir: /go/src/github.com/rook/rook
+      caches:
+        - path: /go/pkg/mod
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - git
+          - mawk
+          - sed
+          - golang-1.26=1.26.11-r1
+          - golang-1.26-oci-config=1.26.11-r1
+        files:
+          - url: git+https://github.com/rook/rook.git#v1.20.10
+            checksum: cf2dbb3611e2d3dd2893a1b6526b8c1da04733f3
+            path: /go/src/github.com/rook/rook
+            spdx:
+              name: rook
+              version: 1.20.10
+              packages:
+                - name: rook
+                  purl: pkg:golang/github.com/rook/rook@1.20.10
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies (1.20 only)
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.62.0
+              - github.com/go-jose/go-jose/v4@v4.1.6
+            download: true
+        - name: test
+          privileged: true
+          environment:
+            CGO_ENABLED: "0"
+            GOFLAGS: -buildvcs=false
+          runs: |
+            set -eux -o pipefail
+
+            if [ -n "ceph_preview" ]; then
+              go test -tags="ceph_preview" ./cmd/rook/...
+            else
+              go test ./cmd/rook/...
+            fi
+        - name: build rook
+          uses: go/build@v1
+          environment:
+            GOFLAGS: -buildvcs=false
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/rook/rook/pkg/version.Version=1.20.10
+            output: ${target.dir}/usr/bin/rook
+            packages: ./cmd/rook
+            tags: ceph_preview
+        - name: build rook dev
+          uses: go/build@v1
+          environment:
+            GOFLAGS: -buildvcs=false
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/rook/rook/pkg/version.Version=1.20.10
+            output: ${target.dir}/usr/bin/rook-dev
+            packages: ./cmd/rook
+            strip: false
+            tags: ceph_preview
+        - name: stage rook helper assets
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/rook/.spdx.rook.json
+
+            for root in "${target.dir}" "${target.dir}/dev"; do
+              install -D -m 0755 images/ceph/toolbox.sh "${root}/usr/bin/toolbox.sh"
+              install -D -m 0755 images/ceph/set-ceph-debug-level "${root}/usr/bin/set-ceph-debug-level"
+
+              mkdir -p "${root}/etc/ceph-monitoring"
+              cp -a deploy/examples/monitoring/. "${root}/etc/ceph-monitoring/"
+
+              mkdir -p "${root}/etc/rook-external"
+              cp -a deploy/examples/create-external-cluster-resources.* "${root}/etc/rook-external/"
+
+              install -d "${root}/opt/docker/sbom"
+              cp -a /opt/docker/sbom/rook "${root}/opt/docker/sbom/"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            description: Rook, the Kubernetes operator that deploys and manages Ceph
+            files:
+              - usr/bin/rook
+              - usr/bin/toolbox.sh
+              - usr/bin/set-ceph-debug-level
+              - etc/ceph-monitoring
+              - etc/rook-external
+              - opt/docker/sbom/rook
+            license: Apache-2.0
+            name: rook-1.20
+            rel: 0
+            subpackages:
+              - files:
+                  - path: usr/bin/rook
+                    source: usr/bin/rook-dev
+                  - path: usr/bin/toolbox.sh
+                    source: dev/usr/bin/toolbox.sh
+                  - path: usr/bin/set-ceph-debug-level
+                    source: dev/usr/bin/set-ceph-debug-level
+                  - path: etc/ceph-monitoring
+                    source: dev/etc/ceph-monitoring
+                  - path: etc/rook-external
+                    source: dev/etc/rook-external
+                  - path: opt/docker/sbom/rook
+                    source: dev/opt/docker/sbom/rook
+                name: rook-1.20-dev
+            url: https://github.com/rook/rook
+            version: 1.20.10
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
