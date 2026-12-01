@@ -140,7 +140,7 @@ their tag.
 - Do not include a shell or a package manager
 - Contain only the Matomo application, PHP-FPM, and the extensions Matomo requires
 
-**Dev variants** include `dev` in the tag (for example, `5-dev`). They are intended for multi-stage Dockerfiles or
+**Dev variants** include `dev` in the tag (for example, `6-dev`). They are intended for multi-stage Dockerfiles or
 interactive troubleshooting. These images typically:
 
 - Run as root
