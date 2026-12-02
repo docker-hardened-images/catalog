@@ -1,0 +1,158 @@
+# syntax=dhi.io/build:2-alpine3.23
+
+image: dhi.io/pkg-clusteradm
+variant: runtime
+tags:
+  - 1.2.1-r0-alpine3.23
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 879265040ea770ffeb81f7205b4b212ede4beebf
+  GOLANG_VERSION: 1.26.11-r1
+  PACKAGE_NAME: clusteradm-1.2
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.2"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.2.1
+  VERSION: 1.2.1
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.23/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: clusteradm-1.2
+      work-dir: /go/src/open-cluster-management.io/clusteradm
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - golang-1.26=1.26.11-r1
+          - golang-1.26-oci-config=1.26.11-r1
+        files:
+          - url: git+https://github.com/open-cluster-management-io/clusteradm.git#v1.2.1
+            checksum: 879265040ea770ffeb81f7205b4b212ede4beebf
+            path: /go/src/open-cluster-management.io/clusteradm
+            spdx:
+              name: clusteradm
+              version: 1.2.1
+              packages:
+                - name: clusteradm
+                  purl: pkg:golang/open-cluster-management.io/clusteradm@v1.2.1
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v2
+          with:
+            deps:
+              - golang.org/x/crypto@v0.59.0
+              - golang.org/x/net@v0.62.0
+              - golang.org/x/text@v0.44.0
+              - github.com/containerd/containerd@v1.7.36
+              - github.com/moby/spdystream@v0.5.1
+              - oras.land/oras-go/v2@v2.6.2
+              - go.opentelemetry.io/otel/trace@v1.47.0
+            download: true
+            replaces:
+              - helm.sh/helm/v3=helm.sh/helm/v3@v3.21.4
+              - github.com/openshift/api=github.com/openshift/api@v0.0.0-20261109214721-7a9ff1ebb38f
+              - github.com/openshift/library-go=github.com/openshift/library-go@v0.0.0-20261001164550-3a828ca2a7e0
+              - google.golang.org/grpc=google.golang.org/grpc@v1.83.2
+              - k8s.io/api=k8s.io/api@v0.36.2
+              - k8s.io/apiextensions-apiserver=k8s.io/apiextensions-apiserver@v0.36.2
+              - k8s.io/apimachinery=k8s.io/apimachinery@v0.36.2
+              - k8s.io/apiserver=k8s.io/apiserver@v0.36.2
+              - k8s.io/cli-runtime=k8s.io/cli-runtime@v0.36.2
+              - k8s.io/client-go=k8s.io/client-go@v0.36.2
+              - k8s.io/component-base=k8s.io/component-base@v0.36.2
+              - k8s.io/component-helpers=k8s.io/component-helpers@v0.36.2
+              - k8s.io/kube-aggregator=k8s.io/kube-aggregator@v0.36.2
+              - k8s.io/kubectl=k8s.io/kubectl@v0.36.2
+        - name: run unit tests
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go test -run '^$' ./pkg/...
+            CGO_ENABLED=0 go test -count=1 \
+              ./pkg/cmd/create/placement \
+              ./pkg/cmd/init/preflight \
+              ./pkg/cmd/join/preflight \
+              ./pkg/genericclioptions \
+              ./pkg/helpers \
+              ./pkg/helpers/klusterlet \
+              ./pkg/helpers/resourcerequirement \
+              ./pkg/version \
+              ./pkg/helpers/helm
+        - uses: go/hermetic@v1
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X open-cluster-management.io/clusteradm/pkg/version.versionFromGit=v1.2.1
+              - -X open-cluster-management.io/clusteradm/pkg/version.commitFromGit=879265040ea770ffeb81f7205b4b212ede4beebf
+              - -X open-cluster-management.io/clusteradm/pkg/version.gitTreeState=clean
+            output: ${target.dir}/usr/bin/clusteradm
+            packages: ./cmd/clusteradm
+        - name: build dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X open-cluster-management.io/clusteradm/pkg/version.versionFromGit=v1.2.1
+              - -X open-cluster-management.io/clusteradm/pkg/version.commitFromGit=879265040ea770ffeb81f7205b4b212ede4beebf
+              - -X open-cluster-management.io/clusteradm/pkg/version.gitTreeState=clean
+            output: ${target.dir}/usr/bin/clusteradm-dev
+            packages: ./cmd/clusteradm
+            strip: false
+        - name: verify maintained OpenPGP in binaries
+          runs: |
+            set -eux -o pipefail
+
+            for binary in ${target.dir}/usr/bin/clusteradm ${target.dir}/usr/bin/clusteradm-dev; do
+              go version -m "$binary"
+              go tool nm "$binary" > /tmp/clusteradm-symbols
+              grep -F 'helm.sh/helm/v3/pkg/provenance.(*Signatory).Verify' /tmp/clusteradm-symbols
+              grep -F 'github.com/ProtonMail/go-crypto/openpgp.' /tmp/clusteradm-symbols
+              if grep -F 'golang.org/x/crypto/openpgp' /tmp/clusteradm-symbols; then exit 1; fi
+              if [ 'false' = "true" ]; then
+                go version -m "$binary" | grep -F 'GOFIPS140=v1.0.0'
+              fi
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            description: Command line tool to bootstrap an Open Cluster Management control plane
+            files:
+              - usr/bin/clusteradm
+            license: Apache-2.0
+            name: clusteradm-1.2
+            rel: 0
+            subpackages:
+              - files:
+                  - path: usr/bin/clusteradm
+                    source: usr/bin/clusteradm-dev
+                name: clusteradm-1.2-dev
+            url: https://github.com/open-cluster-management-io/clusteradm
+            version: 1.2.1
+      paths:
+        - type: file
+          path: /go/src/open-cluster-management.io/clusteradm/pkg/helpers/helm/dhi_provenance_test.go
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/clusteradm/files/provenance_test.go.txt
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.23"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.23
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/

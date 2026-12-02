@@ -1,0 +1,63 @@
+package helm
+
+import (
+	"crypto"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
+	"helm.sh/helm/v3/pkg/chart"
+	"helm.sh/helm/v3/pkg/chartutil"
+	"helm.sh/helm/v3/pkg/provenance"
+)
+
+// Keep signed chart verification when replacing the abandoned OpenPGP package.
+// Verify both trust and payload integrity, rather than only checking module pins.
+func TestDHIChartProvenance(t *testing.T) {
+	dir := t.TempDir()
+	archive, err := chartutil.Save(&chart.Chart{Metadata: &chart.Metadata{APIVersion: "v2", Name: "proof", Version: "0.1.0"}}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entity, err := openpgp.NewEntity("Chart signer", "", "signer@example.invalid", &packet.Config{RSABits: 2048, DefaultHash: crypto.SHA256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := &provenance.Signatory{Entity: entity, KeyRing: openpgp.EntityList{entity}}
+	signature, err := signer.ClearSign(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigpath := filepath.Join(dir, "proof.prov")
+	if err = os.WriteFile(sigpath, []byte(signature), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	verified, err := signer.Verify(archive, sigpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verified.SignedBy.PrimaryKey.KeyId != entity.PrimaryKey.KeyId {
+		t.Fatal("wrong signer")
+	}
+	if !strings.HasPrefix(verified.FileHash, "sha256:") {
+		t.Fatal("missing verified chart digest")
+	}
+	untrusted := &provenance.Signatory{}
+	if _, err = untrusted.Verify(archive, sigpath); err == nil {
+		t.Fatal("untrusted signature accepted")
+	}
+	data, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[len(data)-1] ^= 1
+	if err = os.WriteFile(archive, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = signer.Verify(archive, sigpath); err == nil || !strings.Contains(err.Error(), "sha256 sum does not match") {
+		t.Fatalf("tampered payload must fail digest verification: %v", err)
+	}
+}
