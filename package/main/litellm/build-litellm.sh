@@ -47,7 +47,7 @@ elif [ ${#WHEEL_FILES[@]} -eq 0 ] || [ ! -f "${WHEEL_FILES[0]}" ]; then
   exit 1
 fi
 WHEEL_FILE="${WHEEL_FILES[0]}"
-pip install --no-cache-dir "${WHEEL_FILE}[proxy,extra_proxy,proxy-runtime]" 'redis==5.3.1'
+pip install --no-cache-dir "${WHEEL_FILE}[proxy,extra_proxy,proxy-runtime]" 'redis==5.3.1' 'prisma==0.11.0'
 
 # psycopg-binary vendors its own libpq and OpenSSL, which cannot load the system FIPS
 # provider, so every SCRAM-authenticated connection fails under -fips. Build psycopg-c
