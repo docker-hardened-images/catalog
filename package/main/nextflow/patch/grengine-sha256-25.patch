@@ -1,0 +1,134 @@
+Subject: Use SHA-256 Grengine text identities for FIPS processes, config and logs
+Origin: DHI-internal (Nextflow approved-only runtime compatibility)
+Description: Parameter interpolation reaches Grengine DefaultTextSource, whose constructor computes MD5 even when Groovy source hashing uses SHA-256. Supply a text source factory without constructing DefaultTextSource for task interpolation, v1 config parsing and includes, log filters and templates.
+Base-Tree: git https://github.com/nextflow-io/nextflow.git 64d39b096478552befd34a8f6d70ead4709e4518
+Adaptation: Preserve the parent loader, compiler configuration and top code cache from Grengine 3.0.2 builderEmpty; override both text overloads with immutable SHA-256 identities while retaining file and URL defaults.
+Verify: cmd `go test ./package/main/nextflow/tests -run TestNextflowFIPS -count=1 -v` expect "PASS"
+Forwarded: no (package-owned compatibility integration pending upstream support)
+Drop-When: never: retire when upstream Nextflow provides MD5-free Grengine text identities and the installed-payload FIPS regression passes without this integration
+
+Upstream APIs and identity contracts: https://repo.maven.apache.org/maven2/ch/artecat/grengine/grengine/3.0.2/grengine-3.0.2-sources.jar
+Nextflow caller: https://github.com/nextflow-io/nextflow/blob/64d39b096478552befd34a8f6d70ead4709e4518/modules/nextflow/src/main/groovy/nextflow/processor/TaskProcessor.groovy
+SourceUtil.hash preserves upstream UTF-8 encoding and hex formatting. Content and optional class name remain separate identity dimensions; bindings are evaluated on each run rather than included in compiled-code identity. Each hash call owns its digest; no mutable digest or text map is shared by threads. File and URL sources retain upstream behavior. No provider or approved-only setting changes.
+
+--- a/modules/nextflow/src/main/groovy/nextflow/processor/TaskProcessor.groovy
++++ b/modules/nextflow/src/main/groovy/nextflow/processor/TaskProcessor.groovy
+@@ -271,6 +271,6 @@
+      */
+     {
+         id = ++processCount
+-        grengine = session && session.classLoader ? new Grengine(session.classLoader, compilerConfig()) : new Grengine(compilerConfig())
++        grengine = nextflow.util.Sha256GrengineFactory.create(session?.classLoader, compilerConfig())
+         currentProcessor0 = this
+     }
+--- /dev/null
++++ b/modules/nextflow/src/main/groovy/nextflow/util/Sha256GrengineFactory.java
+@@ -0,0 +1,64 @@
++/*
++ * Copyright 2026 Docker, Inc.
++ * Licensed under the Apache License, Version 2.0.
++ * You may obtain a copy at https://www.apache.org/licenses/LICENSE-2.0
++ */
++package nextflow.util;
++
++import ch.artecat.grengine.Grengine;
++import ch.artecat.grengine.code.groovy.DefaultGroovyCompilerFactory;
++import ch.artecat.grengine.engine.LayeredEngine;
++import ch.artecat.grengine.load.DefaultTopCodeCacheFactory;
++import ch.artecat.grengine.source.DefaultSourceFactory;
++import ch.artecat.grengine.source.Source;
++import ch.artecat.grengine.source.SourceUtil;
++import ch.artecat.grengine.source.TextSource;
++import org.codehaus.groovy.control.CompilerConfiguration;
++import java.util.Objects;
++
++/** Grengine's standard compiler/cache setup with SHA-256 text source identities. */
++public final class Sha256GrengineFactory {
++    private Sha256GrengineFactory() { }
++
++    public static Grengine create(ClassLoader parent, CompilerConfiguration config) {
++        final DefaultGroovyCompilerFactory compiler = new DefaultGroovyCompilerFactory.Builder()
++                .setCompilerConfiguration(Objects.requireNonNull(config, "Compiler configuration is null."))
++                .build();
++        final LayeredEngine engine = new LayeredEngine.Builder()
++                .setParent(parent)
++                .setTopCodeCacheFactory(new DefaultTopCodeCacheFactory(compiler))
++                .build();
++        return new Grengine.Builder().setEngine(engine).setSourceFactory(new Sha256SourceFactory()).build();
++    }
++
++    private static final class Sha256SourceFactory extends DefaultSourceFactory {
++        @Override
++        public Source fromText(String text) {
++            return new Sha256TextSource(text, "");
++        }
++
++        @Override
++        public Source fromText(String text, String desiredClassName) {
++            return new Sha256TextSource(text, "/" + Objects.requireNonNull(desiredClassName, "Desired class name is null."));
++        }
++    }
++
++    private static final class Sha256TextSource implements TextSource {
++        private final String text;
++        private final String id;
++
++        private Sha256TextSource(String text, String nameSuffix) {
++            this.text = Objects.requireNonNull(text, "Text is null.");
++            this.id = "/groovy/script/Script" + SourceUtil.hash(text, "SHA-256") + nameSuffix;
++        }
++
++        @Override public String getText() { return text; }
++        @Override public String getId() { return id; }
++        @Override public long getLastModified() { return 0; }
++        @Override public int hashCode() { return id.hashCode(); }
++        @Override public boolean equals(Object other) {
++            return other instanceof Source && id.equals(((Source) other).getId());
++        }
++        @Override public String toString() { return "Sha256TextSource[ID=" + id + "]"; }
++    }
++}
+--- a/modules/nextflow/src/main/groovy/nextflow/config/parser/v1/ConfigParserV1.groovy
++++ b/modules/nextflow/src/main/groovy/nextflow/config/parser/v1/ConfigParserV1.groovy
+@@ -152,7 +152,7 @@
+         importCustomizer.addImports( Duration.name )
+         importCustomizer.addImports( MemoryUnit.name )
+         config.addCompilationCustomizers(importCustomizer)
+-        grengine = new Grengine(config)
++        grengine = nextflow.util.Sha256GrengineFactory.create(null, config)
+     }
+
+     @Override
+--- a/modules/nextflow/src/main/groovy/nextflow/config/parser/v1/ConfigBase.groovy
++++ b/modules/nextflow/src/main/groovy/nextflow/config/parser/v1/ConfigBase.groovy
+@@ -129,7 +129,7 @@
+         config.addCompilationCustomizers(importCustomizer)
+
+         // -- setup the grengine instance
+-        def engine = new Grengine(this.class.classLoader,config)
++        def engine = nextflow.util.Sha256GrengineFactory.create(this.class.classLoader, config)
+         def clazz = engine.load(configText)
+
+         // -- push this file on the stack
+--- a/modules/nextflow/src/main/groovy/nextflow/processor/TaskTemplateEngine.groovy
++++ b/modules/nextflow/src/main/groovy/nextflow/processor/TaskTemplateEngine.groovy
+@@ -69,7 +69,7 @@
+     private String result
+
+     TaskTemplateEngine() {
+-        grengine = new Grengine()
++        grengine = nextflow.util.Sha256GrengineFactory.create(null, new org.codehaus.groovy.control.CompilerConfiguration())
+     }
+
+     TaskTemplateEngine( Grengine engine ) {
+--- a/modules/nextflow/src/main/groovy/nextflow/cli/CmdLog.groovy
++++ b/modules/nextflow/src/main/groovy/nextflow/cli/CmdLog.groovy
+@@ -118,7 +118,7 @@
+         // initialise filter engine
+         //
+         if( filterStr ) {
+-            filterScript = new Grengine().create("{ it -> ${fixEqualsOp(filterStr)} }")
++            filterScript = nextflow.util.Sha256GrengineFactory.create(null, new org.codehaus.groovy.control.CompilerConfiguration()).create("{ it -> ${fixEqualsOp(filterStr)} }")
+         }
+
+         //
