@@ -4,9 +4,9 @@ image: dhi.io/pkg-datascience-notebook
 variant: runtime
 tags:
   - 2026.07.28
-  - 2026.07.28-r24
+  - 2026.07.28-r25
   - 2026.07.28-debian13
-  - 2026.07.28-r24-debian13
+  - 2026.07.28-r25-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -26,10 +26,14 @@ vars:
   MAMBA_SHA256_AARCH64: 3bb56786e21b9b24024f599fe9185b4a59dc3f9f59937a42311ee583adbbb23c
   MAMBA_SHA256_AMD64: 701f39c06f8e6a670a0e186c8479b9e5c0502a2f0cda6cef65d83bdd2875e8bd
   MICROMAMBA_VERSION: 2.10.0-0
+  NBCLASSIC_COMMIT_SHA: 523b038365eb634b42445bd051019495cf114fa2
+  NBCLASSIC_VERSION: 1.3.3
+  NODEJS_VERSION: 22.23.5-1
   PYTHON_MINOR: "3.13"
   PYTHON_VERSION: 3.13.18-10
-  REL: "24"
+  REL: "25"
   VERSION: 2026.07.28
+  YARN_VERSION: 1.22.22-1
 contents:
   repositories:
     - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
@@ -47,6 +51,7 @@ contents:
         PATH: /opt/conda/bin:/opt/julia-1.12.6/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
       caches:
         - path: /var/cache/conda-pkgs
+        - path: /usr/local/share/.cache/yarn
       contents:
         repositories:
           - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
@@ -76,7 +81,21 @@ contents:
           - grep
           - sed
           - build-essential
+          - nodejs-22=22.23.5-1
+          - yarn-classic=1.22.22-1
         files:
+          - url: git+https://github.com/jupyter/nbclassic.git#v1.3.3
+            checksum: 523b038365eb634b42445bd051019495cf114fa2
+            path: ${source.dir}/nbclassic
+            spdx:
+              name: nbclassic-source
+              version: 1.3.3
+              packages:
+                - name: nbclassic
+                  purl: pkg:pypi/nbclassic@1.3.3
+                  license: BSD-3-Clause
+            uid: 0
+            gid: 0
           - url: https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-linux-${MAMBA_LINUX_ARCH}
             checksum: sha256:${MAMBA_SHA256}
             path: ${source.dir}/micromamba
@@ -150,7 +169,7 @@ contents:
               fonts-conda-ecosystem \
               "jupyterhub-singleuser>=6.1.0" \
               jupyterlab \
-              nbclassic \
+              "nbclassic=1.3.3" \
               "notebook>=7.2.2" \
               pandoc
         - name: install scipy-notebook packages
@@ -383,6 +402,72 @@ contents:
               "setuptools>=84.2.1" \
               "tornado>=6.6" \
               "urllib3>=2.8.0"
+        - name: verify nbclassic frontend toolchain
+          environment:
+            PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            YARN_IGNORE_SCRIPTS: "true"
+          runs: |
+            set -eux -o pipefail
+
+            test "$(yarn config get ignore-scripts)" = true
+            node --version
+            yarn --version
+        - name: bump nbclassic frontend dependencies
+          uses: yarn/bump@v2
+          privileged: true
+          environment:
+            PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            YARN_IGNORE_SCRIPTS: "true"
+          with:
+            bumps: ${source.dir}/patch/nbclassic-yarn-bumps.json
+            yarn-root: ${source.dir}/nbclassic
+        - name: rebuild nbclassic frontend
+          work-dir: /opt/conda/lib/python3.13/site-packages
+          environment:
+            PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          runs: |
+            set -eux -o pipefail
+
+            /opt/conda/bin/python -c 'from importlib.metadata import version; assert version("nbclassic") == "1.3.3"'
+            moment_source="${source.dir}/nbclassic/node_modules/moment"
+            node -e 'if (require(process.argv[1]).version !== "2.31.0") process.exit(1)' "$moment_source/package.json"
+            moment_target=nbclassic/static/components/moment
+            test -d "$moment_target"
+            for file in \
+              CHANGELOG.md README.md package.json moment.js \
+              min/locales.js min/locales.min.js min/moment-with-locales.js \
+              min/moment-with-locales.min.js min/moment.min.js; do
+              test -f "$moment_target/$file"
+              cp -a "$moment_source/$file" "$moment_target/$file"
+            done
+            cp -a "$moment_source/LICENSE" "$moment_target/LICENSE"
+
+            underscore_source="${source.dir}/nbclassic/node_modules/underscore"
+            node -e 'if (require(process.argv[1]).version !== "1.13.8") process.exit(1)' "$underscore_source/package.json"
+            underscore_target=nbclassic/static/components/underscore
+            test -d "$underscore_target"
+            for file in README.md package.json modules/package.json underscore-min.js; do
+              test -f "$underscore_target/$file"
+              cp -a "$underscore_source/$file" "$underscore_target/$file"
+            done
+            cp -a "$underscore_source/LICENSE" "$underscore_target/LICENSE"
+            grep -qF '"version": "1.13.8"' "$underscore_target/package.json"
+
+            for app in notebook tree edit terminal; do
+              node "${source.dir}/nbclassic/tools/build-main.js" "$app"
+              bundle="nbclassic/static/$app/js/main.min.js"
+              test -s "$bundle"
+              grep -qF '2.31.0' "$bundle"
+              if grep -Eq '2\.29\.4|2\.30\.1' "$bundle"; then
+                echo "Old Moment remains in $bundle" >&2
+                exit 1
+              fi
+              grep -qF 'Underscore.js 1.13.8' "$bundle"
+              if grep -qF 'Underscore.js 1.13.7' "$bundle"; then
+                echo "Old underscore remains in $bundle" >&2
+                exit 1
+              fi
+            done
         - name: install start scripts and configs
           runs: |
             set -eux -o pipefail
@@ -460,8 +545,7 @@ contents:
               /opt/conda/share/doc/* \
               /opt/conda/share/man/* \
               /root/.cache \
-              /opt/conda/lib/python*/site-packages/jupyterlab/staging \
-              /opt/conda/lib/python*/site-packages/nbclassic/static/components
+              /opt/conda/lib/python*/site-packages/jupyterlab/staging
 
             find /opt/julia \
               \( -type d -name frontend-bundler -o -path '*/test/frontend' \) \
@@ -535,9 +619,15 @@ contents:
               - deb
             license: BSD-3-Clause
             name: datascience-notebook
-            rel: 24
+            rel: 25
             url: https://jupyter-docker-stacks.readthedocs.io/
             version: 2026.07.28
+      paths:
+        - type: file
+          path: ${source.dir}/patch/nbclassic-yarn-bumps.json
+          uid: 0
+          gid: 0
+          source: package/main/datascience-notebook/patch/nbclassic-yarn-bumps.json
 os-release:
   name: Docker Hardened Images (Debian)
   id: debian
