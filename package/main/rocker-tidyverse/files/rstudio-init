@@ -1,0 +1,70 @@
+#!/bin/bash
+# Starts RStudio Server in the foreground without root, in place of the
+# upstream image's s6-overlay init and its userconf/set_env scripts.
+#
+# Bash builtins and coreutils only: no grep or sed in the runtime closure.
+
+set -euo pipefail
+
+data_dir=/run/rstudio-server
+state_dir=/var/lib/rstudio-server
+env_file="${data_dir}/rsession.env"
+
+uid="$(id -u)"
+if ! user="$(id -un 2>/dev/null)"; then
+	echo "rstudio-init: uid ${uid} has no passwd entry; RStudio Server cannot start sessions for it" >&2
+	exit 1
+fi
+
+server_user="${user}"
+if [ "${uid}" -eq 0 ]; then
+	server_user=rstudio
+fi
+export USER="${server_user}"
+
+if [ "${DISABLE_AUTH:-}" = "true" ]; then
+	auth_none=1
+else
+	auth_none=0
+	if [ -z "${PASSWORD:-}" ]; then
+		PASSWORD="$(head -c 24 /dev/urandom | base64)"
+		PASSWORD="${PASSWORD//[^A-Za-z0-9]/}"
+		PASSWORD="${PASSWORD:0:16}"
+		echo "The password is set to ${PASSWORD}"
+		echo "If you want to set your own password, set the PASSWORD environment variable."
+	fi
+	export PASSWORD
+fi
+
+umask_flag=1
+if [ -n "${UMASK:-}" ]; then
+	umask_flag=0
+fi
+
+old_umask="$(umask)"
+umask 077
+: >"${env_file}"
+while IFS= read -r name; do
+	case "${name}" in
+	HOME | PASSWORD | RSTUDIO_VERSION | BATCH_USER_CREATION | _ | SHLVL | PWD | OLDPWD) continue ;;
+	esac
+	printf 'export %s=%q\n' "${name}" "${!name}" >>"${env_file}"
+done < <(compgen -e)
+umask "${old_umask}"
+if [ "${uid}" -eq 0 ]; then
+	chown "${server_user}" "${env_file}"
+fi
+
+exec /usr/lib/rstudio-server/bin/rserver \
+	--server-daemonize=0 \
+	--server-user="${server_user}" \
+	--server-set-umask="${umask_flag}" \
+	--server-data-dir="${data_dir}" \
+	--server-pid-file="${data_dir}/rserver.pid" \
+	--www-port=8787 \
+	--auth-none="${auth_none}" \
+	--auth-pam-helper-path=/usr/lib/rocker-tidyverse/bin/pam-helper \
+	--rsession-path=/usr/lib/rocker-tidyverse/bin/rsession-env \
+	--database-config-file=/etc/rstudio/database.conf \
+	--secure-cookie-key-file="${state_dir}/secure-cookie-key" \
+	"$@"
