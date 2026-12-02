@@ -15,7 +15,7 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 #### Verify you can pull the image. Substitute your company namespace:
 
 ```
-$ docker pull dhi.io/kubeflow-pipelines-apiserver
+$ docker pull dhi.io/kubeflow-pipelines-apiserver:2
 ```
 
 #### Create the a default Kubeflow deployment:
@@ -52,6 +52,10 @@ Docker Hardened Images come in different variants depending on their intended us
   - Run as the root user
   - Include a shell and package manager
   - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations. For example, usage of MD5 fails in FIPS variants.
 
 ## Migrate to a Docker Hardened Image
 
