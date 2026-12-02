@@ -131,18 +131,6 @@ contents:
                   license: Apache-2.0
             uid: 0
             gid: 0
-          - url: https://repo1.maven.org/maven2/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar
-            checksum: https://repo1.maven.org/maven2/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar.sha256
-            path: ${source.dir}/patch/deps/lz4-java-1.11.4.jar
-            spdx:
-              name: lz4-java
-              version: 1.11.4
-              packages:
-                - name: lz4-java
-                  purl: pkg:maven/at.yawk.lz4/lz4-java@1.11.4
-                  license: Apache-2.0
-            uid: 0
-            gid: 0
           - url: https://repo1.maven.org/maven2/com/fasterxml/jackson/core/jackson-core/2.18.11/jackson-core-2.18.11.jar
             checksum: sha256:825fa72dfb9e2f8a642322f1390dbac22c30d15ebd6dc6b3772158821ee124eb
             path: ${source.dir}/patch/deps/jackson-core-2.18.11.jar
@@ -743,42 +731,6 @@ contents:
             rm -rf "/usr/share/logstash-8.19.26"-SNAPSHOT/jdk
 
             cp -r "/usr/share/logstash-8.19.26"-SNAPSHOT/* "${target.dir}/usr/share/logstash"
-        - name: replace vulnerable lz4-java jar
-          runs: |
-            set -eux -o pipefail
-
-            base="${target.dir}/usr/share/logstash/vendor/bundle/jruby/3.1.0/gems"
-            lz4_fixed="${source.dir}/patch/deps/lz4-java-1.11.4.jar"
-
-            lz4_old_count=$(find "$base" -type f -name 'lz4-java-*.jar' ! -name 'lz4-java-1.11.4.jar' | wc -l | tr -d ' ')
-
-            if [ "${lz4_old_count:-0}" -eq 0 ]; then
-              echo "No lz4-java JAR older than 1.11.4 found; skipping lz4-java CVE shim."
-              exit 0
-            fi
-
-            for old_lz4_jar in $(find "$base" -type f -name 'lz4-java-*.jar' ! -name 'lz4-java-1.11.4.jar'); do
-              version_dir=$(dirname "$old_lz4_jar")
-              lz4_root=$(dirname "$version_dir")
-
-              if [ "$(basename "$lz4_root")" = "lz4-java" ]; then
-                rm "$old_lz4_jar"
-                rmdir "$version_dir" 2> /dev/null || true
-                mkdir -p "$lz4_root/1.11.4"
-                cp "$lz4_fixed" "$lz4_root/1.11.4/lz4-java-1.11.4.jar"
-              else
-                echo "lz4-java CVE shim: non-maven layout; replacing $old_lz4_jar"
-                jar_dir=$(dirname "$old_lz4_jar")
-                rm "$old_lz4_jar"
-                cp "$lz4_fixed" "$jar_dir/lz4-java-1.11.4.jar"
-              fi
-            done
-
-            lz4_remain=$(find "$base" -type f -name 'lz4-java-*.jar' ! -name 'lz4-java-1.11.4.jar' | wc -l | tr -d ' ')
-            if [ "${lz4_remain:-0}" -gt 0 ]; then
-              echo "ERROR: lz4-java CVE shim left ${lz4_remain} vulnerable jar(s)"
-              exit 1
-            fi
         - name: replace vulnerable maven jars
           runs: |
             set -eux -o pipefail
@@ -808,6 +760,11 @@ contents:
                 fixed_dir="$artifact_dir/${fixed_version}"
 
                 if [ "$old_version" = "$fixed_version" ]; then
+                  continue
+                fi
+
+                if [ "$(printf '%s\n%s\n' "$fixed_version" "$old_version" | sort -V | tail -n 1)" = "$old_version" ]; then
+                  echo "Keeping $old_jar; ${old_version} is newer than ${fixed_version}."
                   continue
                 fi
 
@@ -849,14 +806,12 @@ contents:
             replace_maven_jar_version "com/google/guava/guava" guava 33.7.2-jre
             replace_maven_jar_version "org/xerial/snappy/snappy-java" snappy-java 1.1.10.9
 
-            netty_http_remain=$(find "$base" -path "*/io/netty/netty-codec-http/4.1.136.Final/*" -type f | wc -l | tr -d ' ')
-            if [ "${netty_http_remain:-0}" -gt 0 ]; then
-              echo "ERROR: netty-codec-http CVE shim left ${netty_http_remain} 4.1.136.Final jar(s)"
-              exit 1
-            fi
-            netty_http_fixed=$(find "$base" -path "*/io/netty/netty-codec-http/4.1.137.Final/*" -type f | wc -l | tr -d ' ')
-            if [ "${netty_http_fixed:-0}" -eq 0 ]; then
-              echo "ERROR: netty-codec-http CVE shim did not install any 4.1.137.Final jar(s)"
+            netty_http_old=$(find "$base" -path "*/io/netty/netty-codec-http/*/netty-codec-http-*.jar" -type f | while read -r jar; do
+              version=$(basename "$(dirname "$jar")")
+              [ "$(printf '%s\n%s\n' "$version" "4.1.137.Final" | sort -V | head -n 1)" = "4.1.137.Final" ] || echo "$jar"
+            done | wc -l | tr -d ' ')
+            if [ "${netty_http_old:-0}" -gt 0 ]; then
+              echo "ERROR: netty-codec-http CVE shim left ${netty_http_old} jar(s) older than 4.1.137.Final"
               exit 1
             fi
 
@@ -1468,6 +1423,31 @@ contents:
             replace_bouncycastle_jar bctls-jdk18on
 
             find "$base" -path "*/jopenssl/version.rb" -type f -exec sed -i "s/BOUNCY_CASTLE_VERSION = '[0-9.]*'/BOUNCY_CASTLE_VERSION = '1.85'/" {} +
+        - name: verify vendored maven references
+          runs: |
+            set -eux -o pipefail
+
+            base="${target.dir}/usr/share/logstash/vendor/bundle/jruby/3.1.0/gems"
+            unresolved=$(mktemp)
+
+            while IFS= read -r ref_file; do
+              gem_dir=${ref_file%%/lib/*}
+              while IFS='|' read -r group artifact version; do
+                [ -n "$group" ] || continue
+                group_path=${group//./\/}
+                expected="$gem_dir/vendor/jar-dependencies/$group_path/$artifact/$version/$artifact-$version.jar"
+                if [ ! -f "$expected" ]; then
+                  echo "$ref_file -> $expected" >> "$unresolved"
+                fi
+              done < <(sed -nE "s/^[[:space:]]*require_jar\\(['\"]([^'\"]+)['\"],[[:space:]]*['\"]([^'\"]+)['\"],[[:space:]]*['\"]([^'\"]+)['\"]\\).*/\\1|\\2|\\3/p" "$ref_file")
+            done < <(find "$base" -name '*_jars.rb' -type f)
+
+            if [ -s "$unresolved" ]; then
+              echo "ERROR: unresolved vendored Maven references:"
+              cat "$unresolved"
+              exit 1
+            fi
+            rm "$unresolved"
       paths:
         - type: directory
           path: ${source.dir}/patch
