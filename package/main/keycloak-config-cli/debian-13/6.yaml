@@ -1,0 +1,282 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-keycloak-config-cli
+variant: runtime
+tags:
+  - 6.6.0
+  - 6.6.0-r0
+  - 6.6.0-debian13
+  - 6.6.0-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 7a05d3fa52b87adae0d5756738063e7ded982d99
+  GRAALVM_SHADED_ICU4J_VERSION: "78.2"
+  GRAALVM_SHADED_XZ_VERSION: "1.12"
+  GRAALVM_VERSION: 25.5.5.0.3
+  JACKSON2_SHADED_FDP_VERSION: 2.0.1
+  JACKSON3_SHADED_FDP_VERSION: 2.0.1
+  JDK_MAJOR_VERSION: "21"
+  JDK_VERSION: 1:21.0.13.1+2-0
+  LOG4J_API_VERSION: 2.26.1
+  MAVEN_VERSION: 3.10.2-0
+  PACKAGE_HOME: /usr/share/keycloak-config-cli
+  PACKAGE_NAME: keycloak-config-cli-6
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "6.6"
+  SEMVER_MAJOR_VERSION: "6"
+  SEMVER_VERSION: 6.6.0
+  SPRING_SHADED_ASM_VERSION: 9.9.1
+  SPRING_SHADED_CGLIB_LICENSE_TXT_VERSION: "3.3"
+  SPRING_SHADED_CGLIB_VERSION: 3.3.0
+  SPRING_SHADED_JAVAPOET_VERSION: 0.10.0
+  SPRING_SHADED_OBJENESIS_VERSION: "3.5"
+  TRUFFLE_SHADED_ASM_VERSION: "9.8"
+  VERSION: 6.6.0
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: keycloak-config-cli-6
+      work-dir: ${source.dir}/keycloak-config-cli
+      shell: /bin/bash
+      environment:
+        JAVA_HOME: /usr/lib/jvm/temurin-21
+        MAVEN_ARGS: --batch-mode --no-transfer-progress
+      caches:
+        - path: /root/.m2/repository
+      contents:
+        packages:
+          - bash
+          - ca-certificates
+          - coreutils
+          - findutils
+          - grep
+          - libasound2t64
+          - libc6
+          - libgcc-s1
+          - libstdc++6
+          - sed
+          - tzdata
+          - unzip
+          - eclipse-temurin-21-jdk=1:21.0.13.1+2-0
+          - maven=3.10.2-0
+        files:
+          - url: git+https://github.com/adorsys/keycloak-config-cli.git#v6.6.0
+            checksum: 7a05d3fa52b87adae0d5756738063e7ded982d99
+            path: ${source.dir}/keycloak-config-cli
+            spdx:
+              name: keycloak-config-cli
+              version: 6.6.0
+              packages:
+                - name: keycloak-config-cli
+                  purl: pkg:maven/de.adorsys.keycloak/keycloak-config-cli@6.6.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - uses: mvn/mirror@v1
+        - name: check that the log4j-api bump is not a downgrade
+          privileged: true
+          secrets:
+            - id: maven_user
+              env: MAVEN_USER
+              optional: true
+            - id: maven_password
+              env: MAVEN_PASSWORD
+              optional: true
+          runs: |
+            set -eux -o pipefail
+
+            list="$(mktemp)"
+            mvn dependency:list -DincludeScope=runtime -DincludeArtifactIds=log4j-api -DoutputFile="${list}"
+            upstream="$(sed -n -E 's#^ *org\.apache\.logging\.log4j:log4j-api:jar:([^:]+):.*$#\1#p' "${list}")"
+            test -n "${upstream}"
+            test "$(printf '%s\n' "${upstream}" "2.26.1" | sort -V | tail -n 1)" = "2.26.1"
+        - name: bump dependency versions
+          uses: mvn/patch@v1
+          secrets:
+            - id: maven_user
+              env: MAVEN_USER
+              optional: true
+            - id: maven_password
+              env: MAVEN_PASSWORD
+              optional: true
+          with:
+            dependencies: ${source.dir}/patch/mvn-dependencies.json
+            dependencies-key: dependencyManagement.dependencies
+            mvn-root: ${source.dir}/keycloak-config-cli
+        - name: build and test keycloak-config-cli
+          privileged: true
+          secrets:
+            - id: maven_user
+              env: MAVEN_USER
+              optional: true
+            - id: maven_password
+              env: MAVEN_PASSWORD
+              optional: true
+          runs: |
+            set -eux -o pipefail
+
+            mvn -Dmaven.javadoc.skip=true \
+              -Dspring-boot.excludes=io.netty:netty-codec-native-quic,io.netty:netty-codec-classes-quic,io.netty:netty-buffer,io.netty:netty-codec-base,io.netty:netty-common,io.netty:netty-handler,io.netty:netty-resolver,io.netty:netty-transport,io.netty:netty-transport-native-unix-common \
+              package
+        - name: stage keycloak-config-cli jar
+          runs: |
+            set -eux -o pipefail
+
+            install -D -m 0644 target/keycloak-config-cli.jar "${target.dir}/usr/share/keycloak-config-cli/keycloak-config-cli.jar"
+            install -D -m 0644 LICENSE.txt "${target.dir}/usr/share/licenses/keycloak-config-cli-6/LICENSE.txt"
+        - name: verify keycloak-config-cli jar
+          runs: |
+            set -eux -o pipefail
+
+            jar="${target.dir}/usr/share/keycloak-config-cli/keycloak-config-cli.jar"
+            tmp="$(mktemp -d)"
+
+            unzip -p "${jar}" BOOT-INF/classes/application.properties | grep -E '^keycloak\.version=26\.'
+
+            libs="$(unzip -Z1 "${jar}" 'BOOT-INF/lib/*')"
+            test "$(grep -c '^BOOT-INF/lib/netty-' <<< "${libs}")" -eq 0
+            grep -Fx "BOOT-INF/lib/log4j-api-2.26.1.jar" <<< "${libs}"
+            grep -Fx "BOOT-INF/lib/xz-25.5.5.0.3.jar" <<< "${libs}"
+            grep -Fx "BOOT-INF/lib/truffle-api-25.5.5.0.3.jar" <<< "${libs}"
+            unzip -q -j -d "${tmp}" "${jar}" "BOOT-INF/lib/icu4j-25.5.5.0.3.jar" 'BOOT-INF/lib/jackson-core-*.jar' 'BOOT-INF/lib/spring-core-*.jar'
+
+            printf '%s\n' 'class IcuVersion { public static void main(String[] a) { var v = org.graalvm.shadowed.com.ibm.icu.util.VersionInfo.ICU_VERSION; System.out.println(v.getMajor() + "." + v.getMinor()); } }' > "${tmp}/IcuVersion.java"
+            test "$("${JAVA_HOME}/bin/java" -cp "${tmp}/icu4j-25.5.5.0.3.jar" "${tmp}/IcuVersion.java")" = "78.2"
+
+            unzip -p "${tmp}"/jackson-core-2.*.jar META-INF/maven/com.fasterxml.jackson.core/jackson-core/pom.xml | grep -A1 '<artifactId>fastdoubleparser</artifactId>' | grep -F "<version>2.0.1</version>"
+            unzip -p "${tmp}"/jackson-core-3.*.jar META-INF/maven/tools.jackson.core/jackson-core/pom.xml | grep -A1 '<artifactId>fastdoubleparser</artifactId>' | grep -F "<version>2.0.1</version>"
+
+            unzip -p "${tmp}"/spring-core-*.jar META-INF/license.txt | tr -d '\r' > "${tmp}/spring-license.txt"
+            grep -Fx ">>> ASM 9.9.1 (org.ow2.asm:asm:9.9.1):" "${tmp}/spring-license.txt"
+            grep -Fx ">>> CGLIB 3.3 (cglib:cglib:3.3):" "${tmp}/spring-license.txt"
+            grep -Fx ">>> JavaPoet 0.10.0 (com.palantir.javapoet:javapoet:0.10.0):" "${tmp}/spring-license.txt"
+            grep -Fx ">>> Objenesis 3.5 (org.objenesis:objenesis:3.5):" "${tmp}/spring-license.txt"
+        - uses: spdx@v1
+          with:
+            license: Unicode-3.0
+            name: keycloak-config-cli-6-graalvm-icu4j
+            purl: pkg:maven/com.ibm.icu/icu4j@78.2
+            version: 78.2
+        - uses: spdx@v1
+          with:
+            license: Unicode-3.0
+            name: keycloak-config-cli-6-graalvm-icu4j-charset
+            purl: pkg:maven/com.ibm.icu/icu4j-charset@78.2
+            version: 78.2
+        - uses: spdx@v1
+          with:
+            license: 0BSD
+            name: keycloak-config-cli-6-graalvm-xz
+            purl: pkg:maven/org.tukaani/xz@1.12
+            version: 1.12
+        - uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: keycloak-config-cli-6-truffle-asm
+            purl: pkg:maven/org.ow2.asm/asm@9.8
+            version: 9.8
+        - uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: keycloak-config-cli-6-truffle-asm-tree
+            purl: pkg:maven/org.ow2.asm/asm-tree@9.8
+            version: 9.8
+        - uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: keycloak-config-cli-6-truffle-asm-commons
+            purl: pkg:maven/org.ow2.asm/asm-commons@9.8
+            version: 9.8
+        - uses: spdx@v1
+          with:
+            license: MIT
+            name: keycloak-config-cli-6-jackson2-fastdoubleparser
+            purl: pkg:maven/ch.randelshofer/fastdoubleparser@2.0.1
+            version: 2.0.1
+        - uses: spdx@v1
+          with:
+            license: MIT
+            name: keycloak-config-cli-6-jackson3-fastdoubleparser
+            purl: pkg:maven/ch.randelshofer/fastdoubleparser@2.0.1
+            version: 2.0.1
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: keycloak-config-cli-6-spring-objenesis
+            purl: pkg:maven/org.objenesis/objenesis@3.5
+            version: 3.5
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: keycloak-config-cli-6-spring-javapoet
+            purl: pkg:maven/com.palantir.javapoet/javapoet@0.10.0
+            version: 0.10.0
+        - uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: keycloak-config-cli-6-spring-asm
+            purl: pkg:maven/org.ow2.asm/asm@9.9.1
+            version: 9.9.1
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: keycloak-config-cli-6-spring-cglib
+            purl: pkg:maven/cglib/cglib@3.3.0
+            version: 3.3.0
+        - name: java sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: java-archive-cataloger
+            prefix: keycloak-config-cli
+            source: ${target.dir}/usr/share/keycloak-config-cli
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/keycloak-config-cli /opt/docker/sbom/keycloak-config-cli-6-* "${target.dir}/opt/docker/sbom/"
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - eclipse-temurin-21-jre
+            description: Imports JSON and YAML configuration files into Keycloak
+            files:
+              - opt/docker/sbom
+              - usr/share/keycloak-config-cli
+              - usr/share/licenses/keycloak-config-cli-6
+            license: Apache-2.0
+            name: keycloak-config-cli-6
+            rel: 0
+            url: https://github.com/adorsys/keycloak-config-cli
+            version: 6.6.0
+      paths:
+        - type: file
+          path: ${source.dir}/patch/mvn-dependencies.json
+          content: |
+            [
+              {
+                "groupId": "org.apache.logging.log4j",
+                "artifactId": "log4j-api",
+                "version": "2.26.1",
+                "comment": "The newest log4j-api 2.x; quarkus-bom, imported through keycloak-parent, manages 2.26.0. CVE-2026-49844"
+              }
+            ]
+          uid: 0
+          gid: 0
+          mode: "0444"
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
