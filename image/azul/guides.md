@@ -201,13 +201,13 @@ The Azul Docker Hardened Images are available as runtime images that include ful
 - Azul Platform Prime (Zing): High-performance JVM optimized for low-latency, pauseless operation using the C4 GC and
   Falcon JIT.
 
-  - **Available versions**: 11, 17, and 21
+  - **Available versions**: 8, 11, 17, and 21
   - **Tag format**: `<major>-jdk-prime` (example: `21-jdk-prime`)
 
 - Azul Zulu (OpenJDK builds): Production-ready, certified OpenJDK builds from Azul suitable for general-purpose Java
   workloads.
 
-  - **Available versions**: 11, 17, 21, and 25
+  - **Available versions**: 8, 11, 17, 21, and 25
   - **Tag format**: `<major>-jdk-zulu` (examples: `17-jdk-zulu`, `21-jdk-zulu`)
 
 Common characteristics for both variants:
@@ -236,7 +236,7 @@ following table of migration notes:
 | Multi-stage build  | Can use the same image for both build and runtime stages since full JDK is included, or optimize with multi-stage builds.                                                                                                            |
 | TLS certificates   | Docker Hardened Images contain standard TLS certificates by default. There is no need to install TLS certificates.                                                                                                                   |
 | Ports              | Images run as a nonroot user by default. Applications can't bind to privileged ports (below 1024) when running in Kubernetes or in Docker Engine versions older than 20.10. Configure your Java application to use ports above 1024. |
-| Entry point        | Default command is `java --help`. Override with your application's entry point.                                                                                                                                                      |
+| Entry point        | Default command is `java --help` (`java -help` on the Java 8 tags). Override with your application's entry point.                                                                                                                    |
 | No shell           | Images don't contain a shell. Cannot use shell scripts or commands that require shell interpretation.                                                                                                                                |
 | JAVA_HOME          | The JAVA_HOME environment variable is set to `/opt/zing/zing-jdk${MAJOR_VERSION}`. Adjust your scripts if they rely on a different path.                                                                                             |
 | JVM Type           | These images use Azul Zing JVM, not standard OpenJDK. Review any JVM-specific flags or configurations.                                                                                                                               |
@@ -245,7 +245,7 @@ The following steps outline the general migration process.
 
 1. **Find hardened images for your app.**
 
-   Azul Platform Prime images are available in versions 11, 17, and 21. Choose the version that matches your
+   Azul Platform Prime images are available in versions 8, 11, 17, and 21. Choose the version that matches your
    application's requirements.
 
 1. **Update the base image in your Dockerfile.**
@@ -317,7 +317,7 @@ Instead, run Java commands directly or build functionality into your application
 
 ### Entry point
 
-The default command is `java --help`. Always specify your application's entry point:
+The default command is `java --help` (`java -help` on the Java 8 tags). Always specify your application's entry point:
 
 ```docker
 CMD ["java", "-jar", "/app/myapp.jar"]
