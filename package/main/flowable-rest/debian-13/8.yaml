@@ -1,0 +1,391 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-flowable-rest
+variant: runtime
+tags:
+  - 8.0.0
+  - 8.0.0-r0
+  - 8.0.0-debian13
+  - 8.0.0-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-02-27"
+vars:
+  COMMIT_SHA: 0779d68e5a3385b74d8acb8bc37901ff54513249
+  DHI_NATIVE_PROFILE: '#{ target.arch == "amd64" ? ",dhi-epoll-linux-x86_64" : "" }'
+  JDK_MAJOR_VERSION: "21"
+  JDK_VERSION: 1:21.0.13+9-3
+  LICENSE_INVENTORY: inventory.tsv
+  MAVEN_VERSION: 3.10.1-0
+  PACKAGE_HOME: /usr/share/flowable-rest
+  PACKAGE_NAME: flowable-rest-8
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "8.0"
+  SEMVER_MAJOR_VERSION: "8"
+  SEMVER_VERSION: 8.0.0
+  SPRING_BOOT_VERSION: 4.0.10
+  SWAGGER_UI_LIST: swagger-ui-not-shipped.txt
+  VERSION: 8.0.0
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: flowable-rest
+      work-dir: ${source.dir}/flowable-engine
+      environment:
+        JAVA_HOME: /usr/lib/jvm/temurin-21
+        MAVEN_ARGS: --batch-mode --no-transfer-progress
+        MAVEN_HOME: /usr/share/java/maven-3
+      caches:
+        - path: /root/.m2/repository
+      contents:
+        packages:
+          - bash
+          - ca-certificates
+          - coreutils
+          - diffutils
+          - eclipse-temurin-21-jdk=1:21.0.13+9-3
+          - findutils
+          - grep
+          - jq
+          - maven=3.10.1-0
+          - sed
+          - unzip
+          - yq
+        files:
+          - url: git+https://github.com/flowable/flowable-engine.git#flowable-8.0.0
+            checksum: 0779d68e5a3385b74d8acb8bc37901ff54513249
+            path: ${source.dir}/flowable-engine
+            spdx:
+              name: flowable-engine
+              version: 8.0.0
+              packages:
+                - name: flowable-engine
+                  purl: pkg:github/flowable/flowable-engine@flowable-8.0.0
+                  license: Apache-2.0
+                - name: flowable-app-rest
+                  purl: pkg:maven/org.flowable/flowable-app-rest@8.0.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - uses: mvn/mirror@v1
+        - name: keep pristine copies of shipped sources
+          runs: |
+            set -eux -o pipefail
+
+            pristine="${source.dir}/pristine"
+            mkdir -p "$pristine"
+            find . -name pom.xml -print0 | xargs -0 cp --parents -t "$pristine"
+            cp --parents modules/flowable-app-rest/src/main/jib/flowable-entrypoint.sh "$pristine"
+            test -s "$pristine/modules/flowable-app-rest/pom.xml"
+            test -s "$pristine/modules/flowable-app-rest/src/main/jib/flowable-entrypoint.sh"
+        - name: remove vendored swagger ui
+          runs: |
+            set -eux -o pipefail
+
+            docs=modules/flowable-app-rest/src/main/resources/static/docs
+            test -d "$docs"
+            while IFS= read -r f; do
+              test -n "$f"
+              rm "$docs/$f"
+            done < "${source.dir}/patch/swagger-ui-not-shipped.txt"
+            find "$docs" -mindepth 1 -type d -empty -delete
+            test -z "$(find "$docs" -mindepth 1 -print -quit)"
+        - name: apply flowable-rest patches
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/netty-native-transports.patch
+              - ${source.dir}/patch/entrypoint-paths.patch
+        - name: pin dependency versions
+          uses: mvn/patch@v1
+          with:
+            dependencies: ${source.dir}/patch/mvn-dependencies.json
+            dependencies-key: dependencyManagement.dependencies
+            mvn-root: ${source.dir}/flowable-engine/modules/flowable-dependencies
+            properties: ${source.dir}/patch/mvn-properties.json
+        - name: build flowable-rest war
+          privileged: true
+          secrets:
+            - id: maven_user
+              env: MAVEN_USER
+              optional: true
+            - id: maven_password
+              env: MAVEN_PASSWORD
+              optional: true
+          runs: |
+            set -eux -o pipefail
+
+            case "${target.arch}" in
+              amd64 | arm64) ;;
+              *)
+                echo "unsupported target arch: ${target.arch}" >&2
+                exit 1
+                ;;
+            esac
+
+            mvn clean install \
+              -Pdistro,docker${DHI_NATIVE_PROFILE} \
+              -pl :flowable-app-rest -am \
+              -Djib.skip=true \
+              -DskipTests \
+              -Dmaven.javadoc.skip=true
+        - name: stage flowable-rest
+          runs: |
+            set -eux -o pipefail
+
+            war=modules/flowable-app-rest/target/flowable-rest.war
+            test -s "$war"
+            stage="${target.dir}/usr/share/flowable-rest"
+            mkdir -p "$stage"
+            unzip -q "$war" -d "$stage"
+            install -m 0755 modules/flowable-app-rest/src/main/jib/flowable-entrypoint.sh "$stage/flowable-entrypoint.sh"
+            install -m 0644 LICENSE "$stage/LICENSE"
+
+            mkdir -p "${target.dir}/usr/bin"
+            ln -s ../share/flowable-rest/flowable-entrypoint.sh "${target.dir}/usr/bin/flowable-rest"
+
+            licdir="${target.dir}/usr/share/flowable-rest/licenses"
+            mkdir -p "$licdir"
+            cp -a "${source.dir}/licenses/." "$licdir/"
+        - name: assert native jars and classpath
+          runs: |
+            set -eux -o pipefail
+
+            stage="${target.dir}/usr/share/flowable-rest"
+            lib="$stage/WEB-INF/lib"
+            test -d "$lib"
+            test ! -e "$stage/WEB-INF/lib-provided"
+
+            netty="$(find "$lib" -maxdepth 1 -name 'netty-transport-classes-epoll-*.jar' -printf '%f\n' | sed -e 's/^netty-transport-classes-epoll-//' -e 's/\.jar$//')"
+            test -n "$netty"
+            case "${target.arch}" in
+              amd64) allowed="netty-transport-native-epoll-$netty-linux-x86_64.jar" ;;
+              arm64) allowed="" ;;
+              *)
+                echo "unsupported target arch: ${target.arch}" >&2
+                exit 1
+                ;;
+            esac
+            found="$(find "$lib" -maxdepth 1 -name '*.jar' -printf '%f\n' \
+              | grep -E -- '-(linux|osx|macos|darwin|windows|win|freebsd|aix|sunos)-[A-Za-z0-9_]+(-[A-Za-z0-9_]+)?\.jar$' \
+              | sort | tr '\n' ' ' | sed 's/ $//')" || found=""
+            if [ "$found" != "$allowed" ]; then
+              echo "native classifier jars for ${target.arch}: found [$found], allowed [$allowed]" >&2
+              exit 1
+            fi
+
+            idx="$stage/WEB-INF/classpath.idx"
+            test -s "$idx"
+            sed -n 's|^- "WEB-INF/lib/\(.*\)"$|\1|p' "$idx" | sort > /tmp/classpath-idx.txt
+            find "$lib" -maxdepth 1 -name '*.jar' -printf '%f\n' | sort > /tmp/classpath-lib.txt
+            test -s /tmp/classpath-lib.txt
+            diff -u /tmp/classpath-idx.txt /tmp/classpath-lib.txt
+
+            sed '/^#/d' "$stage/flowable-entrypoint.sh" > /tmp/launcher-code.txt
+            test -s /tmp/launcher-code.txt
+            if grep -q '/app' /tmp/launcher-code.txt; then
+              echo "launcher still references /app" >&2
+              exit 1
+            fi
+            grep -qF "/usr/share/flowable-rest/WEB-INF/lib/*" "$stage/flowable-entrypoint.sh"
+
+            docs="$stage/WEB-INF/classes/static/docs"
+            test "$(find "$docs" -mindepth 1 -maxdepth 1 -printf '%f\n')" = "specfile"
+            test -s "$docs/specfile/process/flowable-swagger-process.json"
+        - name: assert license inventory
+          runs: |
+            set -eux -o pipefail
+
+            stage="${target.dir}/usr/share/flowable-rest"
+            lib="$stage/WEB-INF/lib"
+            inventory="${source.dir}/licenses/inventory.tsv"
+            test -s "$inventory"
+
+            sed '/^#/d' "$inventory" | while IFS="$(printf '\t')" read -r coord version targets spdx elected text source; do
+              test -n "$coord"
+              test -n "$version"
+              test -n "$spdx"
+              test -n "$elected"
+              test -n "$source"
+              test -s "${source.dir}/licenses/$text"
+              artifact="$(echo "$coord" | cut -d: -f2)"
+              classifier="$(echo "$coord" | cut -s -d: -f3)"
+              test -n "$artifact"
+              if [ -n "$classifier" ]; then
+                jar="$artifact-$version-$classifier.jar"
+              else
+                jar="$artifact-$version.jar"
+              fi
+              case "$targets" in
+                all | "${target.arch}") echo "$jar" ;;
+                amd64 | arm64) ;;
+                *)
+                  echo "bad targets column for $coord: $targets" >&2
+                  exit 1
+                  ;;
+              esac
+            done | sort > /tmp/inventory-jars.txt
+
+            dups="$(uniq -d /tmp/inventory-jars.txt)"
+            test -z "$dups"
+
+            failed=0
+            while read -r jar; do
+              if [ ! -f "$lib/$jar" ]; then
+                echo "stale licenses/inventory.tsv row: $jar is not shipped for ${target.arch}" >&2
+                failed=1
+              fi
+            done < /tmp/inventory-jars.txt
+
+            find "$lib" -maxdepth 1 -name '*.jar' -printf '%f\n' | sort > /tmp/shipped-jars.txt
+            test -s /tmp/shipped-jars.txt
+            while read -r jar; do
+              unzip -Z1 "$lib/$jar" > /tmp/jar-entries.txt
+              if grep -qiE '(^|/)(LICENSE|NOTICE|COPYING)[^/]*$' /tmp/jar-entries.txt; then
+                continue
+              fi
+              case "$jar" in
+                flowable-*.jar) continue ;;
+              esac
+              if ! grep -qxF "$jar" /tmp/inventory-jars.txt; then
+                echo "$jar embeds no license text and has no licenses/inventory.tsv row" >&2
+                failed=1
+              fi
+            done < /tmp/shipped-jars.txt
+            test "$failed" -eq 0
+        - name: assert modification notices
+          runs: |
+            set -eux -o pipefail
+
+            stage="${target.dir}/usr/share/flowable-rest"
+            pristine="${source.dir}/pristine"
+            notice="Modified by Docker Hardened Images"
+
+            launcher="$stage/flowable-entrypoint.sh"
+            if cmp -s "$pristine/modules/flowable-app-rest/src/main/jib/flowable-entrypoint.sh" "$launcher"; then
+              echo "launcher is unchanged from the tag" >&2
+              exit 1
+            fi
+            grep -qF "$notice" "$launcher"
+
+            apppom="$stage/META-INF/maven/org.flowable/flowable-app-rest/pom.xml"
+            test -s "$apppom"
+            if cmp -s "$pristine/modules/flowable-app-rest/pom.xml" "$apppom"; then
+              echo "flowable-app-rest pom is unchanged from the tag" >&2
+              exit 1
+            fi
+            grep -qF "$notice" "$apppom"
+
+            scratch="$(mktemp -d)"
+            find "$stage/WEB-INF/lib" -maxdepth 1 -name 'flowable-*.jar' | sort > "$scratch/jars.txt"
+            test -s "$scratch/jars.txt"
+            while read -r jar; do
+              unzip -Z1 "$jar" | grep -E '^META-INF/maven/org\.flowable/[^/]+/pom\.xml$' > "$scratch/poms.txt"
+              test -s "$scratch/poms.txt"
+              while read -r entry; do
+                artifact="$(echo "$entry" | cut -d/ -f4)"
+                unzip -p "$jar" "$entry" > "$scratch/pom.xml"
+                matches="$(find "$pristine" -path "*/$artifact/pom.xml" | wc -l)"
+                if [ "$matches" -ne 1 ]; then
+                  echo "expected one pristine pom for $artifact, found $matches" >&2
+                  exit 1
+                fi
+                source_pom="$(find "$pristine" -path "*/$artifact/pom.xml")"
+                if ! cmp -s "$source_pom" "$scratch/pom.xml" && ! grep -qF "$notice" "$scratch/pom.xml"; then
+                  echo "$(basename "$jar") ships a changed $entry without a change notice" >&2
+                  exit 1
+                fi
+              done < "$scratch/poms.txt"
+            done < "$scratch/jars.txt"
+            rm -r "$scratch"
+        - name: flowable-rest maven sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: java-archive-cataloger
+            prefix: flowable-rest
+            source: ${target.dir}/usr/share/flowable-rest
+        - name: assert spring boot loader version
+          runs: |
+            set -eux -o pipefail
+
+            manifest="${target.dir}/usr/share/flowable-rest/META-INF/MANIFEST.MF"
+            test -d "${target.dir}/usr/share/flowable-rest/org/springframework/boot/loader"
+            shipped="$(sed -n 's/^Spring-Boot-Version: *//p' "$manifest" | tr -d '\r')"
+            test "$shipped" = "4.0.10"
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: spring-boot-loader
+            purl: pkg:maven/org.springframework.boot/spring-boot-loader@4.0.10
+            version: 4.0.10
+        - name: stage sbom fragments
+          runs: |
+            set -eux -o pipefail
+
+            sbom=/opt/docker/sbom/flowable-rest/.spdx.flowable-rest.json
+            test -s "$sbom"
+            jq -r '.packages[].externalRefs[]? | select(.referenceType == "purl") | .referenceLocator' "$sbom" > /tmp/sbom-purls.txt
+            grep -q '^pkg:maven/org\.flowable/flowable-engine@' /tmp/sbom-purls.txt
+            if grep -q '^pkg:maven/io\.netty/netty-transport-native-kqueue@' /tmp/sbom-purls.txt; then
+              echo "package sbom lists netty-transport-native-kqueue" >&2
+              exit 1
+            fi
+            epoll="$(grep -c '^pkg:maven/io\.netty/netty-transport-native-epoll@' /tmp/sbom-purls.txt)" || epoll=0
+            case "${target.arch}" in
+              amd64) test "$epoll" -eq 1 ;;
+              arm64) test "$epoll" -eq 0 ;;
+              *) exit 1 ;;
+            esac
+
+            mkdir -p "${target.dir}/opt/docker/sbom"
+            for fragment in flowable-engine flowable-rest spring-boot-loader; do
+              test -d "/opt/docker/sbom/$fragment"
+              cp -a "/opt/docker/sbom/$fragment" "${target.dir}/opt/docker/sbom/"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - dash
+              - eclipse-temurin-21-jre
+              - fonts-dejavu-core
+              - libfontconfig1
+            description: Flowable REST application, the BPMN, CMMN and DMN engines behind a REST API
+            files:
+              - opt/docker/sbom
+              - usr/bin/flowable-rest
+              - usr/share/flowable-rest
+            formats:
+              - deb
+            license: Apache-2.0
+            name: flowable-rest-8
+            rel: 0
+            url: https://www.flowable.org/
+            version: 8.0.0
+      paths:
+        - type: directory
+          path: ${source.dir}/patch
+          uid: 0
+          gid: 0
+          source: package/main/flowable-rest/patch
+        - type: directory
+          path: ${source.dir}/licenses
+          uid: 0
+          gid: 0
+          source: package/main/flowable-rest/licenses
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
