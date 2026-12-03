@@ -292,16 +292,6 @@ contents:
               NEXT_IGNORE_BUILD_ERRORS=true \
               turbo run build --filter=web... --concurrency=1
 
-            mkdir -p "${target.dir}/opt/prisma"
-            npm install -g --no-package-lock --no-save \
-              --prefix "${target.dir}/opt/prisma" \
-              prisma@6.19.3
-
-            # Runtime image has no /usr/bin/env.
-            find "${target.dir}/opt/prisma" -type f \
-              \( -name '*.js' -o -name 'prisma' \) \
-              -exec sed -i '1s|^#!/usr/bin/env node$|#!/usr/local/bin/node|' {} +
-
             mkdir -p "${target.dir}/app/web/.next" \
               "${target.dir}/app/packages/shared/scripts"
 
@@ -343,6 +333,49 @@ contents:
 
             cp ./packages/shared/scripts/cleanup.sql \
               "${target.dir}/app/packages/shared/scripts/cleanup.sql"
+        - name: prepare prisma cli project
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p "${source.dir}/prisma-cli"
+            cat > "${source.dir}/prisma-cli/package.json" << EOF
+            {
+              "name": "prisma-cli",
+              "private": true,
+              "dependencies": {
+                "prisma": "6.19.3"
+              }
+            }
+            EOF
+            npm install --prefix "${source.dir}/prisma-cli" --package-lock-only --ignore-scripts --no-audit --no-fund
+
+            cat > "${source.dir}/prisma-cli-bumps.json" << 'EOF'
+            [
+              { "package": "effect", "version": "3.22.1", "overridePath": [], "comment": "CVE-2026-121707" }
+            ]
+            EOF
+        - name: pin prisma cli effect
+          uses: npm/bump@v2
+          privileged: true
+          with:
+            bumps: ${source.dir}/prisma-cli-bumps.json
+            npm-root: ${source.dir}/prisma-cli
+            omit-dev: false
+        - name: install and stage prisma cli
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            npm ci --prefix "${source.dir}/prisma-cli" --no-audit --no-fund
+
+            mkdir -p "${target.dir}/opt/prisma/lib" "${target.dir}/opt/prisma/bin"
+            cp -a "${source.dir}/prisma-cli/node_modules" "${target.dir}/opt/prisma/lib/"
+            ln -sfn ../lib/node_modules/.bin/prisma "${target.dir}/opt/prisma/bin/prisma"
+
+            find "${target.dir}/opt/prisma" -type f \
+              \( -name '*.js' -o -name 'prisma' \) \
+              -exec sed -i '1s|^#!/usr/bin/env node$|#!/usr/local/bin/node|' {} +
       outputs:
         - source: ${target.dir}/app
           target: /app
