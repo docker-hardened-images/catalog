@@ -3,15 +3,15 @@
 image: dhi.io/pkg-grafana-synthetic-monitoring-agent
 variant: runtime
 tags:
-  - 0.71.1-alpine3.24
-  - 0.71.1-r1-alpine3.24
+  - 0.72.0-alpine3.24
+  - 0.72.0-r0-alpine3.24
 platforms:
   - linux/amd64
   - linux/arm64
 dates:
   release: "2020-06-24"
 vars:
-  COMMIT_SHA: 146de8c9fb84291f8336877dbe20433257ecc2e9
+  COMMIT_SHA: 04e2275a7f1babfb75ed1d891434d19341c59c39
   GOLANG_VERSION: 1.26.11-r1
   K6_CORE_V1_VERSION: v1.8.3
   K6_CORE_V2_VERSION: v2.4.0
@@ -22,11 +22,11 @@ vars:
   K6_V2_SEMVER: 2.0.16
   K6_V2_VERSION: v2.0.16
   PACKAGE_NAME: grafana-synthetic-monitoring-agent-0
-  REL: "1"
-  SEMVER_MAJOR_MINOR_VERSION: "0.71"
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.72"
   SEMVER_MAJOR_VERSION: "0"
-  SEMVER_VERSION: 0.71.1
-  VERSION: 0.71.1
+  SEMVER_VERSION: 0.72.0
+  VERSION: 0.72.0
 contents:
   repositories:
     - https://dhi.io/apk/alpine/v3.24/main
@@ -53,15 +53,15 @@ contents:
           - golang-1.26=1.26.11-r1
           - golang-1.26-oci-config=1.26.11-r1
         files:
-          - url: git+https://github.com/grafana/synthetic-monitoring-agent.git#v0.71.1
-            checksum: 146de8c9fb84291f8336877dbe20433257ecc2e9
+          - url: git+https://github.com/grafana/synthetic-monitoring-agent.git#v0.72.0
+            checksum: 04e2275a7f1babfb75ed1d891434d19341c59c39
             path: /go/src/github.com/grafana/synthetic-monitoring-agent
             spdx:
               name: grafana-synthetic-monitoring-agent
-              version: 0.71.1
+              version: 0.72.0
               packages:
                 - name: grafana-synthetic-monitoring-agent
-                  purl: pkg:dhi/grafana-synthetic-monitoring-agent@0.71.1
+                  purl: pkg:dhi/grafana-synthetic-monitoring-agent@0.72.0
                   license: Apache-2.0 AND AGPL-3.0-only
             uid: 0
             gid: 0
@@ -87,6 +87,16 @@ contents:
                 - name: xk6-sm-v2
                   purl: pkg:golang/github.com/grafana/xk6-sm/v2@2.0.16
                   license: AGPL-3.0-only
+            uid: 0
+            gid: 0
+          - url: https://jslib.k6.io/jsonpath/1.0.2/index.js
+            checksum: sha256:e0d77fdb405ad0c1050153869f75d2e7cc72bc7bed567c9090e5a3fdc053671f
+            path: /go/k6-test-fixtures/jsonpath.js
+            uid: 0
+            gid: 0
+          - url: https://jslib.k6.io/url/1.0.0/index.js
+            checksum: sha256:43812073b0b2fdb09edd506098ea9247d6d16c373894d8e843864e5df813dddd
+            path: /go/k6-test-fixtures/url.js
             uid: 0
             gid: 0
       pipeline:
@@ -212,17 +222,6 @@ contents:
           with:
             deps: []
             download: true
-        - name: test agent
-          runs: |
-            set -eux -o pipefail
-
-            if [ "false" = "true" ]; then
-              export GOFIPS140=v1.0.0
-              export GODEBUG=fips140=on
-            fi
-
-            GOMAXPROCS=1 CGO_ENABLED=0 go test -count=1 -p 1 -parallel=1 \
-              -skip '^(TestNewScript|TestSettingsToScript)$' ./...
         - name: test xk6-sm v1
           runs: |
             set -eux -o pipefail
@@ -306,6 +305,31 @@ contents:
             output: ${target.dir}/usr/libexec/sm-k6-dev/k6-v2
             packages: .
             strip: false
+        - name: test agent
+          runs: |
+            set -eux -o pipefail
+
+            k6_dir="$PWD/dist/${target.os}-${target.arch}"
+            install -d "$k6_dir/bin"
+            install -m 0755 "${target.dir}/usr/libexec/sm-k6/k6-v1" "${target.dir}/usr/libexec/sm-k6/k6-v2" "$k6_dir"
+            ln -s ../k6-v1 "$k6_dir/bin/k6"
+
+            multihttp=internal/prober/multihttp
+            jsonpath_url=https://jslib.k6.io/jsonpath/1.0.2/index.js
+            url_url=https://jslib.k6.io/url/1.0.0/index.js
+            grep -qF "$jsonpath_url" "$multihttp/script.tmpl"
+            grep -qF "$url_url" "$multihttp/script.tmpl"
+            sed -i \
+              -e "s|https://jslib\.k6\.io/jsonpath/1\.0\.2/index\.js|file:///go/k6-test-fixtures/jsonpath.js|g" \
+              -e "s|https://jslib\.k6\.io/url/1\.0\.0/index\.js|file:///go/k6-test-fixtures/url.js|g" \
+              "$multihttp/script.tmpl" "$multihttp"/testdata/*.js
+
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+              export GODEBUG=fips140=on
+            fi
+
+            PATH="$k6_dir/bin:$PATH" GOMAXPROCS=1 CGO_ENABLED=0 go test -count=1 -p 1 -parallel=1 ./...
         - name: verify binaries and build flags
           runs: |
             set -eux -o pipefail
@@ -317,7 +341,7 @@ contents:
               test -x "$bin"
               go version -m "$bin" | grep -F 'CGO_ENABLED=0'
               go version -m "$bin" | grep -F -- '-trimpath=true'
-              if readelf -SW "$bin" | grep -qE '[[:space:]]\.debug_[^[:space:]]*[[:space:]]'; then
+              if readelf -SW "$bin" | grep -E '[[:space:]]\.debug_[^[:space:]]*[[:space:]]' >/dev/null; then
                 echo "runtime binary must not contain DWARF debug sections" >&2
                 exit 1
               fi
@@ -330,8 +354,8 @@ contents:
               test -x "$bin"
               go version -m "$bin" | grep -F 'CGO_ENABLED=0'
               go version -m "$bin" | grep -F -- '-ldflags=-linkmode=internal'
-              readelf -SW "$bin" | grep -qE '[[:space:]]\.debug_info[[:space:]]'
-              if go version -m "$bin" | grep -q -- '-trimpath=true'; then
+              readelf -SW "$bin" | grep -E '[[:space:]]\.debug_info[[:space:]]' >/dev/null
+              if go version -m "$bin" | grep -F -- '-trimpath=true' >/dev/null; then
                 echo "dev binary must not be built with -trimpath" >&2
                 exit 1
               fi
@@ -344,7 +368,7 @@ contents:
               if [ "false" = "true" ]; then
                 go version -m "$bin" | grep -F 'GOFIPS140=v1.0.0'
               else
-                if go version -m "$bin" | grep -q 'GOFIPS140='; then
+                if go version -m "$bin" | grep -F 'GOFIPS140=' >/dev/null; then
                   echo "non-FIPS binary must not carry GOFIPS140" >&2
                   exit 1
                 fi
@@ -376,15 +400,15 @@ contents:
           with:
             license: Apache-2.0 AND AGPL-3.0-only
             name: grafana-synthetic-monitoring-agent-0
-            purl: pkg:dhi/grafana-synthetic-monitoring-agent@0.71.1
-            version: 0.71.1
+            purl: pkg:dhi/grafana-synthetic-monitoring-agent@0.72.0
+            version: 0.72.0
         - name: stage sbom
           runs: |
             set -eux -o pipefail
 
             sbom=/opt/docker/sbom/grafana-synthetic-monitoring-agent-0/.spdx.grafana-synthetic-monitoring-agent-0.json
             test -s "$sbom"
-            grep -q -F 'pkg:dhi/grafana-synthetic-monitoring-agent@0.71.1' "$sbom"
+            grep -q -F 'pkg:dhi/grafana-synthetic-monitoring-agent@0.72.0' "$sbom"
             if grep -q -F 'pkg:golang/github.com/grafana/synthetic-monitoring-agent@' "$sbom"; then
               echo "SBOM must name the patched agent with the DHI PURL" >&2
               exit 1
@@ -436,7 +460,7 @@ contents:
               - opt/docker/sbom
             license: Apache-2.0 AND AGPL-3.0-only
             name: grafana-synthetic-monitoring-agent-0
-            rel: 1
+            rel: 0
             subpackages:
               - depends:
                   - ca-certificates-bundle
@@ -454,7 +478,7 @@ contents:
                     source: usr/share/licenses/grafana-synthetic-monitoring-agent-0-dev
                 name: grafana-synthetic-monitoring-agent-0-dev
             url: https://github.com/grafana/synthetic-monitoring-agent
-            version: 0.71.1
+            version: 0.72.0
       paths:
         - type: file
           path: /go/src/patch/dhi-disable-usage-reports-default.patch
