@@ -32,6 +32,21 @@ rm .browserslistrc
 
 npm ci
 
+# Backport of the XSRF protocol-relative fix for CVE-2025-66035
+# (GHSA-58c5-g7wp-6w37) to @angular/common 14.3.0, the Angular line this UI
+# is locked to. git apply is used because it is in the build packages on
+# both distros; patch is not. The asserts fail the build if the installed
+# tree is not the 14.3.0 the patch was written against, or if the patched
+# condition is missing from any bundle.
+ANGULAR_COMMON="node_modules/@angular/common"
+XSRF_PATCH="${SOURCE_DIR}/patch/angular-common-14-xsrf-protocol-relative.patch"
+test "$(jq -r .version "${ANGULAR_COMMON}/package.json")" = "14.3.0"
+git apply --check -p1 --directory="${ANGULAR_COMMON}" "${XSRF_PATCH}"
+git apply -p1 --directory="${ANGULAR_COMMON}" "${XSRF_PATCH}"
+for f in fesm2015/http.mjs fesm2020/http.mjs esm2020/http/src/xsrf.mjs; do
+  grep -q "lcUrl.startsWith('//')" "${ANGULAR_COMMON}/${f}"
+done
+
 # npm sbom --omit=dev also drops production dependencies that a dev
 # dependency requires too (@angular/core, rxjs, lodash and others here), so
 # take the full lockfile SBOM and keep the name@version pairs npm query
