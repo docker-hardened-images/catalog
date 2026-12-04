@@ -125,7 +125,7 @@ apply_npm_patch() {
 
 apply_npm_patch "diff" "diff-8.0.3.tgz"
 apply_npm_patch "tar" "tar-7.5.21.tgz"
-apply_npm_patch "minimatch" "minimatch-11.0.1.tgz"
+apply_npm_patch "minimatch" "minimatch-11.0.8.tgz"
 # minimatch 11.x depends on @isaacs/nonrecursive-glob-match; the tarball copy does not
 # include node_modules, so install that dependency beside the patched minimatch tree.
 install_npm_tarball_into() {
@@ -140,7 +140,7 @@ install_npm_tarball_into() {
   rm -rf "$tmp_dir"
 }
 while IFS= read -r -d '' mm_dir; do
-  install_npm_tarball_into "$mm_dir/node_modules/@isaacs/nonrecursive-glob-match" "isaacs-nonrecursive-glob-match-1.0.1.tgz"
+  install_npm_tarball_into "$mm_dir/node_modules/@isaacs/nonrecursive-glob-match" "isaacs-nonrecursive-glob-match-1.1.0.tgz"
 done < <(find "$VENV/lib" -type d -path '*/nodejs_wheel/lib/node_modules/npm/node_modules/minimatch' -print0)
 apply_npm_patch "glob" "glob-14.0.2.tgz"
 # glob 14 depends on path-scurry ^3. nodejs_wheel still ships 2.0.2 at the
