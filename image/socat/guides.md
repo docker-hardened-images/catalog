@@ -129,6 +129,19 @@ FIPS variants include `fips` in the variant name and tag. They come in both runt
 variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
 cryptographic operations. For example, usage of MD5 fails in FIPS variants.
 
+### Platform differences
+
+The socat binary is built differently depending on the base distribution:
+
+- **Alpine (alpine-3.23, alpine-3.24):** socat is compiled with readline support. The `READLINE` address type works as
+  expected. Helper scripts (`socat-broker.sh`, `socat-chain.sh`, `socat-mux.sh`) and the man page are not included in
+  the image; install the `socat-scripts` (helper scripts) and `socat-doc` (man page) APKs in a dev image if you need
+  them.
+
+- **Debian (debian-13):** socat is compiled without readline support and with TCP wrappers (libwrap). The `READLINE`
+  address type is not available; use `STDIN`/`STDOUT` instead. libwrap is linked in; socat checks `/etc/hosts.allow` and
+  `/etc/hosts.deny` only when a listening address sets the `tcpwrap` option.
+
 ## Migrate to a Docker Hardened Image
 
 To migrate your application to a Docker Hardened Image, you must update your Dockerfile. At minimum, you must update the
