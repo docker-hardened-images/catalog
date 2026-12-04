@@ -1,0 +1,58 @@
+schemaVersion: '3'
+kind: mixin
+displayName: Hermes Agent host sessions
+description: Retain Hermes Agent session state on the host across sandbox removal
+licenses:
+  - Apache-2.0
+args:
+  version:
+    required: true
+    buildArg: VERSION
+    pattern: ^[0-9]+\.[0-9]+\.[0-9]+$
+version: ${{ kit.args.version }}
+requires:
+  - hermes-agent
+capabilities:
+  - type: com.docker.sandbox/host-mount@1
+    config:
+      path: /home/agent/hermes-history
+      mode: '0700'
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: |
+            set -eu
+            case "${SANDBOX_NAME:-}" in
+              ""|.|..|*/*) echo 'SANDBOX_NAME must be one path segment' >&2; exit 1 ;;
+            esac
+            state=/home/agent/.hermes
+            history="/home/agent/hermes-history/$SANDBOX_NAME"
+            mkdir -p "$state" "$history"
+            for name in sessions memories skills; do
+              link="$state/$name"
+              target="$history/$name"
+              mkdir -p "$target"
+              if [ -L "$link" ]; then
+                [ "$(readlink "$link")" = "$target" ] || { echo "Refusing unexpected symlink: $link" >&2; exit 1; }
+                continue
+              fi
+              if [ -e "$link" ]; then
+                rmdir "$link" || { echo "Cannot replace existing state: $link" >&2; exit 1; }
+              fi
+              ln -s "$target" "$link"
+            done
+            [ -e "$history/state.db" ] || /opt/hermes-agent/app/.venv/bin/python -c 'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute("VACUUM"); db.close()' "$history/state.db"
+            for name in state.db state.db-wal state.db-shm; do
+              link="$state/$name"
+              target="$history/$name"
+              if [ -L "$link" ]; then
+                [ "$(readlink "$link")" = "$target" ] || { echo "Refusing unexpected symlink: $link" >&2; exit 1; }
+                continue
+              fi
+              [ ! -e "$link" ] || { echo "Cannot replace existing state: $link" >&2; exit 1; }
+              ln -s "$target" "$link"
+            done
+          user: agent
+          env:
+            - SANDBOX_NAME
+          description: Link session database, transcripts, memories and skills into this sandbox's host directory

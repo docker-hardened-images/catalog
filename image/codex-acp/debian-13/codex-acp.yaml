@@ -1,0 +1,120 @@
+# syntax=dhi.io/build:2-debian13
+
+name: Codex ACP adapter (mixin)
+image: dhi.io/codex-acp
+output: squashed
+variant: runtime
+tags:
+  - 2.13.0
+  - latest
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  CODEX_RANGE: ^0.172.0
+  NODE_VERSION: 24.23.0-0
+  VERSION: 2.13.0
+contents:
+  builds:
+    - name: install-codex-acp
+      caches:
+        - path: /root/.npm
+      contents:
+        repositories:
+          - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+        keyring:
+          - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+        packages:
+          - bash
+          - ca-certificates
+          - coreutils
+          - findutils
+          - grep
+          - nodejs-24=24.23.0-0
+          - npm
+      pipeline:
+        - name: install
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            npm install -g --ignore-scripts --prefix /opt/codex-acp \
+              "@agentclientprotocol/codex-acp@2.13.0"
+
+            pkg=/opt/codex-acp/lib/node_modules/@agentclientprotocol/codex-acp
+            grep -q "\"version\": \"2.13.0\"" "$pkg/package.json"
+            test "$(node -p 'require(process.argv[1]).dependencies["@openai/codex"]' "$pkg/package.json")" = "^0.172.0"
+
+            find /opt/codex-acp -type d -path "*/@openai/codex-*/vendor" -prune -exec rm -rf {} +
+            ! find /opt/codex-acp -type f -name codex | grep -q .
+
+            node "${source.dir}/patch-reused-subagents.mjs" "$pkg/dist/index.js"
+        - name: node_modules sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: javascript-package-cataloger
+            prefix: codex-acp
+            source: /opt/codex-acp
+      paths:
+        - type: file
+          path: ${source.dir}/patch-reused-subagents.mjs
+          uid: 0
+          gid: 0
+          source: image/codex-acp/scripts/patch-reused-subagents.mjs
+      outputs:
+        - source: /opt/codex-acp
+          target: /opt/codex-acp
+          uid: 0
+          gid: 0
+        - source: /opt/docker/sbom/codex-acp
+          target: /opt/docker/sbom/codex-acp
+          uid: 0
+          gid: 0
+    - name: node-runtime
+      contents:
+        repositories:
+          - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+        keyring:
+          - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+        packages:
+          - bash
+          - coreutils
+          - grep
+          - nodejs-24=24.23.0-0
+          - sed
+      pipeline:
+        - name: stage the nodejs-24 record
+          runs: |
+            set -eux -o pipefail
+
+            d="${source.dir}/nodejs-24"
+            mkdir -p "$d/etc" "$d/var/lib/dpkg"
+            sed -n '/^Package: nodejs-24$/,/^$/p' /var/lib/dpkg/status > "$d/var/lib/dpkg/status"
+            grep -qx "Version: 24.23.0-0" "$d/var/lib/dpkg/status"
+            cp /etc/os-release "$d/etc/os-release"
+        - name: nodejs-24 sbom
+          uses: sbom@v1
+          with:
+            prefix: nodejs-24
+            source: ${source.dir}/nodejs-24
+      outputs:
+        - source: /usr/bin/node
+          target: /usr/local/bin/node
+          uid: 0
+          gid: 0
+          mode: "0755"
+        - source: /opt/docker/sbom/nodejs-24
+          target: /opt/docker/sbom/nodejs-24
+          uid: 0
+          gid: 0
+environment:
+  CODEX_PATH: /usr/local/bin/codex
+paths:
+  - type: symlink
+    path: /usr/local/bin/codex-acp
+    uid: 0
+    gid: 0
+    source: /opt/codex-acp/bin/codex-acp
+annotations:
+  org.opencontainers.image.description: A minimal Codex ACP adapter kit mixin image
+  org.opencontainers.image.licenses: Apache-2.0

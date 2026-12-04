@@ -1,0 +1,69 @@
+# syntax=dhi.io/build:2-debian13
+
+name: GitHub SSH 1.x (mixin)
+image: dhi.io/github-ssh
+output: squashed
+variant: runtime
+tags:
+  - 1.2.1
+  - latest
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-11-13"
+vars:
+  GITHUB_SSH_ECDSA: p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM
+  GITHUB_SSH_ED25519: +DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+  GITHUB_SSH_KEY_COUNT: "3"
+  GITHUB_SSH_RSA: uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s
+  SEMVER_MAJOR_VERSION: "1"
+  VERSION: 1.2.1
+contents:
+  builds:
+    - name: github-host-keys
+      contents:
+        packages:
+          - bash
+          - coreutils
+          - grep
+          - jq
+          - openssh-client
+        files:
+          - url: https://api.github.com/meta
+            path: ${source.dir}/meta.json
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: write known_hosts
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p /out
+            jq -er '.ssh_keys | if type == "array" and length > 0 and all(.[]; type == "string" and length > 0) then .[] | "github.com " + . else error("missing SSH host keys") end' \
+              "${source.dir}/meta.json" > /out/known_hosts
+            ssh-keygen -l -f /out/known_hosts
+            test "$(ssh-keygen -l -f /out/known_hosts | wc -l)" = "$(wc -l < /out/known_hosts)"
+            n=$(wc -l < /out/known_hosts)
+            if [ "$n" != "3" ]; then
+              echo "GitHub serves $n host keys but GITHUB_SSH_KEY_COUNT is 3: update the tracked vars" >&2
+              exit 1
+            fi
+            got=$(ssh-keygen -l -f /out/known_hosts | cut -d ' ' -f 2 | sort)
+            want=$(printf 'SHA256:%s\n' "+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" "p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM" "uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s" | sort)
+            if [ "$got" != "$want" ]; then
+              echo "GitHub's host key fingerprints differ from the tracked GITHUB_SSH_* vars; a new key type needs its own var in track and in want" >&2
+              exit 1
+            fi
+            grep -q '^github\.com ssh-ed25519 ' /out/known_hosts
+            grep -q '^github\.com ecdsa-sha2-nistp256 ' /out/known_hosts
+            grep -q '^github\.com ssh-rsa ' /out/known_hosts
+      outputs:
+        - source: /out/known_hosts
+          target: /usr/share/github-ssh/known_hosts
+          uid: 0
+          gid: 0
+          mode: "0644"
+annotations:
+  org.opencontainers.image.description: GitHub SSH - GitHub host keys and bounded runtime SSH authentication
+  org.opencontainers.image.licenses: Apache-2.0

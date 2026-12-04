@@ -1,0 +1,115 @@
+# syntax=dhi.io/build:2-debian13
+
+name: Claude Code ACP adapter (mixin)
+image: dhi.io/claude-acp
+output: squashed
+variant: runtime
+tags:
+  - latest
+  - 0.114.0
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  NODE_VERSION: 24.23.0-0
+  VERSION: 0.114.0
+contents:
+  builds:
+    - name: install-claude-agent-acp
+      caches:
+        - path: /root/.npm
+      contents:
+        repositories:
+          - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+        keyring:
+          - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+        packages:
+          - bash
+          - ca-certificates
+          - coreutils
+          - findutils
+          - grep
+          - nodejs-24=24.23.0-0
+          - npm
+      pipeline:
+        - name: install
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            npm install -g --ignore-scripts --prefix /opt/claude-agent-acp \
+              "@agentclientprotocol/claude-agent-acp@0.114.0"
+
+            pkg=/opt/claude-agent-acp/lib/node_modules/@agentclientprotocol/claude-agent-acp
+            grep -q "\"version\": \"0.114.0\"" "$pkg/package.json"
+            test -f "$pkg/dist/index.js"
+
+            find /opt/claude-agent-acp -type d -path "*/@anthropic-ai/claude-agent-sdk-*" -prune -exec rm -rf {} +
+            ! find /opt/claude-agent-acp -type f -name claude | grep -q .
+        - name: node_modules sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: javascript-package-cataloger
+            prefix: claude-agent-acp
+            source: /opt/claude-agent-acp
+      outputs:
+        - source: /opt/claude-agent-acp
+          target: /opt/claude-agent-acp
+          uid: 0
+          gid: 0
+        - source: /opt/docker/sbom/claude-agent-acp
+          target: /opt/docker/sbom/claude-agent-acp
+          uid: 0
+          gid: 0
+    - name: node-runtime
+      contents:
+        repositories:
+          - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+        keyring:
+          - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+        packages:
+          - bash
+          - coreutils
+          - grep
+          - nodejs-24=24.23.0-0
+          - sed
+      pipeline:
+        - name: stage the nodejs-24 record
+          runs: |
+            set -eux -o pipefail
+
+            d="${source.dir}/nodejs-24"
+            mkdir -p "$d/etc" "$d/var/lib/dpkg"
+            sed -n '/^Package: nodejs-24$/,/^$/p' /var/lib/dpkg/status > "$d/var/lib/dpkg/status"
+            grep -qx "Version: 24.23.0-0" "$d/var/lib/dpkg/status"
+            cp /etc/os-release "$d/etc/os-release"
+        - name: nodejs-24 sbom
+          uses: sbom@v1
+          with:
+            prefix: nodejs-24
+            source: ${source.dir}/nodejs-24
+      outputs:
+        - source: /usr/bin/node
+          target: /usr/local/bin/node
+          uid: 0
+          gid: 0
+          mode: "0755"
+        - source: /opt/docker/sbom/nodejs-24
+          target: /opt/docker/sbom/nodejs-24
+          uid: 0
+          gid: 0
+paths:
+  - type: file
+    path: /usr/local/libexec/claude-agent-acp-wrapper.mjs
+    uid: 0
+    gid: 0
+    mode: "0755"
+    source: image/claude-acp/scripts/claude-agent-acp-wrapper.mjs
+  - type: symlink
+    path: /usr/local/bin/claude-agent-acp
+    uid: 0
+    gid: 0
+    source: /usr/local/libexec/claude-agent-acp-wrapper.mjs
+annotations:
+  org.opencontainers.image.description: A minimal Claude Code ACP adapter kit mixin image
+  org.opencontainers.image.licenses: Apache-2.0

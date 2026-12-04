@@ -1,0 +1,88 @@
+schemaVersion: "3"
+displayName: Playwright
+description: Playwright CLI and test runner with headless Chromium for sandbox agents
+kind: mixin
+version: "${{ kit.args.version }}"
+args:
+  version:
+    required: true
+    pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    description: Playwright release carried by the DHI package
+    buildArg: PLAYWRIGHT_VERSION
+  nodeVersion:
+    default: "24"
+    enum: ["22", "24", "26"]
+    description: DHI Node.js major to install only when Node is absent
+provides: ["playwright@${{ kit.args.version }}"]
+requires:
+  - coreutils
+  - grep
+  - apt-get
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      install:
+        allow:
+          - deb.debian.org
+          - dhi.io
+          - download.docker.com
+          - cli.github.com
+      runtime:
+        allow:
+          - cdn.playwright.dev
+          - playwright.download.prss.microsoft.com
+          - storage.googleapis.com
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: |
+            set -eu
+            set -- chromium chromium-common chromium-headless-shell
+            command -v node >/dev/null 2>&1 || set -- "$@" "nodejs-${{ kit.args.nodeVersion }}"
+            if ! command -v npm >/dev/null 2>&1 || ! command -v npx >/dev/null 2>&1; then
+              set -- "$@" npm
+            fi
+            apt-get update
+            apt-get install -y --no-install-recommends "$@"
+            . /etc/profile.d/playwright-env.sh
+            playwright install-deps chromium
+            rm -rf /var/lib/apt/lists/*
+          user: "0"
+          env: [HTTP_PROXY, HTTPS_PROXY]
+          description: Install Chromium, native libraries and missing Node or npm
+        - command: |
+            set -eu
+            file=/etc/sandbox-persistent.sh
+            line='. /etc/profile.d/playwright-env.sh'
+            grep -qFx "$line" "$file" 2>/dev/null || printf '\n%s\n' "$line" >> "$file"
+          user: "0"
+          description: Expose Playwright modules and browsers in non-login Bash shells
+  - type: com.docker.sandbox/agent-context@1
+    optional: true
+    config: &agent-context
+      content: |
+        ## Playwright
+
+        Playwright and @playwright/test are installed globally. Run
+        `playwright --version` to see the installed release. Use
+        `npx playwright test` for suites or `require('playwright')` in a
+        Node script. NODE_PATH includes the global module directory.
+        A project with local node_modules uses its local packages.
+
+        Chromium and its headless shell are installed through apt. Only
+        Chromium is provisioned. The sandbox has no display server, so use
+        headless mode for screenshots, PDFs, traces and videos. Headed mode,
+        codegen and the UI runner need a display server you supply.
+
+        PLAYWRIGHT_BROWSERS_PATH points to /opt/ms-playwright. Keep this
+        setting. The directory is writable by the agent so a project with
+        a different Playwright pin can run `npx playwright install chromium`
+        to download its matching revision. Browser CDN hosts are allowed.
+        Firefox and WebKit need extra native libraries as well as downloads.
+
+        External sites under test need their own network-policy grants.
+        Browser-download permissions do not grant access to those sites.
+  - type: com.docker.sandbox/agent-context@2
+    optional: true
+    config: *agent-context
+licenses: [Apache-2.0]

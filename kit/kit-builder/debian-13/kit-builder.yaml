@@ -1,0 +1,173 @@
+schemaVersion: '3'
+displayName: Kit Builder
+description: DHI workload with Docker Engine, Buildx, and QEMU for building kits across architectures.
+kind: workload
+provides:
+  - kit-builder@${{ kit.args.version }}
+providesFrom:
+  bash: /usr/bin/bash
+  curl: /usr/bin/curl
+  git: /usr/bin/git
+  docker: /usr/bin/docker
+  docker-engine: /usr/bin/dockerd
+  docker-buildx: /usr/libexec/docker/cli-plugins/docker-buildx
+  glibc: /usr/bin/ldd
+  openssl: /usr/bin/openssl
+  coreutils: /usr/bin/env
+  flock: /usr/bin/flock
+  grep: /usr/bin/grep
+  sed: /usr/bin/sed
+  libgcc: /usr/share/sandbox/lib/libgcc_s.so.1
+version: ${{ kit.args.version }}
+args:
+  version:
+    required: true
+    pattern: ^[0-9]+\.[0-9]+\.[0-9]+$
+    buildArg: VERSION
+    description: Kit Builder policy revision
+  volumeSize:
+    default: 10g
+    pattern: ^[0-9]+(\.[0-9]+)?\s*([kKmMgGtT]i?[bB]?)?$
+    description: Size of the persistent Docker image and build cache volume
+  buildkitExpose:
+    default: 'false'
+    enum:
+      - 'false'
+      - 'true'
+    description: Let BuildKit listen on TCP for the host's remote driver (unauthenticated root build API)
+  buildkitPort:
+    default: '3330'
+    pattern: ^[0-9]{4,5}$
+    description: In-container TCP port BuildKit listens on when buildkitExpose is true
+capabilities:
+  - type: com.docker.sandbox/privileged@1
+    description: Runs Docker-in-Docker and registers QEMU emulators
+  - type: com.docker.sandbox/volume@1
+    config:
+      path: /var/lib/docker
+      size: ${{ kit.args.volumeSize }}
+    description: Persists Docker images and build cache across sandbox restarts
+  - type: com.docker.sandbox/long-running@1
+    description: Keep the builder available between build clients
+  - type: com.docker.sandbox/kit-registry@1
+    description: Push built kit images into the runtime's image store
+  - type: com.docker.sandbox/port@1
+    config:
+      name: buildkit
+      container: ${{ kit.args.buildkitPort }}
+      transport: tcp
+  - type: com.docker.sandbox/resources@1
+    config:
+      cpu: 4
+      memory: 8g
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - '**'
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      startup:
+        - command:
+            - sh
+            - -c
+            - |
+              set -eu
+              if docker info >/dev/null 2>&1; then
+                exit 0
+              fi
+              if ! pgrep -x dockerd >/dev/null 2>&1; then
+                exec dockerd >/var/log/dockerd.log 2>&1
+              fi
+          user: '0'
+          background: true
+          description: Start the Docker daemon
+        - command:
+            - sh
+            - -c
+            - |
+              set -eu
+              i=0
+              until docker info >/dev/null 2>&1; do
+                i=$((i + 1))
+                [ "$i" -lt 60 ] || { echo "dockerd did not come up" >&2; exit 1; }
+                sleep 1
+              done
+              if [ ! -e /proc/sys/fs/binfmt_misc/register ]; then
+                mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+              fi
+              if ! ls /proc/sys/fs/binfmt_misc/qemu-* >/dev/null 2>&1; then
+                docker run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install all
+              fi
+          user: '0'
+          description: Register QEMU emulators for multi-arch builds
+        - command:
+            - sh
+            - -c
+            - |
+              set -eu
+              i=0
+              until [ -f /usr/local/share/ca-certificates/proxy-ca.crt ]; do
+                i=$((i + 1))
+                [ "$i" -lt 15 ] || break
+                sleep 1
+              done
+              addrs='--addr unix:///run/buildkit/buildkitd.sock'
+              if [ '${{ kit.args.buildkitExpose }}' = true ]; then
+                addrs="--addr tcp://0.0.0.0:${{ kit.args.buildkitPort }} $addrs"
+              fi
+              if ! docker buildx inspect sbx-builder >/dev/null 2>&1; then
+                docker buildx create --name sbx-builder \
+                  --driver docker-container \
+                  --driver-opt network=host \
+                  --buildkitd-flags "$addrs" \
+                  ${HTTPS_PROXY:+--driver-opt env.HTTPS_PROXY="$HTTPS_PROXY"} \
+                  ${HTTP_PROXY:+--driver-opt env.HTTP_PROXY="$HTTP_PROXY"} \
+                  --bootstrap --use
+              fi
+              if docker inspect buildx_buildkit_sbx-builder0 >/dev/null 2>&1; then
+                docker cp /etc/ssl/certs/ca-certificates.crt \
+                  buildx_buildkit_sbx-builder0:/etc/ssl/certs/ca-certificates.crt
+              fi
+          user: '1000'
+          env:
+            - HTTP_PROXY
+            - HTTPS_PROXY
+          description: Bootstrap the agent's container-driver buildx builder
+  - type: com.docker.sandbox/agent-context@1
+    optional: true
+    config: &id001
+      filename: AGENTS.md
+      content: |
+        ## Kit builder sandbox
+
+        This sandbox builds kit images with Docker-in-Docker.
+
+        - Build a kit: `docker buildx build . -f <kit>.yaml` — the buildx
+          builder `sbx-builder` (docker-container driver) is already selected.
+        - Multi-arch builds work via registered QEMU emulators:
+          `docker buildx build --platform linux/amd64,linux/arm64 .`
+        - Export for the host: add `--output type=oci,dest=out.tar`.
+        - The engine store under /var/lib/docker persists across restarts and
+          serves as the build cache.
+
+        ### Attach from the host
+
+        Off by default. Create the sandbox with
+        `--kit-arg buildkitExpose=true` and BuildKit also listens on TCP
+        ${{ kit.args.buildkitPort }} (`--kit-arg buildkitPort=…` to move
+        it), which the runtime publishes to a host port. Read the mapping
+        from `sbx kit builder status`, then:
+
+            docker buildx create --name sbx-remote --driver remote \
+              tcp://127.0.0.1:<host-port> --use
+            docker buildx build --builder sbx-remote . -f <kit>.yaml
+
+        Re-create the remote builder if the host port changes after a
+        sandbox recreate. That endpoint is an unauthenticated root build
+        API, so only turn it on where the host binds loopback.
+  - type: com.docker.sandbox/agent-context@2
+    optional: true
+    config: *id001
+licenses:
+  - Apache-2.0

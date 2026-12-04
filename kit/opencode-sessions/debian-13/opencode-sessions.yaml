@@ -1,0 +1,58 @@
+schemaVersion: "3"
+displayName: OpenCode host sessions
+description: Retain OpenCode sessions, snapshots, and credentials on the host across sandbox removal
+licenses: [Apache-2.0]
+kind: mixin
+args:
+  version:
+    required: true
+    pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    description: Revision of the session-linking hook
+    buildArg: VERSION
+version: ${{ kit.args.version }}
+requires: ["opencode"]
+capabilities:
+  - type: com.docker.sandbox/host-mount@1
+    config:
+      path: /home/agent/opencode-history
+      mode: "0700"
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: |
+            set -eu
+            umask 077
+            case "${SANDBOX_NAME:-}" in
+              "" | . | .. | */*)
+                printf 'SANDBOX_NAME must be one path segment, got: "%s"\n' "${SANDBOX_NAME:-}" >&2
+                exit 1
+                ;;
+            esac
+            if [ -n "${OPENCODE_DB:-}" ] || { [ -n "${XDG_DATA_HOME:-}" ] && [ "$XDG_DATA_HOME" != /home/agent/.local/share ]; }; then
+              printf 'OpenCode host sessions requires the default data directory and database; unset OPENCODE_DB and use the default XDG_DATA_HOME.\n' >&2
+              exit 1
+            fi
+            state="/home/agent/.local/share/opencode"
+            history="/home/agent/opencode-history/$SANDBOX_NAME"
+            if [ -L "$history" ]; then
+              printf 'Refusing unexpected history symlink: %s\n' "$history" >&2
+              exit 1
+            fi
+            mkdir -p /home/agent/.local/share "$history"
+            if [ -L "$state" ]; then
+              if [ "$(readlink "$state")" != "$history" ]; then
+                printf 'Refusing to replace unexpected symlink: %s\n' "$state" >&2
+                exit 1
+              fi
+              exit 0
+            fi
+            # rmdir refuses nonempty data and mounted volumes without moving
+            # an existing database away from its WAL or hiding local state.
+            if [ -e "$state" ] && ! rmdir "$state"; then
+              printf 'Cannot replace %s; move existing state to the host directory first.\n' "$state" >&2
+              exit 1
+            fi
+            ln -s "$history" "$state"
+          user: agent
+          env: [SANDBOX_NAME, XDG_DATA_HOME, OPENCODE_DB]
+          description: Link OpenCode data to this sandbox's host-shared directory

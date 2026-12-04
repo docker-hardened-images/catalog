@@ -1,0 +1,46 @@
+schemaVersion: '3'
+displayName: Docker Agent host sessions
+description: Retain Docker Agent session database on the host across sandbox removal
+licenses:
+  - Apache-2.0
+kind: mixin
+args:
+  version:
+    required: true
+    buildArg: VERSION
+version: ${{ kit.args.version }}
+requires:
+  - docker-agent
+capabilities:
+  - type: com.docker.sandbox/host-mount@1
+    config:
+      path: /home/agent/docker-agent-history
+      mode: '0700'
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: |
+            set -eu
+            case "${SANDBOX_NAME:-}" in
+              "" | . | .. | */*) echo 'SANDBOX_NAME must be one path segment' >&2; exit 1 ;;
+            esac
+            state=/home/agent/.cagent
+            history="/home/agent/docker-agent-history/$SANDBOX_NAME"
+            mkdir -p "$state" "$history"
+            for name in session.db session.db-wal session.db-shm; do
+              link="$state/$name"
+              target="$history/$name"
+              if [ -L "$link" ]; then
+                [ "$(readlink "$link")" = "$target" ] || { echo "Refusing unexpected symlink: $link" >&2; exit 1; }
+                continue
+              fi
+              if [ -e "$link" ]; then
+                echo "Cannot replace $link; move existing state to the host directory first." >&2
+                exit 1
+              fi
+              ln -s "$target" "$link"
+            done
+          user: agent
+          env:
+            - SANDBOX_NAME
+          description: Link the session database and SQLite sidecars to a per-sandbox host directory

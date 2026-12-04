@@ -1,0 +1,119 @@
+# syntax=dhi.io/build:2-debian13
+
+name: Docker Agent (mixin)
+image: dhi.io/docker-agent-mixin
+output: squashed
+variant: runtime
+tags:
+  - latest
+  - 1.170.0
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  ARCH: '#{ target.arch }'
+  COMMIT_SHA: 41ff78b8eafa2a0028e87eea137feb2e87f7dcf7
+  KIT_NAME: docker-agent
+  PATCH_SOURCE: image/docker-agent-mixin/patch
+  VERSION: 1.170.0
+contents:
+  builds:
+    - name: install-docker-agent
+      work-dir: /go/src/github.com/docker/docker-agent
+      caches:
+        - path: /go/pkg/mod
+      contents:
+        repositories:
+          - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+        keyring:
+          - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+        packages:
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - gcc
+          - golang-1.27
+          - grep
+          - libc6-dev
+          - patch
+        files:
+          - url: git+https://github.com/docker/docker-agent.git#v1.170.0
+            checksum: 41ff78b8eafa2a0028e87eea137feb2e87f7dcf7
+            path: /go/src/github.com/docker/docker-agent
+            spdx:
+              name: docker-agent
+              version: 1.170.0
+              packages:
+                - name: docker-agent
+                  purl: pkg:golang/github.com/docker/docker-agent@1.170.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: make ACP pricing test independent of network
+          uses: patch@v1
+          with:
+            options: -p1
+            patch: ${source.dir}/patch/offline-acp-pricing.patch
+        - name: update go dependencies
+          uses: go/bump@v2
+          with:
+            deps:
+              - github.com/klauspost/compress@v1.20.2
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.45.0
+            download: true
+        - name: test updated dependencies
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=1 go test -trimpath -tags no_audio ./pkg/telemetry/... ./pkg/acp/...
+        - name: build
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            extra-args: -trimpath
+            ldflags:
+              - -s -w -linkmode=external
+              - -X github.com/docker/docker-agent/pkg/version.Version=v1.170.0
+              - -X github.com/docker/docker-agent/pkg/version.Commit=41ff78b8eafa2a0028e87eea137feb2e87f7dcf7
+            output: ${target.dir}/opt/docker-agent/bin/docker-agent
+            tags: no_audio
+        - name: verify version
+          runs: |
+            set -eux -o pipefail
+
+            ${target.dir}/opt/docker-agent/bin/docker-agent version | grep -Fw "v1.170.0"
+      paths:
+        - type: directory
+          path: ${source.dir}/patch
+          uid: 0
+          gid: 0
+          source: image/docker-agent-mixin/patch
+      outputs:
+        - source: ${target.dir}/opt/docker-agent
+          target: /opt/docker-agent
+          uid: 0
+          gid: 0
+        - source: /opt/docker/sbom/docker-agent
+          target: /opt/docker/sbom/docker-agent
+          uid: 0
+          gid: 0
+environment:
+  DOCKER_AGENT_AUTO_UPDATE: "0"
+  DOCKER_AGENT_HIDE_TELEMETRY_BANNER: "1"
+  DOCKER_AGENT_NO_TOUR: "1"
+  TELEMETRY_ENABLED: "false"
+paths:
+  - type: directory
+    path: /usr/local/bin
+    uid: 0
+    gid: 0
+    mode: "0755"
+  - type: symlink
+    path: /usr/local/bin/docker-agent
+    uid: 0
+    gid: 0
+    source: /opt/docker-agent/bin/docker-agent
+annotations:
+  org.opencontainers.image.description: A minimal Docker Agent kit mixin image
+  org.opencontainers.image.licenses: Apache-2.0
