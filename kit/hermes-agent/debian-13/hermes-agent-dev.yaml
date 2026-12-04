@@ -153,18 +153,72 @@ capabilities:
             - SBX_CRED_OPENROUTER_MODE
             - SBX_CRED_COPILOT_MODE
           description: Resolve which of the anthropic/openai/openrouter/copilot credentials are genuinely bound, record the result for the entrypoint and `sbx exec` shells, and pin the active provider in config.yaml (Anthropic, then OpenAI, then Copilot; OpenRouter or nothing bound keeps the image default)
+        - command:
+            - sh
+            - -c
+            - |
+              set -eu
+              [ -n "${MCP_GATEWAY_URL:-}" ] || exit 0
+              HOME="${HOME:-/home/agent}"
+              CONFIG_PATH="${HERMES_HOME:-$HOME/.hermes}/config.yaml"
+              GATEWAY_URL="$MCP_GATEWAY_URL"
+              GATEWAY_TOKEN_NAME="${MCP_SENTINEL_TOKEN_NAME:-mcp-gateway}"
+              export CONFIG_PATH GATEWAY_URL GATEWAY_TOKEN_NAME
+              # Hermes only learns about an HTTP MCP server from mcp_servers in
+              # config.yaml, and `hermes mcp add` prompts, so merge the entry with
+              # the YAML library Hermes itself ships. Only url and the
+              # Authorization header are owned here; other keys on the entry stay.
+              exec /opt/hermes-agent/app/.venv/bin/python - <<'PY'
+              import os, stat
+              from ruamel.yaml import YAML
+
+              path = os.environ["CONFIG_PATH"]
+              yaml = YAML()
+              yaml.preserve_quotes = True
+              yaml.indent(mapping=2, sequence=4, offset=2)
+              yaml.width = 4096
+              config, mode = {}, 0o600
+              if os.path.exists(path):
+                  mode = stat.S_IMODE(os.stat(path).st_mode)
+                  with open(path, encoding="utf-8") as f:
+                      config = yaml.load(f) or {}
+              if not isinstance(config, dict):
+                  raise SystemExit(f"hermes-mcp-gateway: {path} is not a mapping; MCP gateway not registered")
+
+              def mapping(parent, key):
+                  if not isinstance(parent.get(key), dict):
+                      parent[key] = {}
+                  return parent[key]
+
+              entry = mapping(mapping(config, "mcp_servers"), "mcp-gateway")
+              entry["url"] = os.environ["GATEWAY_URL"]
+              mapping(entry, "headers")["Authorization"] = "Bearer " + os.environ["GATEWAY_TOKEN_NAME"]
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              tmp = path + ".mcp-gateway.tmp"
+              fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+              with os.fdopen(fd, "w", encoding="utf-8") as f:
+                  yaml.dump(config, f)
+              os.chmod(tmp, mode)
+              os.replace(tmp, path)
+              PY
+          user: '1000'
+          env:
+            - HERMES_HOME
+            - MCP_GATEWAY_URL
+            - MCP_SENTINEL_TOKEN_NAME
+          description: Register the sandbox MCP gateway in Hermes's config.yaml when one is reserved
   - type: com.docker.sandbox/agent-context@1
     config:
       filename: AGENTS.md
       directory: /home/agent
-      content: Hermes is installed at /usr/local/bin/hermes. Credentials are proxy-managed. Do not print or replace credential sentinels. Runtime package installation is disabled; the image includes the Anthropic and ACP extras.
+      content: Hermes is installed at /usr/local/bin/hermes. Credentials are proxy-managed. Do not print or replace credential sentinels. Runtime package installation is disabled; the image includes the Anthropic, ACP and MCP extras.
     optional: true
   - type: com.docker.sandbox/agent-context@2
     optional: true
     config:
       filename: AGENTS.md
       directory: /home/agent
-      content: Hermes is installed at /usr/local/bin/hermes. Credentials are proxy-managed. Do not print or replace credential sentinels. Runtime package installation is disabled; the image includes the Anthropic and ACP extras.
+      content: Hermes is installed at /usr/local/bin/hermes. Credentials are proxy-managed. Do not print or replace credential sentinels. Runtime package installation is disabled; the image includes the Anthropic, ACP and MCP extras.
   - type: com.docker.sandbox/agent-sessions@1
     optional: true
     config:

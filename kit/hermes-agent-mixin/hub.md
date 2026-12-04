@@ -24,8 +24,8 @@ This kit has no create-time kit arguments.
 Bind the provider credentials you use on the host. Supported services are `anthropic`, `openai`, `openrouter`, and
 `copilot`. For example, run `sbx secret set openrouter`. Credentials remain proxy-managed.
 
-The kit includes the Anthropic and ACP extras in a private Python 3.14 environment. Runtime package installation in that
-environment is disabled.
+The kit includes the Anthropic, ACP and MCP extras in a private Python 3.14 environment. Runtime package installation in
+that environment is disabled.
 
 Run `hermes model` to choose a provider and model. For Anthropic, use an API key or an existing host-managed Claude
 subscription login. An API key takes priority when both are available.
