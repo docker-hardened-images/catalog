@@ -1,0 +1,259 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-kai-scheduler-binder
+variant: runtime
+tags:
+  - 0.14.14-alpine3.24
+  - 0.14.14-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-03-30"
+  end-of-life: "2027-03-30"
+vars:
+  COMMIT_SHA: c992897afdb80191d59eeee8cbdf789bce864bfe
+  GO_RELEASE: 1.26.11
+  GOLANG_VERSION: 1.26.11-r1
+  KAI_MODULE: github.com/kai-scheduler/KAI-scheduler
+  PACKAGE_NAME: kai-scheduler-binder-0.14
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.14"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.14.14
+  VERSION: 0.14.14
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: kai-scheduler-binder-0.14
+      work-dir: /go/src/github.com/kai-scheduler/KAI-scheduler
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - golang-1.26=1.26.11-r1
+          - golang-1.26-oci-config=1.26.11-r1
+        files:
+          - url: git+https://github.com/kai-scheduler/KAI-scheduler.git#v0.14.14
+            checksum: c992897afdb80191d59eeee8cbdf789bce864bfe
+            path: /go/src/github.com/kai-scheduler/KAI-scheduler
+            spdx:
+              name: kai-scheduler-binder
+              version: 0.14.14
+              packages:
+                - name: kai-scheduler-binder
+                  purl: pkg:golang/github.com/kai-scheduler/KAI-scheduler@0.14.14
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.11/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.11/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies (0.14 only)
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.62.0
+              - go.opentelemetry.io/otel/trace@v1.47.0
+              - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.47.0
+              - github.com/google/cel-go@v0.30.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go test -count=1 $(go list ./cmd/binder/... ./pkg/binder/... | grep -v /integration_tests)
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/version.buildDate=$(date -ud @${SOURCE_DATE_EPOCH} +'%Y-%m-%dT%H:%M:%SZ')
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/version.gitCommit=c992897afdb80191d59eeee8cbdf789bce864bfe
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/version.gitVersion=v0.14.14
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/version.gitTreeState=clean
+            output: ${target.dir}/usr/bin/kai-scheduler-binder
+            packages: ./cmd/binder
+        - name: build dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/version.buildDate=$(date -ud @${SOURCE_DATE_EPOCH} +'%Y-%m-%dT%H:%M:%SZ')
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/version.gitCommit=c992897afdb80191d59eeee8cbdf789bce864bfe
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/version.gitVersion=v0.14.14
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/scheduler/version.gitTreeState=clean
+            output: ${target.dir}/usr/bin/kai-scheduler-binder-dev
+            packages: ./cmd/binder
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/kai-scheduler-binder
+            devbin=${target.dir}/usr/bin/kai-scheduler-binder-dev
+            test -x "$runtime"
+            test -x "$devbin"
+
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+
+            grep -qF -- 'trimpath=true' /tmp/runtime-buildinfo.txt
+            grep -qE -- '-ldflags=.*-w' /tmp/runtime-buildinfo.txt
+            if grep -E -- '-ldflags=.*-s( |$)' /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt; then
+              echo "upstream does not strip the symbol table" >&2
+              exit 1
+            fi
+            if grep -E -- '-ldflags=.*-w( |$)' /tmp/dev-buildinfo.txt; then
+              echo "the -dev build must keep DWARF" >&2
+              exit 1
+            fi
+            grep -qF 'CGO_ENABLED=0' /tmp/runtime-buildinfo.txt
+            grep -qF 'CGO_ENABLED=0' /tmp/dev-buildinfo.txt
+
+            if [ "false" = "true" ]; then
+              grep -qF 'GOFIPS140=v1.0.0' /tmp/runtime-buildinfo.txt
+              grep -qF 'DefaultGODEBUG=fips140=on' /tmp/runtime-buildinfo.txt
+            else
+              if grep -F -e 'GOFIPS140=v1.0.0' -e 'fips140=on' /tmp/runtime-buildinfo.txt; then
+                echo "the non-FIPS build must not enable FIPS 140-3 mode" >&2
+                exit 1
+              fi
+            fi
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/kai-scheduler/KAI-scheduler
+            runtime=${target.dir}/usr/bin/kai-scheduler-binder
+            devbin=${target.dir}/usr/bin/kai-scheduler-binder-dev
+            lic=${target.dir}/usr/share/licenses/kai-scheduler-binder
+            devlic=${target.dir}/usr/share/licenses/kai-scheduler-binder-dev
+
+            binmods() {
+              go version -m "$1" | awk '
+                $1 == "dep" { n++; path[n] = $2; ver[n] = $3; next }
+                $1 == "=>" {
+                  if ($2 != path[n]) { print "path-changing replace: " path[n] " => " $2 > "/dev/stderr"; bad = 1 }
+                  ver[n] = $3
+                  next
+                }
+                END { for (i = 1; i <= n; i++) print path[i], ver[i]; exit bad }
+              ' | sort -u
+            }
+            binmods "$runtime" > /tmp/bin-mods.txt
+            binmods "$devbin" > /tmp/dev-mods.txt
+            test -s /tmp/bin-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dev-mods.txt
+
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{with .Replace}}{{.Path}} {{.Version}} {{.Dir}}{{else}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}{{end}}' ./cmd/binder \
+              | awk 'NF' | sort -u > /tmp/dep-mods-raw.txt
+            awk '$1 != $2 { print "path-changing replace: " $1 " => " $2 > "/dev/stderr"; bad = 1 } END { exit bad }' /tmp/dep-mods-raw.txt
+            awk '{ print $1, $3, $4 }' /tmp/dep-mods-raw.txt > /tmp/dep-mods-dirs.txt
+            awk '{ print $1, $2 }' /tmp/dep-mods-dirs.txt | sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+
+            test -s "$src/LICENSE"
+            grep -q 'Apache License' "$src/LICENSE"
+            test -s "$src/NOTICE"
+            install -d "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 "$src/NOTICE" "$lic/NOTICE"
+            case "0.14" in
+              0.12 | 0.14 | 0.16 | 0.18)
+                test ! -e "$src/COPYRIGHT"
+                ;;
+              *)
+                test -s "$src/COPYRIGHT"
+                install -m 0644 "$src/COPYRIGHT" "$lic/COPYRIGHT"
+                ;;
+            esac
+
+            test "$(go env GOVERSION)" = "go1.26.11"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+            test -s /go/src/go-license/PATENTS
+            install -m 0644 /go/src/go-license/LICENSE "$lic/third_party/go/LICENSE"
+            install -m 0644 /go/src/go-license/PATENTS "$lic/third_party/go/PATENTS"
+
+            while read -r path version dir; do
+              test -n "$dir"
+              test -d "$dir"
+              dest="$lic/third_party/$path"
+              found=$(find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) | wc -l)
+              if [ "$found" -lt 1 ]; then
+                echo "no license files for $path $version" >&2
+                exit 1
+              fi
+              install -d "$dest"
+              find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) \
+                -exec install -m 0644 {} "$dest/" \;
+            done < /tmp/dep-mods-dirs.txt
+
+            cp /tmp/bin-mods.txt "$lic/third_party/MODULES.txt"
+            test -s "$lic/LICENSE"
+            test -s "$lic/third_party/MODULES.txt"
+            while read -r path version; do
+              test -n "$(ls -A "$lic/third_party/$path")"
+            done < "$lic/third_party/MODULES.txt"
+
+            cp -a "$lic" "$devlic"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/kai-scheduler-binder/.spdx.kai-scheduler-binder.json
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/kai-scheduler-binder "${target.dir}/opt/docker/sbom/"
+            cp -a "${target.dir}/opt/docker/sbom/kai-scheduler-binder" "${target.dir}/opt/docker/sbom/kai-scheduler-binder-dev"
+            test -s "${target.dir}/opt/docker/sbom/kai-scheduler-binder/.spdx.kai-scheduler-binder.json"
+            test -s "${target.dir}/opt/docker/sbom/kai-scheduler-binder-dev/.spdx.kai-scheduler-binder.json"
+        - uses: dhi/build-pkg:0
+          with:
+            commit: c992897afdb80191d59eeee8cbdf789bce864bfe
+            description: KAI Scheduler binder, binds pods to nodes and manages GPU resource reservations for the KAI Kubernetes scheduler
+            files:
+              - usr/bin/kai-scheduler-binder
+              - usr/share/licenses/kai-scheduler-binder
+              - opt/docker/sbom/kai-scheduler-binder
+            license: Apache-2.0
+            name: kai-scheduler-binder-0.14
+            rel: 0
+            subpackages:
+              - description: KAI Scheduler binder debug build with DWARF symbols
+                files:
+                  - path: usr/bin/kai-scheduler-binder
+                    source: usr/bin/kai-scheduler-binder-dev
+                  - path: usr/share/licenses/kai-scheduler-binder
+                    source: usr/share/licenses/kai-scheduler-binder-dev
+                  - path: opt/docker/sbom/kai-scheduler-binder
+                    source: opt/docker/sbom/kai-scheduler-binder-dev
+                name: kai-scheduler-binder-0.14-dev
+            url: https://github.com/kai-scheduler/KAI-scheduler
+            version: 0.14.14
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
