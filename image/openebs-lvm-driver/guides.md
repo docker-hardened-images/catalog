@@ -52,15 +52,7 @@ lvmPlugin:
     repository: openebs-lvm-driver
     tag: <tag>
 
-lvmNode:
-  securityContext:
-    runAsUser: 0
-    runAsGroup: 0
 ```
-
-**Note**: The Docker Hardened Image runs as the `nonroot` user by default, but the OpenEBS LVM driver needs write access
-to the kubelet plugin directory to create the CSI socket. The upstream Helm chart does not currently support
-initContainers to fix directory permissions, so running as root is required.
 
 3. Install OpenEBS LVM LocalPV using the values file:
 
@@ -102,7 +94,6 @@ their tag.
 - Runtime variants are designed to run your application in production. These images are intended to be used either
   directly or as the FROM image in the final stage of a multi-stage build. These images typically:
 
-  - Run as a nonroot user
   - Do not include a shell or a package manager
   - Contain only the minimal set of libraries needed to run the app
 
