@@ -71,7 +71,8 @@ node -e '
     "fast-uri@3": "3.1.9", // CVE-2026-75899, CVE-2026-75931, CVE-2026-75975, CVE-2026-76172, GHSA-qw65-cvwx-89v3, GHSA-58mr-gqgx-xq4g, GHSA-hrr3-gc8f-f4qj, CVE-2026-110095, CVE-2026-110180, CVE-2026-110306, CVE-2026-110725
     "axios": "1.20.0", // CVE-2026-101898, CVE-2026-101899, CVE-2026-101900, CVE-2026-101901, CVE-2026-101902, CVE-2026-101903, CVE-2026-101904, CVE-2026-101905, CVE-2026-101906, CVE-2026-101907, CVE-2026-101908, CVE-2026-101909
     "basic-ftp": "6.2.4", // CVE-2026-102990, CVE-2026-126345, CVE-2026-126346
-    "fast-xml-parser@5": "5.12.0", // CVE-2026-126066
+    // fast-xml-parser stays at the 5.12.1 that the pinned upstream lockfile
+    // resolves for both of its importers, so it needs no override here.
     "axios-cache-interceptor": "1.12.3", // typed against axios 1.19+, needed to compile update-check with axios 1.20
     "@types/node": "26.2.0", // pnpm deploy requires one peer graph; match the upstream catalog version
     "brace-expansion@5": "5.0.12", // CVE-2026-102276, CVE-2026-102277, CVE-2026-102278
@@ -85,7 +86,8 @@ node -e '
     "hono@4": "4.13.16", // CVE-2026-126355, CVE-2026-126356, CVE-2026-126357, CVE-2026-126358, CVE-2026-126359
     "follow-redirects": "1.16.2", // CVE-2026-116689
     "joi": "18.3.1", // CVE-2026-118772
-    "minimatch": "11.0.1", // CVE-2026-118764
+    // minimatch 10.x copies are pinned by patch/pnpm-bumps.json, which the
+    // bump step checks against the workspace; the catalog covers the 11.x copies.
     "zod@4": "4.6.6", // CVE-2023-54404
     "undici@6": "6.29.1", // CVE-2026-109383, CVE-2026-109869, CVE-2026-109924, CVE-2026-109932, CVE-2026-87018
     "undici@7": "7.30.1", // CVE-2026-109383, CVE-2026-109829, CVE-2026-109869, CVE-2026-109841, CVE-2026-109924, CVE-2026-109932, CVE-2026-87018, CVE-2026-87029
@@ -135,13 +137,23 @@ node -e '
   // isolated-vm 7.0.1 does not compile under GCC 15 without <cstdint>; the
   // patch rides in through pnpm patchedDependencies (see patch/ for the why).
   fs.mkdirSync("patches", { recursive: true });
-  const patch = fs.readFileSync(process.env.SOURCE_DIR + "/patch/isolated-vm-cstdint.patch", "utf8");
-  const patchBody = patch.indexOf("--- a/");
-  if (patchBody < 0) throw new Error("isolated-vm patch has no unified diff body");
-  fs.writeFileSync("patches/isolated-vm@7.0.1.patch", "diff --git a/src/lib/timer.h b/src/lib/timer.h\n" + patch.slice(patchBody));
+  // Each patch in patch/ is written under the package it applies to, with the
+  // file its diff changes. The diff body starts at its first "--- a/" line.
+  const vendored = [
+    ["isolated-vm-cstdint.patch", "isolated-vm@7.0.1", "src/lib/timer.h"],
+    ["node-gyp-tar8.patch", "node-gyp@12.4.0", "lib/install.js"],
+    ["sqlite3-extract-sync.patch", "sqlite3@6.0.1", "deps/extract.js"],
+  ];
+  const patchedEntries = vendored.map(([file, pkg, target]) => {
+    const patch = fs.readFileSync(process.env.SOURCE_DIR + "/patch/" + file, "utf8");
+    const patchBody = patch.indexOf("--- a/");
+    if (patchBody < 0) throw new Error(file + " has no unified diff body");
+    fs.writeFileSync("patches/" + pkg + ".patch", "diff --git a/" + target + " b/" + target + "\n" + patch.slice(patchBody));
+    return "  \"" + pkg + "\": \"patches/" + pkg + ".patch\"";
+  });
   const buildsAnchor = "\nallowBuilds:\n";
   if (!ws.includes(buildsAnchor)) throw new Error("pnpm-workspace.yaml has no allowBuilds map");
-  ws = ws.replace(buildsAnchor, "\npatchedDependencies:\n  \"isolated-vm@7.0.1\": \"patches/isolated-vm@7.0.1.patch\"\n" + buildsAnchor);
+  ws = ws.replace(buildsAnchor, "\npatchedDependencies:\n" + patchedEntries.join("\n") + "\n" + buildsAnchor);
   fs.writeFileSync(wsFile, ws);
 '
 pnpm --store-dir="${PNPM_STORE_DIR}" install --recursive --lockfile-only
@@ -243,8 +255,11 @@ node -e '
 # Top-level await exits 13 when a promise never settles, and the marker check
 # below fails the build unless every probe ran.
 probe=$(node --input-type=module -e '
+  import { createServer } from "node:http";
   import { createRequire } from "node:module";
-  import { realpathSync } from "node:fs";
+  import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+  import { tmpdir } from "node:os";
+  import { join } from "node:path";
   const here = createRequire(process.cwd() + "/");
   const api = realpathSync(here.resolve("./node_modules/@directus/api/package.json"));
   const r = createRequire(api);
@@ -269,12 +284,158 @@ probe=$(node --input-type=module -e '
   const text = snappy.uncompressSync(snappy.compressSync("dhi"), { asBuffer: false });
   if (text !== "dhi") throw new Error("snappy round trip returned " + text);
   console.log("native addons ok: argon2, isolated-vm, sqlite3 " + row.v + ", snappy, sharp with libvips " + sharp.versions.vips);
+  // Marketplace install path: the shipped InstallationManager from the packaged
+  // @directus/api runs download(), extract({ file, cwd }) through the packaged tar,
+  // the manifest parse, and the move into EXTENSIONS_PATH/.registry/<id>. The
+  // registry is a loopback fixture that serves a benign npm pack archive. The
+  // build root has no tar binary, so the archive is written by the same packaged
+  // tar (create) and then installed by the manager.
+  const tarVersion = JSON.parse(readFileSync(realpathSync(r.resolve("tar/package.json")), "utf8")).version;
+  if (Number(tarVersion.split(".")[0]) !== 8) throw new Error("installed tar is " + tarVersion + ", expected major 8");
+  const { create } = r("tar");
+  // download() first asks the registry for its API version and refuses any
+  // mismatch, so the fixture answers with the version the installed client expects.
+  const registryText = readFileSync(realpathSync(r.resolve("@directus/extensions-registry")), "utf8");
+  const supported = /SUPPORTED_VERSION = "([^"]+)"/.exec(registryText);
+  if (!supported) throw new Error("extensions-registry does not declare SUPPORTED_VERSION");
+  const work = mkdtempSync(join(tmpdir(), "dhi-mkt-"));
+  const src = join(work, "src");
+  mkdirSync(join(src, "package", "dist"), { recursive: true });
+  writeFileSync(join(src, "package", "package.json"), JSON.stringify({
+    name: "dhi-smoke-extension", version: "1.0.0", type: "module", main: "dist/index.js",
+    "directus:extension": { type: "hook", path: "dist/index.js", source: "src/index.ts", host: "^12.0.0" },
+  }));
+  writeFileSync(join(src, "package", "dist", "index.js"), "export default () => {};\n");
+  const archive = join(work, "fixture.tgz");
+  await create({ gzip: true, file: archive, cwd: src }, ["package"]);
+  const archiveBytes = readFileSync(archive);
+  const versionId = "dhi-smoke-extension-1.0.0";
+  const server = createServer((req, res) => {
+    // download() adds ?sandbox=true when MARKETPLACE_TRUST is the sandbox default,
+    // so the route is matched on the path alone.
+    const path = new URL(req.url, "http://127.0.0.1").pathname;
+    if (path === "/version") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ version: supported[1] }));
+      return;
+    }
+    if (path === "/download/" + versionId) {
+      res.setHeader("content-type", "application/gzip");
+      res.end(archiveBytes);
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const extensionsPath = join(work, "extensions");
+  const tempPath = join(work, "temp");
+  // @directus/env reads these when the manager module loads, so they are set first.
+  process.env.TEMP_PATH = tempPath;
+  process.env.EXTENSIONS_PATH = extensionsPath;
+  process.env.MARKETPLACE_REGISTRY = "http://127.0.0.1:" + server.address().port;
+  const { InstallationManager } = await import("@directus/api/extensions/lib/installation/manager");
+  await new InstallationManager().install(versionId);
+  server.closeAllConnections();
+  server.close();
+  const installed = join(extensionsPath, ".registry", versionId);
+  const manifest = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
+  if (manifest["directus:extension"]?.type !== "hook") throw new Error("extension type not installed");
+  if (!existsSync(join(installed, "dist", "index.js"))) throw new Error("extension entry not installed");
+  if (existsSync(join(tempPath, "marketplace", versionId))) throw new Error("manager left its temp directory behind");
+  rmSync(work, { recursive: true, force: true });
+  console.log("extension install ok: " + manifest.name + "@" + manifest.version + " via InstallationManager into .registry/" + versionId + " with tar " + tarVersion);
+  // The registry client arms a six hour timer for its API version cache, which
+  // would keep the event loop of this probe alive after the markers print.
+  process.exit(0);
 ')
 printf '%s\n' "${probe}"
 case "${probe}" in
   *"native addons ok"*) ;;
   *) echo "native addon probe did not complete" >&2; exit 1 ;;
 esac
+case "${probe}" in
+  *"extension install ok"*) ;;
+  *) echo "extension install probe did not complete" >&2; exit 1 ;;
+esac
+
+# npm_config_nodedir above makes node-gyp skip its header download, which is the
+# branch the tar 8 patch changes. This check runs the patched node-gyp install
+# against a loopback server that serves the installed headers in the upstream
+# archive layout (node-vX/include/node, with a SHASUMS256.txt). node-gyp must
+# fetch the archive, verify its checksum, and extract node.h. The same server
+# then serves a wrong digest and a SHASUMS256.txt without the archive's entry;
+# node-gyp must refuse both at its checksum comparison and leave no headers behind.
+if [ -f /usr/include/node/node_api.h ]; then
+  NODE_GYP_JS="${node_gyp}" HEADERS_DIR=/usr/include/node node --input-type=module -e '
+    import { execFile } from "node:child_process";
+    import { createHash } from "node:crypto";
+    import { createServer } from "node:http";
+    import { createRequire } from "node:module";
+    import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+    import { tmpdir } from "node:os";
+    import { join } from "node:path";
+    import { promisify } from "node:util";
+    const run = promisify(execFile);
+    // The build root has no tar binary. The archive is packed with the tar that
+    // node-gyp itself resolves; the code under test is the download path of node-gyp.
+    const { create } = createRequire(process.env.NODE_GYP_JS)("tar");
+    const version = process.version;
+    const name = "node-" + version + "-headers.tar.gz";
+    const work = mkdtempSync(join(tmpdir(), "dhi-gyp-"));
+    const served = join(work, "served", version);
+    mkdirSync(served, { recursive: true });
+    const stage = join(work, "stage", "node-" + version, "include");
+    mkdirSync(stage, { recursive: true });
+    cpSync(process.env.HEADERS_DIR, join(stage, "node"), { recursive: true });
+    await create({ gzip: true, file: join(served, name), cwd: join(work, "stage") }, ["node-" + version]);
+    const digest = createHash("sha256").update(readFileSync(join(served, name))).digest("hex");
+    const server = createServer((req, res) => {
+      const file = join(work, "served", decodeURIComponent(req.url));
+      if (!existsSync(file)) { res.writeHead(404); res.end(); return; }
+      res.end(readFileSync(file));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const env = { ...process.env };
+    delete env.npm_config_nodedir;
+    const url = "http://127.0.0.1:" + server.address().port;
+    // Runs the node-gyp install against the served archive, with the given SHASUMS256.txt body.
+    const install = (shasums, devdir) => {
+      writeFileSync(join(served, "SHASUMS256.txt"), shasums);
+      return run(process.execPath, [process.env.NODE_GYP_JS, "install", "--dist-url=" + url, "--devdir=" + devdir], { env, timeout: 300000 });
+    };
+    const headerPath = (devdir) => join(devdir, version.slice(1), "include", "node", "node.h");
+    try {
+      const good = join(work, "devdir-good");
+      await install(digest + "  " + name + "\n", good);
+      if (!existsSync(headerPath(good))) throw new Error("node-gyp did not extract node.h");
+      console.log("node-gyp header download ok: " + version + " from a served " + name);
+      // An incorrect expected digest and a SHASUMS256.txt without the archive must both be refused
+      // by the checksum comparison, which is the only place node-gyp prints this mismatch for the
+      // archive. Any other failure (timeout, fetch, extraction) fails the check, and neither case
+      // may leave headers behind.
+      const refusals = [
+        ["wrong digest", "0".repeat(64) + "  " + name + "\n", "not match remote " + "0".repeat(64)],
+        ["missing archive entry", digest + "  other-" + name + "\n", "not match remote undefined"],
+      ];
+      for (const [label, shasums, remote] of refusals) {
+        const devdir = join(work, "devdir-" + label.replace(/ /g, "-"));
+        let failure = null;
+        try { await install(shasums, devdir); } catch (err) { failure = err; }
+        if (!failure) throw new Error("node-gyp accepted headers with a " + label);
+        const mismatch = name + " local checksum " + digest + " " + remote;
+        if (!String(failure.stderr).includes(mismatch)) {
+          throw new Error("node-gyp refused a " + label + " without the checksum mismatch, expected: " + mismatch);
+        }
+        if (existsSync(headerPath(devdir))) throw new Error("node-gyp installed headers despite a " + label);
+      }
+      console.log("node-gyp header digest check ok: wrong digest and missing archive entry refused at the checksum comparison");
+    } finally {
+      server.close();
+      rmSync(work, { recursive: true, force: true });
+    }
+  '
+fi
 
 dest="${TARGET_DIR}/usr/lib/nodejs/directus"
 mkdir -p "${dest}"

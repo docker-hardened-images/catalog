@@ -1,0 +1,145 @@
+Subject: Read the node-gyp header tarball with the tar 8 API
+Origin: DHI-internal (Directus package build)
+Description: node-gyp 12.4.0 downloads Node headers and extracts them with tar.extract() as
+ a stream stage of pipeline(). tar 8 returns a promise and takes its archive through `file`
+ or `input`, so the stream stage fails with "extract needs input or file" whenever node-gyp
+ downloads headers. The Directus build passes npm_config_nodedir=/usr and never reaches that
+ branch, so build.sh checks this patch against a header archive served by a loopback server.
+Base-Tree: tarball https://registry.npmjs.org/node-gyp/-/node-gyp-12.4.0.tgz sha256:c5651a4fa92942a36cf30e0f043119d4889e26e25f30ae28b8cecc16e705bf29
+Verify: cmd `dhi def build --fast package/main/directus/debian-13/12.yaml` expect "Successfully built"; the build's node-gyp header check must print "node-gyp header download ok" and "node-gyp header digest check ok"
+Forwarded: no (the package applies this build compatibility change for tar 8)
+Drop-When: never: remove when node-gyp's header download extracts its archive through tar 8 (`file` or `input`) or stops importing tar in lib/install.js; node-gyp 12.4.0 is the last release checked
+
+The archive is streamed into a private directory that node-gyp creates for this install with mkdtemp, opened exclusively inside it, and digested while it is written. That directory is outside the extract directory that is copied to the dev directory. tar reads the archive only after node-gyp has compared the digest with SHASUMS256.txt, so a download that fails mid-body or a refused digest is never extracted, and nothing is copied into the dev directory until the comparison passes. The directory is removed on every exit. A digest is recorded for every archive, so a SHASUMS256.txt without the archive's entry fails the comparison instead of skipping it.
+
+--- a/lib/install.js
++++ b/lib/install.js
+@@ -204,57 +204,46 @@
+     // are happening (not uncommon with multiple native modules) so
+     // extract the tarball to a temp directory first and then copy over
+     const tarExtractDir = await fs.mkdtemp(path.join(os.tmpdir(), 'node-gyp-tmp-'))
++    let archiveDir = null
+ 
+     try {
+-      if (shouldDownloadTarball) {
+-        if (tarPath) {
+-          await tar.extract({
+-            file: tarPath,
+-            strip: 1,
+-            filter: isValid,
+-            onwarn,
+-            cwd: tarExtractDir
+-          })
+-        } else {
+-          try {
+-            const res = await download(gyp, release.tarballUrl)
+-
+-            if (res.status !== 200) {
+-              throw new Error(`${res.status} response downloading ${release.tarballUrl}`)
+-            }
+-
+-            await pipeline(
+-              res.body,
+-              // content checksum
+-              new ShaSum((_, checksum) => {
+-                const filename = path.basename(release.tarballUrl).trim()
+-                contentShasums[filename] = checksum
+-                log.verbose('content checksum', filename, checksum)
+-              }),
+-              tar.extract({
+-                strip: 1,
+-                cwd: tarExtractDir,
+-                filter: isValid,
+-                onwarn
+-              })
+-            )
+-          } catch (err) {
+-          // something went wrong downloading the tarball?
+-            if (err.code === 'ENOTFOUND') {
+-              throw new Error('This is most likely not a problem with node-gyp or the package itself and\n' +
+-              'is related to network connectivity. In most cases you are behind a proxy or have bad \n' +
+-              'network settings.')
+-            }
+-            throw err
++      // The downloaded archive lives in its own private directory, outside
++      // tarExtractDir, so copyDirectory never copies it into the dev directory.
++      // mkdtemp creates the directory with a fresh name and mode 0700, and the
++      // archive is created exclusively inside it, so tar reads the file whose
++      // digest was checked.
++      archiveDir = await fs.mkdtemp(path.join(os.tmpdir(), 'node-gyp-archive-'))
++      const archivePath = path.join(archiveDir, 'archive.tgz')
++
++      if (shouldDownloadTarball && !tarPath) {
++        try {
++          const res = await download(gyp, release.tarballUrl)
++
++          if (res.status !== 200) {
++            throw new Error(`${res.status} response downloading ${release.tarballUrl}`)
+           }
+-        }
+ 
+-        // invoked after the tarball has finished being extracted
+-        if (extractErrors || extractCount === 0) {
+-          throw new Error('There was a fatal problem while downloading/extracting the tarball')
++          // The archive is written to a file and not extracted yet: tar reads it
++          // only after the digest comparison below, so a refused archive is never extracted.
++          await pipeline(
++            res.body,
++            // content checksum
++            new ShaSum((_, checksum) => {
++              const filename = path.basename(release.tarballUrl).trim()
++              contentShasums[filename] = checksum
++              log.verbose('content checksum', filename, checksum)
++            }),
++            createWriteStream(archivePath, { flags: 'wx' })
++          )
++        } catch (err) {
++          // something went wrong downloading the tarball?
++          if (err.code === 'ENOTFOUND') {
++            throw new Error('This is most likely not a problem with node-gyp or the package itself and\n' +
++            'is related to network connectivity. In most cases you are behind a proxy or have bad \n' +
++            'network settings.')
++          }
++          throw err
+         }
+-
+-        log.verbose('tarball', 'done parsing tarball')
+       }
+ 
+       const installVersionPath = path.resolve(tarExtractDir, 'installVersion')
+@@ -276,9 +265,35 @@
+         }
+       }
+ 
++      if (shouldDownloadTarball) {
++        // every archive digest matched, so the archive is extracted only now
++        await tar.extract({
++          file: tarPath || archivePath,
++          strip: 1,
++          cwd: tarExtractDir,
++          filter: isValid,
++          onwarn
++        })
++
++        // invoked after the tarball has finished being extracted
++        if (extractErrors || extractCount === 0) {
++          throw new Error('There was a fatal problem while downloading/extracting the tarball')
++        }
++
++        log.verbose('tarball', 'done parsing tarball')
++      }
++
+       // copy over the files from the temp tarball extract directory to devDir
+       await copyDirectory(tarExtractDir, devDir)
+     } finally {
++      if (archiveDir !== null) {
++        try {
++          // remove the archive directory on every exit, including a refused digest
++          await fs.rm(archiveDir, { recursive: true, force: true, maxRetries: 3 })
++        } catch {
++          log.warn('failed to clean up temp tarball archive directory')
++        }
++      }
+       try {
+         // try to cleanup temp dir
+         await fs.rm(tarExtractDir, { recursive: true, maxRetries: 3 })
