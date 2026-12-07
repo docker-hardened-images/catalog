@@ -12,23 +12,28 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 
 ## Start a Rancher Webhook image
 
-Rancher Webhook needs a Kubernetes cluster. It connects through the pod's service account (or `KUBECONFIG`), creates its
-serving certificate in the `cattle-system` namespace, and registers its hooks in the `rancher.cattle.io`
-ValidatingWebhookConfiguration and MutatingWebhookConfiguration. Rancher installs it in every cluster it runs or
-manages, using the `rancher-webhook` Helm chart at the version each Rancher release pins.
+Rancher Webhook needs a Kubernetes cluster. It connects through the pod's service account (or `KUBECONFIG`), serves
+HTTPS with a certificate in the `cattle-system` namespace, and registers its hooks in the `rancher.cattle.io`
+ValidatingWebhookConfiguration and MutatingWebhookConfiguration. Versions up to 0.11 create that certificate themselves.
+Version 0.12 loads it from the directory in `CATTLE_WEBHOOK_CERT_DIR` and exits without one, so the chart must provide
+it. Rancher installs the webhook in every cluster it runs or manages, using the `rancher-webhook` Helm chart at the
+version each Rancher release pins.
 
-Use the tag line for your Rancher version: `0.11` for Rancher 2.15, `0.10` for 2.14, `0.9` for 2.13 and `0.8` for 2.12.
-The Debian-based tags also come in the upstream form, for example `v0.11.4`. The newest Rancher patch of each minor pins
-the newest webhook patch. With an older Rancher patch, the hardened image is newer than the one Rancher pins.
+Use the tag line for your Rancher version: `0.12` for Rancher 2.16, `0.11` for 2.15, `0.10` for 2.14, `0.9` for 2.13 and
+`0.8` for 2.12. The Debian-based tags also come in the upstream form, for example `v0.11.4`. The newest Rancher patch of
+each minor pins the newest webhook patch. With an older Rancher patch, the hardened image is newer than the one Rancher
+pins. Do not run `0.12`, or the bare `0` tag, on an older Rancher: its chart does not provide the certificate, so the
+webhook exits.
 
 ### Environment variables
 
-The chart sets these variables from its values.
+The chart sets `CATTLE_PORT` and `ENABLE_MCM` from its values.
 
-| Variable      | Description                                                                                                     | Default | Required |
-| ------------- | --------------------------------------------------------------------------------------------------------------- | ------- | -------- |
-| `CATTLE_PORT` | HTTPS port the webhook listens on. Set through the chart value `port`.                                          | `9443`  | No       |
-| `ENABLE_MCM`  | `false` turns off the validators and mutators that need a Rancher management server. Set through `mcm.enabled`. | `true`  | No       |
+| Variable                  | Description                                                                                                                                                                                            | Default                                 | Required |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------- | -------- |
+| `CATTLE_PORT`             | HTTPS port the webhook listens on. Set through the chart value `port`.                                                                                                                                 | `9443`                                  | No       |
+| `ENABLE_MCM`              | `false` turns off the validators and mutators that need a Rancher management server. Set through `mcm.enabled`.                                                                                        | `true`                                  | No       |
+| `CATTLE_WEBHOOK_CERT_DIR` | Directory holding `tls.crt` and `tls.key`, the certificate the webhook serves. Read by 0.12 and later. The chart mounts the `cattle-webhook-tls` secret at the default and does not set this variable. | `/tmp/k8s-webhook-server/serving-certs` | No       |
 
 ## Common Rancher Webhook use cases
 
