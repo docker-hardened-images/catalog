@@ -1,0 +1,84 @@
+Subject: channelz v2: bound QueryTrace memory_cap and release the ztrace when the caller cancels
+Origin: backport, https://github.com/grpc/grpc/commit/543ddc2ada39a61e5f4a9d1c5c037cb427a2118b, https://github.com/grpc/grpc/commit/4ce3282678d5acd12b32a0c79fbbd3e596cc826a
+Advisory: https://github.com/grpc/grpc/security/advisories/GHSA-mp3j-8555-cjpj
+Base-Tree: tarball https://github.com/grpc/grpc/archive/v1.76.0/grpc-v1.76.0.tar.gz sha256:0af37b800953130b47c075b56683ee60bdc3eda3c37fc6004193f5b569758204
+Adaptation: Same port as dhi-ghsa-mp3j-8555-cjpj.patch, rebased onto the 1.76.0 base that alpine-3.23 builds. 543ddc2 (#43895) and 4ce3282 (#43900) target v1.85.x, so this file adds the same two constants from 4ce3282 (1 MiB default, 16 MiB maximum), the std::clamp in the Instance constructor, and the incoming-size early return from 543ddc2. The only change from the alpine-3.24 file is the include hunk: 1.76.0 ztrace_collector.h has no <type_traits> include, so that hunk's trailing context anchors on <vector> instead. Every other hunk applies to the 1.76.0 file with no fuzz. The internal_fix experiment removals, the BUILD edits, and the ztrace_collector_test.cc additions from 543ddc2 are not shipped, as in the alpine-3.24 file.
+Verify: cmd `sh -c 'grep -c "kMaxZTraceMemoryCap" src/core/channelz/ztrace_collector.h'` expect "2"
+
+QueryTrace accepted any memory_cap from the caller. A cap of zero with an entry larger than the cap reached CHECK_LT in Append and aborted the server process. A caller that cancelled the RPC also left the server worker blocked in WaitForNotification until the ztrace finished. The patch clamps memory_cap to a 1 MiB default and a 16 MiB maximum, drops any single entry larger than the cap before it is queued, and polls the notification so a cancelled RPC resets the ztrace and frees the worker.
+
+--- a/src/core/channelz/ztrace_collector.h
++++ b/src/core/channelz/ztrace_collector.h
+@@ -17,6 +17,7 @@
+
+ #include <grpc/support/time.h>
+
++#include <algorithm>
+ #include <memory>
+ #include <tuple>
+ #include <vector>
+@@ -122,6 +123,9 @@
+
+ }  // namespace ztrace_collector_detail
+
++constexpr int64_t kDefaultZTraceMemoryCap = 1024 * 1024;
++constexpr int64_t kMaxZTraceMemoryCap = 16 * 1024 * 1024;
++
+ inline std::optional<int64_t> IntFromArgs(const ZTrace::Args& args,
+                                           const std::string& name) {
+   auto it = args.find(name);
+@@ -220,7 +224,9 @@
+     Instance(ZTrace::Args args,
+              std::shared_ptr<grpc_event_engine::experimental::EventEngine>
+                  event_engine)
+-        : memory_cap_(IntFromArgs(args, "memory_cap").value_or(1024 * 1024)),
++        : memory_cap_(std::clamp<int64_t>(
++              IntFromArgs(args, "memory_cap").value_or(kDefaultZTraceMemoryCap),
++              0, kMaxZTraceMemoryCap)),
+           config_(std::move(args)),
+           event_engine_(std::move(event_engine)) {}
+     using Collections = std::tuple<Collection<Data>...>;
+@@ -236,8 +242,10 @@
+           return;
+       }
+       if (state_ == State::kDone) return;
++      size_t incoming_usage = MemoryUsageOf(value.second);
++      if (incoming_usage > memory_cap_) return;
+       ++items_matched_;
+-      memory_used_ += MemoryUsageOf(value.second);
++      memory_used_ += incoming_usage;
+       while (memory_used_ > memory_cap_) {
+         auto memory_used_before = memory_used_;
+         RemoveMostRecent();
+--- a/src/cpp/server/channelz/channelz_service.cc
++++ b/src/cpp/server/channelz/channelz_service.cc
+@@ -438,7 +438,7 @@
+ }
+
+ Status ChannelzV2Service::QueryTrace(
+-    ServerContext* /*ctx*/, const channelz::v2::QueryTraceRequest* request,
++    ServerContext* ctx, const channelz::v2::QueryTraceRequest* request,
+     ServerWriter<channelz::v2::QueryTraceResponse>* writer) {
+   grpc_core::channelz::ZTrace::Args args;
+   for (const auto& [key, value] : request->args()) {
+@@ -471,8 +471,8 @@
+       request->name(), std::move(args),
+       grpc_event_engine::experimental::GetDefaultEventEngine(),
+       [state, writer](absl::StatusOr<std::optional<std::string>> response) {
+-        if (state->done.HasBeenNotified()) return;
+         grpc_core::MutexLock lock(&state->mu);
++        if (state->done.HasBeenNotified()) return;
+         if (!response.ok()) {
+           state->status = grpc::Status(
+               static_cast<grpc::StatusCode>(response.status().code()),
+@@ -492,7 +492,9 @@
+           state->done.Notify();
+         }
+       });
+-  state->done.WaitForNotification();
++  while (!state->done.WaitForNotificationWithTimeout(kChannelzTimeout)) {
++    if (ztrace != nullptr && ctx->IsCancelled()) ztrace.reset();
++  }
+   grpc_core::MutexLock lock(&state->mu);
+   return state->status;
+ }

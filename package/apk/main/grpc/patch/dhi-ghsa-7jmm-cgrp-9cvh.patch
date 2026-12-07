@@ -1,0 +1,45 @@
+Subject: aio: cancel the queued write task when a client-streaming RPC ends first
+Origin: backport, https://github.com/grpc/grpc/commit/4906cbdeaab40d19e34e7ecd61920a945c23b810
+Advisory: https://github.com/grpc/grpc/security/advisories/GHSA-7jmm-cgrp-9cvh
+Base-Tree: tarball https://github.com/grpc/grpc/archive/v1.78.1/grpc-v1.78.1.tar.gz sha256:961a44a2a5a50670e58f5e887c17fe70529253da23802245326d681f6d8d1ba6
+Adaptation: Only the src/python/grpcio/grpc/aio/_interceptor.py hunk of 4906cbde is shipped, unchanged. The same commit also edits the grpcio_health_checking servicer, the health.py watcher, and two test files. GHSA-7jmm-cgrp-9cvh covers only the interceptor write path, so those hunks are left out. The shipped hunk applies to the 1.78.1 file with a 70-line offset and no edits. It also applies to the 1.76.0 file used by alpine-3.23 (tarball sha256:0af37b800953130b47c075b56683ee60bdc3eda3c37fc6004193f5b569758204) with a 70-line offset and no fuzz, so both leaves ship this file unchanged.
+Verify: cmd `sh -c 'grep -c "put_task.cancel()" src/python/grpcio/grpc/aio/_interceptor.py'` expect "1"
+
+The aio client wrote each request by creating a put task and waiting on it together with the status task. When the RPC ended while write() was still blocked, the put task was never cancelled, so it kept the request message alive. Applications that retain finished calls accumulated these tasks. The patch cancels the put task in a finally block whenever it has not completed.
+
+diff --git a/src/python/grpcio/grpc/aio/_interceptor.py b/src/python/grpcio/grpc/aio/_interceptor.py
+index a1add412556de..2260006862c99 100644
+--- a/src/python/grpcio/grpc/aio/_interceptor.py
++++ b/src/python/grpcio/grpc/aio/_interceptor.py
+@@ -625,15 +625,23 @@ async def _write_to_iterator_queue_interruptible(
+         if self._status_code_task is None:
+             self._status_code_task = self._loop.create_task(call.code())
+
+-        await asyncio.wait(
+-            (
+-                self._loop.create_task(
+-                    self._write_to_iterator_queue.put(request)
+-                ),
+-                self._status_code_task,
+-            ),
+-            return_when=asyncio.FIRST_COMPLETED,
++        put_task = self._loop.create_task(
++            self._write_to_iterator_queue.put(request)
+         )
++        try:
++            await asyncio.wait(
++                (
++                    put_task,
++                    self._status_code_task,
++                ),
++                return_when=asyncio.FIRST_COMPLETED,
++            )
++        finally:
++            # If put_task is not done, it means the RPC has completed.
++            # This means the RPC terminated before the message could
++            # be queued. We must cancel put_task to prevent a leak.
++            if not put_task.done():
++                put_task.cancel()
+
+     async def write(self, request: RequestType) -> None:
+         # If no queue was created it means that requests
