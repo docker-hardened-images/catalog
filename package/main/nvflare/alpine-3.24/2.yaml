@@ -4,12 +4,12 @@ image: dhi.io/pkg-nvflare
 variant: runtime
 tags:
   - 2.9.1-alpine3.24
-  - 2.9.1-r1-alpine3.24
+  - 2.9.1-r2-alpine3.24
 platforms:
   - linux/amd64
   - linux/arm64
 vars:
-  REL: "1"
+  REL: "2"
   SEMVER_MAJOR_MINOR_VERSION: "2.9"
   SEMVER_MAJOR_VERSION: "2"
   SEMVER_VERSION: 2.9.1
@@ -71,6 +71,44 @@ contents:
             bumps: ${source.dir}/patch/python-bumps.json
             mode: env
             python: ${target.dir}/opt/nvflare
+        - name: stage cvm build-host lock
+          runs: |
+            set -eux -o pipefail
+
+            lock=$(echo "${target.dir}"/opt/nvflare/lib/python*/site-packages/nvflare/lighter/cc/image_builder/requirements.txt)
+            test -f "$lock"
+            mkdir -p "${source.dir}/cvm"
+            cp "$lock" "${source.dir}/cvm/requirements.txt"
+            cp "$lock" "${source.dir}/cvm/requirements.upstream.txt"
+        - name: bump cvm build-host lock
+          uses: python/bump@v1
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/cvm-build-host-bumps.json
+            mode: requirements
+            python: ${target.dir}/opt/nvflare
+            requirements: ${source.dir}/cvm/requirements.txt
+        - name: restore cvm build-host lock
+          runs: |
+            set -eux -o pipefail
+
+            lock="${source.dir}/cvm/requirements.txt"
+            upstream="${source.dir}/cvm/requirements.upstream.txt"
+            {
+              head -n 2 "$lock"
+              printf '%s\n' '--require-hashes' '--only-binary=:all:'
+              tail -n +3 "$lock"
+            } > "$lock.new"
+            if ! grep -q '^typing-extensions==' "$lock.new"; then
+              sed -n '/^typing-extensions==/,/[^\\]$/p' "$upstream" >> "$lock.new"
+            fi
+            test "$(grep -c '^typing-extensions==4\.16\.0 ' "$lock.new")" -eq 1
+            mv "$lock.new" "$lock"
+            dst=$(echo "${target.dir}"/opt/nvflare/lib/python*/site-packages/nvflare/lighter/cc/image_builder/requirements.txt)
+            test -f "$dst"
+            cp "$lock" "$dst"
+            grep -qx -- '--require-hashes' "$dst"
+            grep -qx -- '--only-binary=:all:' "$dst"
         - name: fix venv shebangs
           runs: |
             set -eux -o pipefail
@@ -114,7 +152,7 @@ contents:
               - apk
             license: Apache-2.0
             name: nvflare
-            rel: 1
+            rel: 2
             url: https://nvidia.github.io/NVFlare/
             version: 2.9.1
       paths:
@@ -124,6 +162,12 @@ contents:
           gid: 0
           mode: "0644"
           source: package/main/nvflare/patch/python-bumps.json
+        - type: file
+          path: ${source.dir}/patch/cvm-build-host-bumps.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/nvflare/patch/cvm-build-host-bumps.json
 os-release:
   name: Docker Hardened Images (Alpine)
   id: alpine
