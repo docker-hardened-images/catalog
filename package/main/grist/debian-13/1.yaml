@@ -4,9 +4,9 @@ image: dhi.io/pkg-grist
 variant: runtime
 tags:
   - 1.7.23
-  - 1.7.23-r2
+  - 1.7.23-r3
   - 1.7.23-debian13
-  - 1.7.23-r2-debian13
+  - 1.7.23-r3-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -17,7 +17,7 @@ vars:
   NODEJS_VERSION: 24.23.0-0
   PYTHON_MAJOR_MINOR: "3.13"
   PYTHON_VERSION: 3.13.18-10
-  REL: "2"
+  REL: "3"
   SEMVER_MAJOR_MINOR_VERSION: "1.7"
   SEMVER_MAJOR_VERSION: "1"
   SEMVER_VERSION: 1.7.23
@@ -111,7 +111,6 @@ contents:
           runs: |
             set -eux -o pipefail
 
-            grep -q 'brace-expansion-2.0.2.tgz' yarn.lock
             sed -i \
               -e '/^brace-expansion@\^2\.0\.2:/,/^$/{
                     s|^  version "2\.0\.2"|  version "2.1.7"|
@@ -122,6 +121,25 @@ contents:
             grep -q 'version "2.1.7"' yarn.lock
             grep -q 'brace-expansion-2.1.7.tgz' yarn.lock
             ! grep -q 'brace-expansion-2.0.2.tgz' yarn.lock
+        - name: patch-i18next-client-init
+          work-dir: ${source.dir}/grist
+          runs: |
+            set -eux -o pipefail
+
+            f=app/client/lib/localization.ts
+            grep -q 'initImmediate: false,' "$f"
+            sed -i 's|initImmediate: false|initAsync: false|g' "$f"
+            ! grep -q 'initImmediate' "$f"
+            grep -q '^      initAsync: false,$' "$f"
+        - name: patch-i18next-26-typings
+          work-dir: ${source.dir}/grist
+          runs: |
+            set -eux -o pipefail
+
+            git apply --check "${source.dir}/patches/i18next-26-typings.patch"
+            git apply "${source.dir}/patches/i18next-26-typings.patch"
+            grep -q 'export function hasTranslation(key: string): boolean {' app/client/lib/localization.ts
+            grep -q 'as string | undefined) ?? key;' app/server/lib/Client.ts
         - name: build-node
           work-dir: ${source.dir}/grist
           privileged: true
@@ -213,12 +231,25 @@ contents:
               node_modules/stream-json/src/jsonl/Parser.js \
               "${target.dir}/usr/lib/grist/node_modules/stream-json/src/jsonl/Parser.js"
             test "$(stat -c %a "${target.dir}/usr/lib/grist/node_modules/stream-json/src/jsonl/Parser.js")" = 644
+            exceljs_dir="${target.dir}/usr/lib/grist/node_modules/exceljs"
+            rm -rf "${exceljs_dir}/dist"
+            jq 'del(.browser)' "${exceljs_dir}/package.json" > "${exceljs_dir}/package.json.tmp"
+            mv "${exceljs_dir}/package.json.tmp" "${exceljs_dir}/package.json"
+            test ! -e "${exceljs_dir}/dist"
+            test "$(jq 'has("browser")' "${exceljs_dir}/package.json")" = false
+            test "$(jq -r '.main' "${exceljs_dir}/package.json")" = ./excel.js
         - name: node_modules sbom
           uses: sbom@v1
           with:
             extra-scanners: javascript-package-cataloger
             prefix: grist
             source: ${target.dir}/usr/lib/grist/node_modules
+        - name: pyodide worker node_modules sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: javascript-package-cataloger
+            prefix: grist-pyodide-worker
+            source: ${target.dir}/usr/lib/grist/sandbox/pyodide/worker/node_modules
         - uses: dhi/build-pkg:0
           with:
             depends:
@@ -233,7 +264,7 @@ contents:
               - deb
             license: Apache-2.0
             name: grist
-            rel: 2
+            rel: 3
             url: https://www.getgrist.com/
             version: 1.7.23
       paths:
@@ -258,6 +289,11 @@ contents:
           gid: 0
           mode: "0644"
           source: package/main/grist/patch/stream-json-jsonl-Parser.js
+        - type: file
+          path: ${source.dir}/patches/i18next-26-typings.patch
+          uid: 0
+          gid: 0
+          source: package/main/grist/patch/i18next-26-typings.patch
 os-release:
   name: Docker Hardened Images (Debian)
   id: debian

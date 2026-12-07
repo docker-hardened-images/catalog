@@ -1,0 +1,61 @@
+Subject: Type-only compatibility edits for the i18next 26 pin
+CVE: CVE-2026-63402
+Origin: DHI-internal (i18next 26 type compatibility for the CVE-2026-63402 pin)
+Base-Tree: git https://github.com/gristlabs/grist-core.git b6eb2f03fe4e9c04d4b17a68c041d429474a92bb
+Verify: sbom pkg:npm/i18next@26.3.4
+Forwarded: no (grist-core stays on i18next 21.9.1 upstream; these edits only serve the DHI pin)
+Drop-When: never: required while this tree pins i18next 26.3.4 and build:prod type-checks against it
+
+i18next 26 types make t() return string | object, and inferred return types can leak i18next's internal selector brand. The tsc run in build:prod rejects those returns in app/client/lib/localization.ts and app/server/lib/Client.ts. The hunks below add `as string` assertions, an explicit boolean return on hasTranslation, and a cast on the scoped resolver in makeT. The runtime calls are unchanged, and the sed step that rewrites initImmediate to initAsync runs first.
+
+diff -ru a/app/client/lib/localization.ts b/app/client/lib/localization.ts
+--- a/app/client/lib/localization.ts
++++ b/app/client/lib/localization.ts
+@@ -91,7 +91,7 @@
+     const error = new Error(`Missing translation for key: ${key} and language: ${i18next.language}`);
+     reportError(error);
+   }
+-  return instance.t(key, args);
++  return instance.t(key, args) as string;
+ }
+ 
+ // We will try to infer result from the arguments passed to `t` function.
+@@ -119,7 +119,7 @@
+ 
+     // Passing `missingInterpolationHandler` will allow as to resolve all missing keys
+     // and replace them with a marker.
+-    const result: string = tImpl(key, { ...copy, missingInterpolationHandler });
++    const result: string = tImpl(key, { ...copy, missingInterpolationHandler }) as string;
+ 
+     // Now replace all markers with dom elements passed as arguments.
+     return splitInterpolationMarkers(result, args).filter(p => p !== "") as any; // Remove empty parts.
+@@ -155,7 +155,7 @@
+ /**
+  * Checks if the given key exists in the any supported language.
+  */
+-export function hasTranslation(key: string) {
++export function hasTranslation(key: string): boolean {
+   return i18next.exists(key);
+ }
+ 
+@@ -198,7 +198,7 @@
+ 
+       // Override the resolver with a custom one, that will use the argument as a default.
+       // This will remove all the overloads from the function, but we don't need them.
+-      scopedResolver = (_key: string, _args?: any) => fixedResolver(_key, { defaultValue: _key, ..._args });
++      scopedResolver = ((_key: string, _args?: any) => fixedResolver(_key, { defaultValue: _key, ..._args })) as typeof i18next.t;
+     }
+     return domT(key, args, scopedResolver!);
+   };
+diff -ru a/app/server/lib/Client.ts b/app/server/lib/Client.ts
+--- a/app/server/lib/Client.ts
++++ b/app/server/lib/Client.ts
+@@ -134,7 +134,7 @@
+   public toString() { return `Client ${this.clientId} #${this._counter}`; }
+ 
+   public t(key: string, args?: any): string {
+-    return this._i18Instance?.t(key, args) ?? key;
++    return (this._i18Instance?.t(key, args) as string | undefined) ?? key;
+   }
+ 
+   public setConnection(options: {
