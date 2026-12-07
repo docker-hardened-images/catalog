@@ -92,9 +92,8 @@ const required = [
   ['moment', '2.31.0'],
   ['prismjs', '1.30.0'],
   ['@babel/runtime', '7.26.10'],
-  ['react-router', '6.30.6'],
-  ['react-router-dom', '6.30.6'],
-  ['@remix-run/router', '1.23.4'],
+  ['react-router', '7.18.5'],
+  ['react-router-dom', '7.18.5'],
 ]
 for (const pair of required) {
   const name = pair[0]
