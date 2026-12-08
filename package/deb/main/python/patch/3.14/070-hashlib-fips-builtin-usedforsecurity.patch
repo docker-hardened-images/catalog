@@ -1,0 +1,60 @@
+Subject: hashlib: serve builtin digests under FIPS only for usedforsecurity=False
+
+Origin: DHI-internal (FIPS hashlib policy)
+Base-Tree: tarball https://www.python.org/ftp/python/3.14.10/Python-3.14.10.tar.xz sha256:de414a57119abef52784d8993e341d53aed635fc2b05c2607d9f98a2c5b72032
+Verify: test tests/python_smoke_test.go::TestPythonFipsRefusesMd5ByName
+Forwarded: no (DHI FIPS policy; upstream tracks the builtin fallback in https://github.com/python/cpython/issues/84872)
+Drop-When: never: upstream hashlib falls back to builtin digests regardless of usedforsecurity
+
+When OpenSSL refuses a digest, hashlib falls back to its builtin
+implementation, so under OpenSSL FIPS mode hashlib.md5() and
+hashlib.new("md5") return a digest from the builtin _md5 module. This
+patch keeps that fallback only for calls that pass usedforsecurity=False
+while OpenSSL FIPS mode is active. Security use of a refused digest
+raises ValueError, and non-security use (uuid.uuid3, checksums, cache
+keys) still works when the OpenSSL default provider is not loaded.
+Outside FIPS mode nothing changes.
+
+diff --git a/Lib/hashlib.py b/Lib/hashlib.py
+--- a/Lib/hashlib.py
++++ b/Lib/hashlib.py
+@@ -137,8 +137,27 @@ def __get_openssl_constructor(name):
+         f(usedforsecurity=False)
+         # Use the C function directly (very fast)
+         return f
+-    except (AttributeError, ValueError):
++    except AttributeError:
+         return __get_builtin_constructor(name)
++    except ValueError:
++        # DHI: OpenSSL refused the digest even with usedforsecurity=False,
++        # for example under a FIPS-only provider configuration. Serve the
++        # builtin only to calls that pass usedforsecurity=False.
++        return __fips_gated_builtin_constructor(name)
++
++
++def __fips_gated_builtin_constructor(name):
++    builtin = __get_builtin_constructor(name)
++
++    def constructor(*args, usedforsecurity=True, **kwargs):
++        if usedforsecurity and _hashlib.get_fips_mode():
++            raise ValueError('unsupported hash type %s in FIPS mode '
++                             'unless usedforsecurity=False' % name)
++        return builtin(*args, usedforsecurity=usedforsecurity, **kwargs)
++
++    constructor.__name__ = getattr(builtin, '__name__', name)
++    constructor.__doc__ = builtin.__doc__
++    return constructor
+ 
+ 
+ def __py_new(name, *args, **kwargs):
+@@ -163,6 +182,10 @@ def __hash_new(name, *args, **kwargs):
+         # hash, try using our builtin implementations.
+         # This allows for SHA224/256 and SHA384/512 support even though
+         # the OpenSSL library prior to 0.9.8 doesn't provide them.
++        if kwargs.get('usedforsecurity', True) and _hashlib.get_fips_mode():
++            # DHI: in OpenSSL FIPS mode, do not fall back to a builtin
++            # digest unless the caller passed usedforsecurity=False.
++            raise
+         return __get_builtin_constructor(name)(*args, **kwargs)
+ 
+ 
