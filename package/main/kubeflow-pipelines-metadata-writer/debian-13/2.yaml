@@ -4,16 +4,20 @@ image: dhi.io/pkg-kubeflow-pipelines-metadata-writer
 variant: runtime
 tags:
   - 2.18.3
-  - 2.18.3-r0
+  - 2.18.3-r1
   - 2.18.3-debian13
-  - 2.18.3-r0-debian13
+  - 2.18.3-r1-debian13
 platforms:
   - linux/amd64
 vars:
   COMMIT_SHA: 3259527236d844d9eab651672adac784b121ce9c
+  GRPC_ABSEIL_VERSION: "20250512.1"
+  GRPCIO_SDIST_SHA256: sha256:6fa10a767143a5e82e8eaab53918af0cd8909a57a27f8cb2288b80a613ac671b
+  GRPCIO_SDIST_URL: https://files.pythonhosted.org/packages/b0/b5/1ff353970a87eda4c98251e34d2dfd214abd4982dc89119c9252a2a482d2/grpcio-1.81.1.tar.gz
+  GRPCIO_VERSION: 1.81.1
   PYTHON_MINOR: "3.11"
   PYTHON_VERSION: 3.11.18-10
-  REL: "0"
+  REL: "1"
   SEMVER_MAJOR_MINOR_VERSION: "2.18"
   SEMVER_MAJOR_VERSION: "2"
   SEMVER_VERSION: 2.18.3
@@ -41,13 +45,16 @@ contents:
           - findutils
           - gawk
           - grep
+          - libc-ares-dev
           - libffi-dev
           - libssl-dev
           - libstdc++6
           - sed
+          - zlib1g-dev
           - libpython-3.11-minimal=3.11.18-10
           - libpython-3.11-stdlib=3.11.18-10
           - libpython-3.11=3.11.18-10
+          - libpython-3.11-dev=3.11.18-10
           - python-3.11-minimal=3.11.18-10
           - python-3.11=3.11.18-10
           - python-3.11-dev=3.11.18-10
@@ -68,6 +75,11 @@ contents:
                   license: Apache-2.0
             uid: 0
             gid: 0
+          - url: https://files.pythonhosted.org/packages/b0/b5/1ff353970a87eda4c98251e34d2dfd214abd4982dc89119c9252a2a482d2/grpcio-1.81.1.tar.gz
+            checksum: sha256:6fa10a767143a5e82e8eaab53918af0cd8909a57a27f8cb2288b80a613ac671b
+            path: ${source.dir}/grpcio.tar.gz
+            uid: 0
+            gid: 0
       pipeline:
         - name: bump python dependencies
           uses: python/bump@v1
@@ -83,24 +95,93 @@ contents:
             export SOURCE_DIR="${source.dir}" \
               TARGET_DIR="${target.dir}" \
               PYTHON_BIN=/usr/bin/python3.11 \
-              METADATA_WRITER_DIR="${source.dir}/kubeflow-pipelines/backend/metadata_writer"
+              METADATA_WRITER_DIR="${source.dir}/kubeflow-pipelines/backend/metadata_writer" \
+              GRPCIO_VERSION="1.81.1" \
+              GRPC_ABSEIL_VERSION="20250512.1" \
+              GRPC_PYTHON_BUILD_SYSTEM_OPENSSL=1 \
+              GRPC_PYTHON_BUILD_SYSTEM_CARES=1 \
+              GRPC_PYTHON_BUILD_SYSTEM_ZLIB=1 \
+              GRPC_PYTHON_CFLAGS="-std=c++17 -fvisibility=hidden -fno-wrapv -fno-exceptions -fdelete-null-pointer-checks"
             bash "${source.dir}/build-metadata-writer.sh"
+        - name: import the ml-metadata native extension on first use
+          uses: patch@v1
+          work-dir: ${target.dir}/usr/lib/kubeflow-pipelines-metadata-writer/.venv/lib/python3.11/site-packages
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/ml-metadata-lazy-native-extension.patch
+        - name: spdx grpc abseil-cpp
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: kubeflow-pipelines-metadata-writer-grpc-abseil-cpp
+            purl: pkg:github/abseil/abseil-cpp@20250512.1
+            version: "20250512.1"
+        - name: spdx grpc re2
+          uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: kubeflow-pipelines-metadata-writer-grpc-re2
+            purl: pkg:github/google/re2@2022-04-01
+            version: "2022-04-01"
+        - name: spdx grpc upb
+          uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: kubeflow-pipelines-metadata-writer-grpc-upb
+            purl: pkg:github/protocolbuffers/protobuf@v33.5#upb
+            version: "33.5"
+        - name: spdx grpc utf8_range
+          uses: spdx@v1
+          with:
+            license: MIT
+            name: kubeflow-pipelines-metadata-writer-grpc-utf8-range
+            purl: pkg:github/protocolbuffers/protobuf@v33.5#third_party/utf8_range
+            version: "33.5"
+        - name: spdx grpc address_sorting
+          uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: kubeflow-pipelines-metadata-writer-grpc-address-sorting
+            purl: pkg:github/grpc/grpc@v1.81.1#third_party/address_sorting
+            version: 1.81.1
+        - name: spdx grpc xxhash
+          uses: spdx@v1
+          with:
+            license: BSD-2-Clause
+            name: kubeflow-pipelines-metadata-writer-grpc-xxhash
+            purl: pkg:github/cyan4973/xxhash@v0.8.1
+            version: 0.8.1
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            install -d "${target.dir}/opt/docker/sbom"
+            for row in abseil-cpp re2 upb utf8-range address-sorting xxhash; do
+              cp -a "/opt/docker/sbom/kubeflow-pipelines-metadata-writer-grpc-$row" "${target.dir}/opt/docker/sbom/"
+            done
+            grep -qF "pkg:github/abseil/abseil-cpp@20250512.1" \
+              "${target.dir}/opt/docker/sbom/kubeflow-pipelines-metadata-writer-grpc-abseil-cpp/.spdx.kubeflow-pipelines-metadata-writer-grpc-abseil-cpp.json"
         - uses: dhi/build-pkg:0
           with:
             deb:
               depends:
                 - libstdc++6
                 - libgcc-s1
+                - libcares2
+                - libssl3t64
+                - zlib1g
             depends:
               - python-3.11
             description: Kubeflow Pipelines metadata writer service
             files:
               - usr/lib/kubeflow-pipelines-metadata-writer
+              - opt/docker/sbom
             formats:
               - deb
             license: Apache-2.0
             name: kubeflow-pipelines-metadata-writer
-            rel: 0
+            rel: 1
             url: https://www.kubeflow.org/docs/components/pipelines/
             version: 2.18.3
       paths:
@@ -110,6 +191,21 @@ contents:
           gid: 0
           mode: "0755"
           source: package/main/kubeflow-pipelines-metadata-writer/build-metadata-writer.sh
+        - type: file
+          path: ${source.dir}/build-constraints.txt
+          uid: 0
+          gid: 0
+          source: package/main/kubeflow-pipelines-metadata-writer/build-constraints.txt
+        - type: file
+          path: ${source.dir}/sitecustomize.py
+          uid: 0
+          gid: 0
+          source: package/main/kubeflow-pipelines-metadata-writer/sitecustomize.py
+        - type: file
+          path: ${source.dir}/patch/ml-metadata-lazy-native-extension.patch
+          uid: 0
+          gid: 0
+          source: package/main/kubeflow-pipelines-metadata-writer/patch/ml-metadata-lazy-native-extension.patch
         - type: file
           path: ${source.dir}/patch/python-bumps.json
           uid: 0

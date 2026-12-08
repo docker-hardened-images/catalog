@@ -1,0 +1,31 @@
+Subject: Import the ml-metadata native extension on first use
+
+Origin: DHI-internal (ml-metadata 1.21.0 wheel as installed from PyPI)
+Base-Tree: tarball https://files.pythonhosted.org/packages/e9/37/b4a0ea2b22f91475553e4fa2015ea48a95abb9fe4a1741a09b80ad96dc47/ml_metadata-1.21.0-cp311-cp311-manylinux_2_39_x86_64.whl sha256:ad35b9462ce1971d3ca1bc672c36abf2494a738410fa3ac3519131274ea5ae9b
+Verify: test tests/kubeflow_pipelines_metadata_writer_test.go::TestMetadataStoreGRPCClientDEB
+Forwarded: not-needed (only this package removes the extension file)
+Drop-When: never: no fixed version to wait for; re-check when ml-metadata publishes a build that links the system OpenSSL, or the writer uses the direct database API or mlmd_types
+
+The package removes pywrap/metadata_store_extension.so. The direct database API of ml-metadata (ConnectionConfig) and the system types of mlmd_types need that file, and the metadata writer uses neither: it connects with MetadataStoreClientConfig, and that path goes through the gRPC stub. metadata_store.py imports the extension at module load, so importing it fails once the file is gone. This change replaces the import with a proxy that imports the extension on first attribute access. The gRPC path then imports and runs, and the direct database path raises ModuleNotFoundError when it builds a store. mlmd_types.py is not changed and raises the same error at import.
+
+--- a/ml_metadata/metadata_store/metadata_store.py
++++ b/ml_metadata/metadata_store/metadata_store.py
+@@ -27,9 +27,15 @@
+ from absl import logging
+ 
+ from ml_metadata import errors, proto
+-from ml_metadata.metadata_store.pywrap.metadata_store_extension import (
+-  metadata_store as metadata_store_serialized,
+-)
++class _LazyExtension:
++  def __getattr__(self, name):
++    from ml_metadata.metadata_store.pywrap.metadata_store_extension import (
++      metadata_store as ext,
++    )
++    return getattr(ext, name)
++
++
++metadata_store_serialized = _LazyExtension()
+ from ml_metadata.proto import (
+   metadata_store_pb2,
+   metadata_store_service_pb2,
