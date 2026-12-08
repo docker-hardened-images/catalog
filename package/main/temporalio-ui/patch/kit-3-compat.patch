@@ -1,0 +1,2651 @@
+Subject: Port the UI source to SvelteKit 3 APIs
+
+Origin: DHI-internal (DHI build harness)
+Description: Port the UI build to SvelteKit 3: move kit options into the Vite plugin, extend the generated $app/tsconfig, replace the removed $app/stores page store with a Kit 3-typed store, drop the removed $app/paths base export, widen URL/searchParams helper types for ReadonlyURLSearchParams, and guard optional route params so svelte-check passes with 0 errors.
+Base-Tree: git https://github.com/temporalio/ui.git 2b3289e4b8e39b58e229267ca700ce1dc9fe12c3
+Verify: cmd `pnpm --config.engine-strict=false exec svelte-check --tsconfig ./tsconfig.json` expect "0 errors"
+Forwarded: not-needed (DHI build pins the v2.59.0 source tag and carries the SvelteKit 3 port only for this build)
+Drop-When: upstream >= 2.60.0 (retire when upstream Temporal UI ships SvelteKit 3 natively)
+
+SvelteKit 3 removed svelte.config.js, the kit namespace, $app/stores, and the base export from $app/paths, narrowed page.params to string | undefined, made page.url.searchParams readonly, and moved Handle to @sveltejs/kit/hooks and Page to $app/state. This patch moves the kit configuration into sveltekit(...) in vite.config.ts, extends $app/tsconfig, adds a page store with Kit 3 param typing on top of $app/state, derives base from resolve('/(app)'), passes { external: true } to SSO redirects, widens URL helper types for ReadonlyURLSearchParams, and adds explicit missing-param defaults across call sites so both svelte-check and vite build pass cleanly.
+
+diff --git a/src/hooks.server.ts b/src/hooks.server.ts
+index cead5d6..236b8a6 100644
+--- a/src/hooks.server.ts
++++ b/src/hooks.server.ts
+@@ -1,4 +1,4 @@
+-import type { Handle } from '@sveltejs/kit';
++import type { Handle } from '@sveltejs/kit/hooks';
+ 
+ export const handle: Handle = async ({ event, resolve }) => {
+   const response = await resolve(event, {});
+diff --git a/src/lib/catalog/browser/catalog-list-state.ts b/src/lib/catalog/browser/catalog-list-state.ts
+index eb8e565..25b4113 100644
+--- a/src/lib/catalog/browser/catalog-list-state.ts
++++ b/src/lib/catalog/browser/catalog-list-state.ts
+@@ -1,3 +1,4 @@
++import type { ReadableSearchParams } from '$lib/utilities/update-query-parameters';
+ import { featureLabel } from './catalog-features';
+ import {
+   type CatalogExecutionKind,
+@@ -253,7 +254,7 @@ const searchParamNames: readonly [keyof CatalogFilters, string][] = [
+ ];
+ 
+ export const catalogFiltersFromSearchParams = (
+-  params: URLSearchParams,
++  params: ReadableSearchParams,
+ ): CatalogFilters => {
+   const kind = params.get('kind');
+ 
+diff --git a/src/lib/components/activity/activity-commands.svelte b/src/lib/components/activity/activity-commands.svelte
+index 69843f3..75f5e39 100644
+--- a/src/lib/components/activity/activity-commands.svelte
++++ b/src/lib/components/activity/activity-commands.svelte
+@@ -34,7 +34,7 @@
+   };
+ 
+   let { activity, class: className = '' }: Props = $props();
+-  const { namespace, workflow, run } = $derived(page.params);
++  const { namespace = '', workflow = '', run = '' } = $derived(page.params);
+   const execution: WorkflowExecution = $derived({
+     workflowId: workflow,
+     runId: run,
+diff --git a/src/lib/components/deployments/deployment-table-row.svelte b/src/lib/components/deployments/deployment-table-row.svelte
+index 9ed2c6f..6e3e847 100644
+--- a/src/lib/components/deployments/deployment-table-row.svelte
++++ b/src/lib/components/deployments/deployment-table-row.svelte
+@@ -54,7 +54,7 @@
+     onChange,
+   }: Props = $props();
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const hasVersions = $derived(
+     !!deployment.latestVersionSummary?.deploymentVersion,
+   );
+@@ -137,7 +137,7 @@
+         >
+           <Link
+             href={routeForWorkerDeployment({
+-              namespace: page.params.namespace,
++              namespace: (page.params.namespace ?? ''),
+               deployment: deployment.name,
+             })}>{deployment.name}</Link
+           >
+@@ -148,7 +148,7 @@
+         {#if currentBuildId}
+           {@const href =
+             routeForWorkflowsWithQuery({
+-              namespace: page.params.namespace,
++              namespace: (page.params.namespace ?? ''),
+               query: `TemporalWorkerDeploymentVersion="${deployment.name}:${currentBuildId}"`,
+             }) ?? ''}
+           <div class="flex flex-wrap items-center gap-2">
+@@ -179,7 +179,7 @@
+         {:else if latestBuildId}
+           {@const href =
+             routeForWorkflowsWithQuery({
+-              namespace: page.params.namespace,
++              namespace: (page.params.namespace ?? ''),
+               query: `TemporalWorkerDeploymentVersion="${deployment.name}:${latestBuildId}"`,
+             }) ?? ''}
+           <div class="flex flex-wrap items-center gap-2">
+diff --git a/src/lib/components/event/event-card.svelte b/src/lib/components/event/event-card.svelte
+index 1bd36ea..dcf0512 100644
+--- a/src/lib/components/event/event-card.svelte
++++ b/src/lib/components/event/event-card.svelte
+@@ -60,7 +60,7 @@
+     /** The operation's NexusOperationScheduled event, when this is part of a group. */
+     initiatingEvent?: WorkflowEvent;
+   } = $props();
+-  const { namespace, workflow, run } = $derived(page.params);
++  const { namespace = '', workflow = '', run = '' } = $derived(page.params);
+ 
+   const systemNexus = $derived(
+     resolveSystemNexusEvent(event, {
+@@ -129,7 +129,7 @@
+         displayLinkType(key, attributes) === 'none' &&
+         !hiddenDetailFields.includes(key) &&
+         (key !== 'namespace' ||
+-          (key === 'namespace' && page.params.namespace !== value)),
++          (key === 'namespace' && (page.params.namespace ?? '') !== value)),
+     ),
+   );
+ </script>
+diff --git a/src/lib/components/event/event-details-link.svelte b/src/lib/components/event/event-details-link.svelte
+index 02089c4..df61c49 100644
+--- a/src/lib/components/event/event-details-link.svelte
++++ b/src/lib/components/event/event-details-link.svelte
+@@ -19,8 +19,8 @@
+ 
+   let { value, attributes, type, class: className = '' }: Props = $props();
+ 
+-  const namespace = $derived(page.params.namespace);
+-  const workflow = $derived(page.params.workflow);
++  const namespace = $derived((page.params.namespace ?? ''));
++  const workflow = $derived((page.params.workflow ?? ''));
+ 
+   function getHref(
+     ns: string,
+diff --git a/src/lib/components/event/event-summary-row.svelte b/src/lib/components/event/event-summary-row.svelte
+index 11b7fd1..462b6e3 100644
+--- a/src/lib/components/event/event-summary-row.svelte
++++ b/src/lib/components/event/event-summary-row.svelte
+@@ -85,7 +85,7 @@
+     isEventGroup(event) ? event.eventList[0]?.id : event.id,
+   );
+ 
+-  const { workflow, run, namespace } = $derived(page.params);
++  const { workflow = '', run = '', namespace = '' } = $derived(page.params);
+ 
+   const href = $derived(
+     routeForEventHistoryEvent({ eventId: event.id, namespace, workflow, run }),
+diff --git a/src/lib/components/event/pending-activity-summary-row.svelte b/src/lib/components/event/pending-activity-summary-row.svelte
+index aa26cd8..80926ad 100644
+--- a/src/lib/components/event/pending-activity-summary-row.svelte
++++ b/src/lib/components/event/pending-activity-summary-row.svelte
+@@ -1,5 +1,5 @@
+ <script lang="ts">
+-  import { page } from '$app/stores';
++  import { page } from '$lib/stores/page.svelte';
+ 
+   import { timestamp } from '$lib/components/timestamp.svelte';
+   import PendingAttemptBadge from '$lib/components/workflow/pending-attempt-badge/pending-attempt-badge.svelte';
+@@ -36,7 +36,7 @@
+   }: Props = $props();
+ 
+   let expanded = $state(expandedProp);
+-  let { workflow, run, namespace } = $derived($page.params);
++  let { workflow = '', run = '', namespace = '' } = $derived($page.params);
+   let href = $derived(
+     routeForEventHistoryEvent({
+       eventId: group?.id,
+diff --git a/src/lib/components/event/pending-nexus-summary-row.svelte b/src/lib/components/event/pending-nexus-summary-row.svelte
+index 530a08b..0be69d5 100644
+--- a/src/lib/components/event/pending-nexus-summary-row.svelte
++++ b/src/lib/components/event/pending-nexus-summary-row.svelte
+@@ -1,5 +1,5 @@
+ <script lang="ts">
+-  import { page } from '$app/stores';
++  import { page } from '$lib/stores/page.svelte';
+ 
+   import { timestamp } from '$lib/components/timestamp.svelte';
+   import PendingAttemptBadge from '$lib/components/workflow/pending-attempt-badge/pending-attempt-badge.svelte';
+@@ -35,7 +35,7 @@
+   }: Props = $props();
+ 
+   let expanded = $state(expandedProp);
+-  let { workflow, run, namespace } = $derived($page.params);
++  let { workflow = '', run = '', namespace = '' } = $derived($page.params);
+   let href = $derived(
+     routeForEventHistoryEvent({
+       eventId: String(event.scheduledEventId),
+diff --git a/src/lib/components/extensions/extension-slot.svelte b/src/lib/components/extensions/extension-slot.svelte
+index 1a16fff..421c0aa 100644
+--- a/src/lib/components/extensions/extension-slot.svelte
++++ b/src/lib/components/extensions/extension-slot.svelte
+@@ -1,5 +1,5 @@
+ <script lang="ts">
+-  import { base } from '$app/paths';
++  import { base } from '$lib/utilities/app-base';
+   import { page } from '$app/state';
+ 
+   import {
+diff --git a/src/lib/components/lines-and-dots/timeline-graph/group-details-row.svelte b/src/lib/components/lines-and-dots/timeline-graph/group-details-row.svelte
+index 14454c9..3061ea5 100644
+--- a/src/lib/components/lines-and-dots/timeline-graph/group-details-row.svelte
++++ b/src/lib/components/lines-and-dots/timeline-graph/group-details-row.svelte
+@@ -1,7 +1,7 @@
+ <script lang="ts">
+   import { onMount } from 'svelte';
+ 
+-  import { page } from '$app/stores';
++  import { page } from '$lib/stores/page.svelte';
+ 
+   import EventDetailsFull from '$lib/components/event/event-details-full.svelte';
+   import EventStatusBadge, {
+@@ -53,7 +53,7 @@
+     return () => observer.disconnect();
+   });
+ 
+-  const namespace = $derived($page.params.namespace);
++  const namespace = $derived(($page.params.namespace ?? ''));
+   const title = $derived(group.displayName);
+ 
+   const childWorkflowStartedEvent = $derived(
+diff --git a/src/lib/components/lines-and-dots/workflow-details.svelte b/src/lib/components/lines-and-dots/workflow-details.svelte
+index 15f2ac4..c9e10ff 100644
+--- a/src/lib/components/lines-and-dots/workflow-details.svelte
++++ b/src/lib/components/lines-and-dots/workflow-details.svelte
+@@ -50,7 +50,7 @@
+   const scheduleId = $derived(
+     workflow?.searchAttributes?.indexedFields?.['TemporalScheduledById'],
+   );
+-  const { namespace } = $derived(page.params);
++  const { namespace = '' } = $derived(page.params);
+   const elapsedTime = $derived(
+     formatDistanceAbbreviated({
+       start: workflow?.startTime,
+diff --git a/src/lib/components/saved-query-views/saved-views.svelte b/src/lib/components/saved-query-views/saved-views.svelte
+index 67b96c2..81aa109 100644
+--- a/src/lib/components/saved-query-views/saved-views.svelte
++++ b/src/lib/components/saved-query-views/saved-views.svelte
+@@ -59,7 +59,7 @@
+ 
+   const query = $derived(page.url.searchParams.get('query') || '');
+   const savedQueryParam = page.url.searchParams.get('savedQuery');
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+ 
+   const maxViewsReached = $derived(
+     $savedQueries?.[namespace]?.length >= maxQueries,
+@@ -185,7 +185,7 @@
+       }
+ 
+       activeQueryView = queryToSave;
+-      const url = new URL(page.url);
++      const url = new URL(page.url.href);
+       url.searchParams.delete('savedQuery');
+       goto(url);
+     } else if (savedQueryView) {
+@@ -236,7 +236,7 @@
+   });
+ 
+   const viewHref = (view: SavedQuery) => {
+-    const url = new URL(page.url);
++    const url = new URL(page.url.href);
+     if (view.query) {
+       url.searchParams.set('query', view.query);
+     } else {
+diff --git a/src/lib/components/saved-query-views/view-modal.svelte b/src/lib/components/saved-query-views/view-modal.svelte
+index 6f0b472..a3193d6 100644
+--- a/src/lib/components/saved-query-views/view-modal.svelte
++++ b/src/lib/components/saved-query-views/view-modal.svelte
+@@ -38,7 +38,7 @@
+   let touched = $state(false);
+ 
+   const query = $derived(page.url.searchParams.get('query') ?? '');
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const maxViewsReached = $derived(
+     $savedQueries?.[namespace]?.length >= maxQueries,
+   );
+diff --git a/src/lib/components/schedule/schedule-form/form.svelte b/src/lib/components/schedule/schedule-form/form.svelte
+index 69656f4..048aa8b 100644
+--- a/src/lib/components/schedule/schedule-form/form.svelte
++++ b/src/lib/components/schedule/schedule-form/form.svelte
+@@ -58,8 +58,8 @@
+ 
+   let { schedule = null, searchAttributes = {}, onSubmit }: Props = $props();
+ 
+-  const namespace = $derived(page.params.namespace);
+-  const scheduleId = $derived(page.params.schedule);
++  const namespace = $derived((page.params.namespace ?? ''));
++  const scheduleId = $derived((page.params.schedule ?? ''));
+ 
+   const title = $derived(
+     translate(schedule ? 'schedules.edit' : 'schedules.create'),
+diff --git a/src/lib/components/schedule/schedule-view/custom-search-attributes-card.svelte b/src/lib/components/schedule/schedule-view/custom-search-attributes-card.svelte
+index d92474c..3280b78 100644
+--- a/src/lib/components/schedule/schedule-view/custom-search-attributes-card.svelte
++++ b/src/lib/components/schedule/schedule-view/custom-search-attributes-card.svelte
+@@ -57,7 +57,7 @@
+         attributeTypes={$scheduleSearchAttributes}
+         getHref={(query) =>
+           routeForSchedulesWithQuery({
+-            namespace: page.params.namespace,
++            namespace: (page.params.namespace ?? ''),
+             query,
+           })}
+       />
+@@ -66,7 +66,7 @@
+       {@const presentation = scheduledActionPresentations[resolvedAction.type]}
+       <presentation.view.searchAttributes.Component
+         schedule={resolvedAction.schedule}
+-        namespace={page.params.namespace}
++        namespace={(page.params.namespace ?? '')}
+         scheduleId={schedule.schedule_id}
+       />
+     {/if}
+diff --git a/src/lib/components/schedule/schedules-list/schedules-table-row.svelte b/src/lib/components/schedule/schedules-list/schedules-table-row.svelte
+index 3928a12..770ba57 100644
+--- a/src/lib/components/schedule/schedules-list/schedules-table-row.svelte
++++ b/src/lib/components/schedule/schedules-list/schedules-table-row.svelte
+@@ -25,7 +25,7 @@
+ 
+   import type { ScheduleListEntry } from '$types';
+ 
+-  const { namespace } = $derived(page.params);
++  const { namespace = '' } = $derived(page.params);
+ 
+   type Props = {
+     schedule: ScheduleListEntry;
+diff --git a/src/lib/components/standalone-activities/activities-summary-configurable-table.svelte b/src/lib/components/standalone-activities/activities-summary-configurable-table.svelte
+index 9b79c49..bad4471 100644
+--- a/src/lib/components/standalone-activities/activities-summary-configurable-table.svelte
++++ b/src/lib/components/standalone-activities/activities-summary-configurable-table.svelte
+@@ -50,7 +50,7 @@
+   const { allSelected, selectedActivities, selectActivities } =
+     getContext<ActivityBatchOperationContext>(ACTIVITY_BATCH_OPERATION_CONTEXT);
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const columns = $derived(
+     $configurableTableColumns?.[namespace]?.activities ?? [],
+   );
+diff --git a/src/lib/components/standalone-activities/activities-summary-configurable-table/table-body-cell.svelte b/src/lib/components/standalone-activities/activities-summary-configurable-table/table-body-cell.svelte
+index 263183d..4d4bbcc 100644
+--- a/src/lib/components/standalone-activities/activities-summary-configurable-table/table-body-cell.svelte
++++ b/src/lib/components/standalone-activities/activities-summary-configurable-table/table-body-cell.svelte
+@@ -32,7 +32,7 @@
+   let { column, activity }: Props = $props();
+ 
+   const { label, width } = $derived(column);
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+ 
+   const className = $derived(
+     twMerge(
+diff --git a/src/lib/components/standalone-activities/activities-summary-configurable-table/table-row.svelte b/src/lib/components/standalone-activities/activities-summary-configurable-table/table-row.svelte
+index 5cc0e8a..4197128 100644
+--- a/src/lib/components/standalone-activities/activities-summary-configurable-table/table-row.svelte
++++ b/src/lib/components/standalone-activities/activities-summary-configurable-table/table-row.svelte
+@@ -33,7 +33,7 @@
+   const { allSelected, selectedActivities } =
+     getContext<ActivityBatchOperationContext>(ACTIVITY_BATCH_OPERATION_CONTEXT);
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const activityStartEnabled = $derived(
+     !standaloneActivityWriteActionsDisabled(page),
+   );
+diff --git a/src/lib/components/standalone-nexus-operations/nexus-operations-summary-configurable-table.svelte b/src/lib/components/standalone-nexus-operations/nexus-operations-summary-configurable-table.svelte
+index 658f90d..6ae6323 100644
+--- a/src/lib/components/standalone-nexus-operations/nexus-operations-summary-configurable-table.svelte
++++ b/src/lib/components/standalone-nexus-operations/nexus-operations-summary-configurable-table.svelte
+@@ -35,7 +35,7 @@
+ 
+   let { onClickConfigure }: Props = $props();
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const columns = $derived(
+     $configurableTableColumns?.[namespace]?.['nexus-operations'] ?? [],
+   );
+diff --git a/src/lib/components/standalone-nexus-operations/nexus-operations-summary-configurable-table/table-body-cell.svelte b/src/lib/components/standalone-nexus-operations/nexus-operations-summary-configurable-table/table-body-cell.svelte
+index d036b06..899532d 100644
+--- a/src/lib/components/standalone-nexus-operations/nexus-operations-summary-configurable-table/table-body-cell.svelte
++++ b/src/lib/components/standalone-nexus-operations/nexus-operations-summary-configurable-table/table-body-cell.svelte
+@@ -30,7 +30,7 @@
+   let { column, operation }: Props = $props();
+ 
+   const { label, width } = $derived(column);
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+ 
+   const className = $derived(
+     twMerge(
+diff --git a/src/lib/components/table/configurable-table-headers-drawer.svelte b/src/lib/components/table/configurable-table-headers-drawer.svelte
+index 6c24294..b8903da 100644
+--- a/src/lib/components/table/configurable-table-headers-drawer.svelte
++++ b/src/lib/components/table/configurable-table-headers-drawer.svelte
+@@ -33,7 +33,7 @@
+     title,
+   }: Props = $props();
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const columnsInUse = $derived(
+     $configurableTableColumns?.[namespace]?.[table] ?? [],
+   );
+diff --git a/src/lib/components/workers/pollers-table/pollers-table.svelte b/src/lib/components/workers/pollers-table/pollers-table.svelte
+index 59f5363..966c3d3 100644
+--- a/src/lib/components/workers/pollers-table/pollers-table.svelte
++++ b/src/lib/components/workers/pollers-table/pollers-table.svelte
+@@ -30,7 +30,7 @@
+   };
+   let { workers, searchAttributes = {}, children }: Props = $props();
+ 
+-  const { namespace } = $derived(page.params);
++  const { namespace = '' } = $derived(page.params);
+   const {
+     pollers,
+     pinned,
+diff --git a/src/lib/components/workers/worker-details/worker-details.svelte b/src/lib/components/workers/worker-details/worker-details.svelte
+index 22a9ed2..2c9e911 100644
+--- a/src/lib/components/workers/worker-details/worker-details.svelte
++++ b/src/lib/components/workers/worker-details/worker-details.svelte
+@@ -49,7 +49,7 @@
+ 
+   let { breadcrumb, worker, onrefresh, refreshing = false }: Props = $props();
+ 
+-  const { namespace } = $derived(page.params);
++  const { namespace = '' } = $derived(page.params);
+   const heartbeat = $derived(worker?.workerHeartbeat);
+   const status = $derived(toWorkerStatusReadable(heartbeat?.status));
+ 
+diff --git a/src/lib/components/workflow/live-child-workflows-table.svelte b/src/lib/components/workflow/live-child-workflows-table.svelte
+index c439f3d..6082de7 100644
+--- a/src/lib/components/workflow/live-child-workflows-table.svelte
++++ b/src/lib/components/workflow/live-child-workflows-table.svelte
+@@ -17,7 +17,7 @@
+ 
+   let { children: childWorkflows = [] }: Props = $props();
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+ </script>
+ 
+ <Pagination
+diff --git a/src/lib/components/workflow/metadata/workflow-current-details.svelte b/src/lib/components/workflow/metadata/workflow-current-details.svelte
+index f521592..11dd499 100644
+--- a/src/lib/components/workflow/metadata/workflow-current-details.svelte
++++ b/src/lib/components/workflow/metadata/workflow-current-details.svelte
+@@ -11,7 +11,7 @@
+   import { getWorkflowMetadata } from '$lib/services/query-service';
+   import { workflowRun } from '$lib/stores/workflow-run';
+ 
+-  const { namespace } = $derived(page.params);
++  const { namespace = '' } = $derived(page.params);
+   const { workflow } = $derived($workflowRun);
+ 
+   const currentDetails = $derived($workflowRun?.metadata?.currentDetails || '');
+diff --git a/src/lib/components/workflow/pending-activities.svelte b/src/lib/components/workflow/pending-activities.svelte
+index 45cf637..e253e0d 100644
+--- a/src/lib/components/workflow/pending-activities.svelte
++++ b/src/lib/components/workflow/pending-activities.svelte
+@@ -26,9 +26,9 @@
+ 
+   const href = $derived(
+     routeForPendingActivities({
+-      namespace: page.params.namespace,
+-      workflow: page.params.workflow,
+-      run: page.params.run,
++      namespace: (page.params.namespace ?? ''),
++      workflow: (page.params.workflow ?? ''),
++      run: (page.params.run ?? ''),
+     }),
+   );
+ 
+diff --git a/src/lib/components/workflow/pending-activity/pending-activity-card.svelte b/src/lib/components/workflow/pending-activity/pending-activity-card.svelte
+index e920a59..4c8bc1f 100644
+--- a/src/lib/components/workflow/pending-activity/pending-activity-card.svelte
++++ b/src/lib/components/workflow/pending-activity/pending-activity-card.svelte
+@@ -55,7 +55,7 @@
+     activityCommandsEnabled(
+       page.data.settings,
+       $coreUser,
+-      page.params.namespace,
++      (page.params.namespace ?? ''),
+     ) &&
+       (isRunning || isPaused),
+   );
+diff --git a/src/lib/components/workflow/relationships/workflow-family-node-description.svelte b/src/lib/components/workflow/relationships/workflow-family-node-description.svelte
+index 3ede0a3..7a74044 100644
+--- a/src/lib/components/workflow/relationships/workflow-family-node-description.svelte
++++ b/src/lib/components/workflow/relationships/workflow-family-node-description.svelte
+@@ -27,9 +27,9 @@
+     openRuns,
+   }: Props = $props();
+ 
+-  const namespace = $derived(page.params.namespace);
+-  const workflow = $derived(page.params.workflow);
+-  const run = $derived(page.params.run);
++  const namespace = $derived((page.params.namespace ?? ''));
++  const workflow = $derived((page.params.workflow ?? ''));
++  const run = $derived((page.params.run ?? ''));
+   const expanded = $derived(
+     expandAll ||
+       openRuns.get(generation) === root.workflow.runId ||
+diff --git a/src/lib/components/workflow/relationships/workflow-family-node-tree.svelte b/src/lib/components/workflow/relationships/workflow-family-node-tree.svelte
+index 6c9a295..3e3b50c 100644
+--- a/src/lib/components/workflow/relationships/workflow-family-node-tree.svelte
++++ b/src/lib/components/workflow/relationships/workflow-family-node-tree.svelte
+@@ -47,9 +47,9 @@
+     activeWorkflow,
+   }: Props = $props();
+ 
+-  const workflow = $derived(page.params.workflow);
+-  const run = $derived(page.params.run);
+-  const namespace = $derived(page.params.namespace);
++  const workflow = $derived((page.params.workflow ?? ''));
++  const run = $derived((page.params.run ?? ''));
++  const namespace = $derived((page.params.namespace ?? ''));
+   const fullWorkflow = $derived($workflowRun.workflow);
+   const workflowRelationships = $derived(
+     getWorkflowRelationships(
+diff --git a/src/lib/components/workflow/workflow-error.svelte b/src/lib/components/workflow/workflow-error.svelte
+index fda0b57..268f4f6 100644
+--- a/src/lib/components/workflow/workflow-error.svelte
++++ b/src/lib/components/workflow/workflow-error.svelte
+@@ -14,7 +14,7 @@
+ 
+   let { error }: Props = $props();
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+ 
+   const title = $derived(
+     error.statusCode === 404
+diff --git a/src/lib/components/workflow/workflow-relationships-old.svelte b/src/lib/components/workflow/workflow-relationships-old.svelte
+index 7c7140d..eb5c1f2 100644
+--- a/src/lib/components/workflow/workflow-relationships-old.svelte
++++ b/src/lib/components/workflow/workflow-relationships-old.svelte
+@@ -12,9 +12,9 @@
+   import ParentWorkflowTable from './parent-workflow-table.svelte';
+   import SchedulerTable from './scheduler-table.svelte';
+ 
+-  const namespace = $derived(page.params.namespace);
+-  const workflowId = $derived(page.params.workflow);
+-  const runId = $derived(page.params.run);
++  const namespace = $derived((page.params.namespace ?? ''));
++  const workflowId = $derived((page.params.workflow ?? ''));
++  const runId = $derived((page.params.run ?? ''));
+   const workflow = $derived($workflowRun.workflow);
+ 
+   const workflowRelationships = $derived(
+@@ -58,7 +58,7 @@
+       <ChildWorkflowsTable
+         {children}
+         pendingChildren={workflow?.pendingChildren}
+-        namespace={page.params.namespace}
++        namespace={(page.params.namespace ?? '')}
+       />
+     {/if}
+   {/await}
+diff --git a/src/lib/components/workflow/workflow-relationships.svelte b/src/lib/components/workflow/workflow-relationships.svelte
+index 5219f58..eb16f65 100644
+--- a/src/lib/components/workflow/workflow-relationships.svelte
++++ b/src/lib/components/workflow/workflow-relationships.svelte
+@@ -22,7 +22,7 @@
+ 
+   const MAX_UPPER_LIMIT = 5000;
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const workflow = $derived($workflowRun.workflow);
+ 
+   let initialWorkflow = $state<WorkflowExecution | undefined>(undefined);
+diff --git a/src/lib/components/workflow/workflows-summary-configurable-table.svelte b/src/lib/components/workflow/workflows-summary-configurable-table.svelte
+index 8d38bb8..42d9a2a 100644
+--- a/src/lib/components/workflow/workflows-summary-configurable-table.svelte
++++ b/src/lib/components/workflow/workflows-summary-configurable-table.svelte
+@@ -64,7 +64,7 @@
+   const { allSelected, selectedWorkflows, selectWorkflows } =
+     getContext<BatchOperationContext>(BATCH_OPERATION_CONTEXT);
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const baseColumns = $derived(
+     $configurableTableColumns?.[namespace]?.workflows ?? [],
+   );
+diff --git a/src/lib/components/workflow/workflows-summary-configurable-table/batch-actions.svelte b/src/lib/components/workflow/workflows-summary-configurable-table/batch-actions.svelte
+index c7779a0..0e5c9ee 100644
+--- a/src/lib/components/workflow/workflows-summary-configurable-table/batch-actions.svelte
++++ b/src/lib/components/workflow/workflows-summary-configurable-table/batch-actions.svelte
+@@ -38,11 +38,11 @@
+   const selectedWorkflowsCount = $derived($selectedWorkflows?.length ?? 0);
+ 
+   const terminateEnabled = $derived(
+-    workflowTerminateEnabled(page.params.namespace, page.data.settings),
++    workflowTerminateEnabled((page.params.namespace ?? ''), page.data.settings),
+   );
+ 
+   const cancelEnabled = $derived(
+-    workflowCancelEnabled(page.params.namespace, page.data.settings),
++    workflowCancelEnabled((page.params.namespace ?? ''), page.data.settings),
+   );
+ 
+   const resetSupported = $derived(
+@@ -50,7 +50,7 @@
+   );
+ 
+   const resetEnabled = $derived(
+-    workflowResetEnabled(page.params.namespace, page.data.settings) &&
++    workflowResetEnabled((page.params.namespace ?? ''), page.data.settings) &&
+       resetSupported,
+   );
+ </script>
+diff --git a/src/lib/components/workflow/workflows-summary-configurable-table/table-body-cell.svelte b/src/lib/components/workflow/workflows-summary-configurable-table/table-body-cell.svelte
+index ccc6b17..4665a2e 100644
+--- a/src/lib/components/workflow/workflows-summary-configurable-table/table-body-cell.svelte
++++ b/src/lib/components/workflow/workflows-summary-configurable-table/table-body-cell.svelte
+@@ -54,7 +54,7 @@
+   }: Props = $props();
+ 
+   const { label, width } = $derived(column);
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+ 
+   // Archival visibility accepts a narrower query surface than standard, so it
+   // keeps only the columns it supported before.
+diff --git a/src/lib/components/workflow/workflows-summary-configurable-table/table-row.svelte b/src/lib/components/workflow/workflows-summary-configurable-table/table-row.svelte
+index e159d34..01ed21e 100644
+--- a/src/lib/components/workflow/workflows-summary-configurable-table/table-row.svelte
++++ b/src/lib/components/workflow/workflows-summary-configurable-table/table-row.svelte
+@@ -48,7 +48,7 @@
+     BATCH_OPERATION_CONTEXT,
+   );
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+ 
+   const parentWorkflows = $derived(
+     page.url.searchParams.get('query') === '`ParentWorkflowId` is null',
+diff --git a/src/lib/holocene/markdown-editor/preview.svelte b/src/lib/holocene/markdown-editor/preview.svelte
+index 231bd28..99ca92c 100644
+--- a/src/lib/holocene/markdown-editor/preview.svelte
++++ b/src/lib/holocene/markdown-editor/preview.svelte
+@@ -2,7 +2,7 @@
+   import { tick } from 'svelte';
+   import { type ClassNameValue, twMerge } from 'tailwind-merge';
+ 
+-  import { resolve } from '$app/paths';
++  import { base } from '$lib/utilities/app-base';
+   import { page } from '$app/state';
+ 
+   import { useDarkMode } from '$lib/utilities/dark-mode';
+@@ -175,7 +175,7 @@
+     previewTheme ?? ($useDarkMode ? 'dark' : 'light'),
+   );
+   const previewPath = $derived(
+-    `${resolve('/render', {})}?content=${encodeURIComponent(templatedContent)}&theme=${resolvedPreviewTheme}&overrideTheme=${overrideTheme}&compact=${compact}&inline=${inline}`,
++    `${base}/render?content=${encodeURIComponent(templatedContent)}&theme=${resolvedPreviewTheme}&overrideTheme=${overrideTheme}&compact=${compact}&inline=${inline}`,
+   );
+ 
+   $effect(() => {
+diff --git a/src/lib/holocene/navigation/cloud-nav-bar.svelte b/src/lib/holocene/navigation/cloud-nav-bar.svelte
+index 9579d34..92d935c 100644
+--- a/src/lib/holocene/navigation/cloud-nav-bar.svelte
++++ b/src/lib/holocene/navigation/cloud-nav-bar.svelte
+@@ -2,7 +2,7 @@
+   import type { Snippet } from 'svelte';
+   import { twMerge as merge } from 'tailwind-merge';
+ 
+-  import { base } from '$app/paths';
++  import { base } from '$lib/utilities/app-base';
+ 
+   import Logo from '$lib/holocene/logo.svelte';
+   import { translate } from '$lib/i18n/translate';
+diff --git a/src/lib/holocene/navigation/oss-nav-bar.svelte b/src/lib/holocene/navigation/oss-nav-bar.svelte
+index 4ad1b57..558d724 100644
+--- a/src/lib/holocene/navigation/oss-nav-bar.svelte
++++ b/src/lib/holocene/navigation/oss-nav-bar.svelte
+@@ -1,7 +1,7 @@
+ <script lang="ts">
+   import type { Snippet } from 'svelte';
+ 
+-  import { base } from '$app/paths';
++  import { base } from '$lib/utilities/app-base';
+ 
+   import Logo from '$lib/holocene/logo.svelte';
+   import { translate } from '$lib/i18n/translate';
+diff --git a/src/lib/holocene/select/filter-select.svelte b/src/lib/holocene/select/filter-select.svelte
+index 0b2d99f..d87d60b 100644
+--- a/src/lib/holocene/select/filter-select.svelte
++++ b/src/lib/holocene/select/filter-select.svelte
+@@ -1,5 +1,5 @@
+ <script lang="ts">
+-  import { page } from '$app/stores';
++  import { page } from '$lib/stores/page.svelte';
+ 
+   import type { SelectOptionValue } from '$lib/types/global';
+   import { updateQueryParameters } from '$lib/utilities/update-query-parameters';
+diff --git a/src/lib/layouts/workflow-header.svelte b/src/lib/layouts/workflow-header.svelte
+index 51b91fb..db26524 100644
+--- a/src/lib/layouts/workflow-header.svelte
++++ b/src/lib/layouts/workflow-header.svelte
+@@ -60,10 +60,10 @@
+   import { isWorkflowTimeSkippingEnabled } from '$lib/utilities/workflow-time-skipping';
+ 
+   const {
+-    namespace,
+-    workflow: workflowId,
+-    run: runId,
+-    id: eventId,
++    namespace = '',
++    workflow: workflowId = '',
++    run: runId = '',
++    id: eventId = '',
+   } = $derived(page.params);
+ 
+   let { headerSnippet }: { headerSnippet?: Snippet } = $props();
+diff --git a/src/lib/layouts/workflow-history-layout.svelte b/src/lib/layouts/workflow-history-layout.svelte
+index ca3d0f8..04c093d 100644
+--- a/src/lib/layouts/workflow-history-layout.svelte
++++ b/src/lib/layouts/workflow-history-layout.svelte
+@@ -57,7 +57,7 @@
+ 
+   const historyCtx = getContext<HistoryContext>(HISTORY_CTX);
+ 
+-  const { namespace } = $derived(page.params);
++  const { namespace = '' } = $derived(page.params);
+   const { workflow } = $derived($workflowRun);
+ 
+   $effect(() => {
+diff --git a/src/lib/layouts/workflow-run-layout.svelte b/src/lib/layouts/workflow-run-layout.svelte
+index ee67387..38e8c09 100644
+--- a/src/lib/layouts/workflow-run-layout.svelte
++++ b/src/lib/layouts/workflow-run-layout.svelte
+@@ -56,9 +56,9 @@
+ 
+   let { children, headerSnippet = undefined }: Props = $props();
+ 
+-  let namespace = $derived(page.params.namespace);
+-  let workflowId = $derived(page.params.workflow);
+-  let runId = $derived(page.params.run);
++  let namespace = $derived((page.params.namespace ?? ''));
++  let workflowId = $derived((page.params.workflow ?? ''));
++  let runId = $derived((page.params.run ?? ''));
+   let showJson = $derived(page.url.searchParams.has('json'));
+   let workerHeartbeatsEnabled = $derived(
+     !!page.data?.namespace?.namespaceInfo?.capabilities?.workerHeartbeats,
+diff --git a/src/lib/layouts/workflow-timeline-layout.svelte b/src/lib/layouts/workflow-timeline-layout.svelte
+index d2bc8a5..eee8403 100644
+--- a/src/lib/layouts/workflow-timeline-layout.svelte
++++ b/src/lib/layouts/workflow-timeline-layout.svelte
+@@ -56,7 +56,7 @@
+ 
+   const historyCtx = getContext<HistoryContext>(HISTORY_CTX);
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const workflow = $derived($workflowRun.workflow);
+ 
+   const urlParams = $derived(parseEventFilterParams(page.url));
+diff --git a/src/lib/pages/deployment.svelte b/src/lib/pages/deployment.svelte
+index 7087274..49e1e5c 100644
+--- a/src/lib/pages/deployment.svelte
++++ b/src/lib/pages/deployment.svelte
+@@ -45,8 +45,8 @@
+ 
+   const namespaceRegions = $derived(configuredRegions(providerConfig));
+ 
+-  const { namespace } = $derived(page.params);
+-  const deploymentName = $derived(decodeURIForSvelte(page.params.deployment));
++  const { namespace = '' } = $derived(page.params);
++  const deploymentName = $derived(decodeURIForSvelte((page.params.deployment ?? '')));
+ 
+   // fetchDeployment lives here rather than in +page.ts because it requires a
+   // server-relative base URL that isn't available at import time for package
+diff --git a/src/lib/pages/deployments.svelte b/src/lib/pages/deployments.svelte
+index d9bf85d..dc2f998 100644
+--- a/src/lib/pages/deployments.svelte
++++ b/src/lib/pages/deployments.svelte
+@@ -55,7 +55,7 @@
+ 
+   let error = $state('');
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const tableSort = createTableSort(() => namespace);
+ 
+   const createHref = $derived(routeForWorkerDeploymentCreate({ namespace }));
+diff --git a/src/lib/pages/schedule-edit.svelte b/src/lib/pages/schedule-edit.svelte
+index 8ceccfc..5f8ec1d 100644
+--- a/src/lib/pages/schedule-edit.svelte
++++ b/src/lib/pages/schedule-edit.svelte
+@@ -13,8 +13,8 @@
+   const identity = getIdentity();
+ 
+   const scheduleFetch = $derived.by(() => {
+-    const namespace = page.params.namespace;
+-    const scheduleId = page.params.schedule;
++    const namespace = (page.params.namespace ?? '');
++    const scheduleId = (page.params.schedule ?? '');
+     return fetchSchedule({
+       namespace,
+       scheduleId: decodeURIForSvelte(scheduleId),
+@@ -24,9 +24,9 @@
+   const handleEdit =
+     (schedule: DescribeFullSchedule) => async (formData: ScheduleFormData) => {
+       await submitEditSchedule(formData, schedule, {
+-        namespace: page.params.namespace,
++        namespace: (page.params.namespace ?? ''),
+         identity,
+-        scheduleId: page.params.schedule,
++        scheduleId: (page.params.schedule ?? ''),
+       });
+     };
+ </script>
+diff --git a/src/lib/pages/schedule-view.svelte b/src/lib/pages/schedule-view.svelte
+index ea2516b..c7dcf3a 100644
+--- a/src/lib/pages/schedule-view.svelte
++++ b/src/lib/pages/schedule-view.svelte
+@@ -12,8 +12,8 @@
+   } from '$lib/stores/schedules';
+   import { decodeURIForSvelte } from '$lib/utilities/encode-uri';
+ 
+-  const namespace = $derived(page.params.namespace);
+-  const scheduleId = $derived(decodeURIForSvelte(page.params.schedule));
++  const namespace = $derived((page.params.namespace ?? ''));
++  const scheduleId = $derived(decodeURIForSvelte((page.params.schedule ?? '')));
+ 
+   $effect.pre(() => {
+     refreshCurrentScheduleFetch({ namespace, scheduleId });
+diff --git a/src/lib/pages/schedules-create.svelte b/src/lib/pages/schedules-create.svelte
+index 9f0f856..2446fbc 100644
+--- a/src/lib/pages/schedules-create.svelte
++++ b/src/lib/pages/schedules-create.svelte
+@@ -10,7 +10,7 @@
+ 
+   const handleCreate = async (formData: ScheduleFormData) => {
+     await submitCreateSchedule(formData, {
+-      namespace: page.params.namespace,
++      namespace: (page.params.namespace ?? ''),
+       identity,
+     });
+   };
+diff --git a/src/lib/pages/schedules.svelte b/src/lib/pages/schedules.svelte
+index 1a17f30..1977429 100644
+--- a/src/lib/pages/schedules.svelte
++++ b/src/lib/pages/schedules.svelte
+@@ -62,7 +62,7 @@
+ 
+   import type { ScheduleListEntry } from '$types';
+ 
+-  const { namespace } = $derived(page.params);
++  const { namespace = '' } = $derived(page.params);
+   const query = $derived(page.url.searchParams.get('query') ?? '');
+ 
+   const tableSort = createTableSort(() => [namespace, query]);
+diff --git a/src/lib/pages/standalone-activities.svelte b/src/lib/pages/standalone-activities.svelte
+index 38095e8..2eef14c 100644
+--- a/src/lib/pages/standalone-activities.svelte
++++ b/src/lib/pages/standalone-activities.svelte
+@@ -79,7 +79,7 @@
+   let { releaseStageBadge }: Props = $props();
+ 
+   const query = $derived(page.url.searchParams.get('query') ?? '');
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const searchParams = $derived(page.url.searchParams.toString());
+ 
+   let refreshTime = $state(new Date());
+@@ -91,7 +91,7 @@
+   );
+ 
+   onMount(() => {
+-    $lastUsedNamespace = page.params.namespace;
++    $lastUsedNamespace = (page.params.namespace ?? '');
+     if (query) {
+       $activityFilters = toListWorkflowFilters(
+         query,
+diff --git a/src/lib/pages/standalone-nexus-operations.svelte b/src/lib/pages/standalone-nexus-operations.svelte
+index 2b2e4d9..7859182 100644
+--- a/src/lib/pages/standalone-nexus-operations.svelte
++++ b/src/lib/pages/standalone-nexus-operations.svelte
+@@ -45,7 +45,7 @@
+   let { headerActions, releaseStageBadge }: Props = $props();
+ 
+   const query = $derived(page.url.searchParams.get('query') ?? '');
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const searchParams = $derived(page.url.searchParams.toString());
+ 
+   let refreshTime = $state(new Date());
+@@ -54,7 +54,7 @@
+   const availableColumns = $derived(availableNexusOperationColumns(namespace));
+ 
+   onMount(() => {
+-    $lastUsedNamespace = page.params.namespace;
++    $lastUsedNamespace = (page.params.namespace ?? '');
+     if (query) {
+       $nexusOperationFilters = toListWorkflowFilters(
+         query,
+diff --git a/src/lib/pages/start-workflow.svelte b/src/lib/pages/start-workflow.svelte
+index b313397..8c8b29c 100644
+--- a/src/lib/pages/start-workflow.svelte
++++ b/src/lib/pages/start-workflow.svelte
+@@ -53,7 +53,7 @@
+   import { updateQueryParameters } from '$lib/utilities/update-query-parameters';
+   import { workflowCreateDisabled } from '$lib/utilities/workflow-create-disabled';
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+ 
+   const identity = getIdentity();
+ 
+diff --git a/src/lib/pages/worker-details.svelte b/src/lib/pages/worker-details.svelte
+index 0d219a0..e9f2a06 100644
+--- a/src/lib/pages/worker-details.svelte
++++ b/src/lib/pages/worker-details.svelte
+@@ -14,7 +14,7 @@
+   import type { NetworkError } from '$lib/types/global';
+   import { routeForWorkers } from '$lib/utilities/route-for';
+ 
+-  const { namespace, workerInstanceKey } = $derived(page.params);
++  const { namespace = '', workerInstanceKey = '' } = $derived(page.params);
+ 
+   let worker = $state<WorkerInfo | null | undefined>();
+   let error = $state<NetworkError | null>(null);
+diff --git a/src/lib/pages/workers.svelte b/src/lib/pages/workers.svelte
+index 3467ab0..d373b74 100644
+--- a/src/lib/pages/workers.svelte
++++ b/src/lib/pages/workers.svelte
+@@ -24,7 +24,7 @@
+   import { refresh, workerCount } from '$lib/stores/workers';
+   import { toListWorkflowFilters } from '$lib/utilities/query/to-list-workflow-filters';
+ 
+-  const { namespace } = $derived(page.params);
++  const { namespace = '' } = $derived(page.params);
+   const query = $derived(page.url.searchParams.get('query') || '');
+ 
+   const tableSort = createTableSort(() => [namespace, query]);
+diff --git a/src/lib/pages/workflow-call-stack.svelte b/src/lib/pages/workflow-call-stack.svelte
+index 08f4873..89c3ef5 100644
+--- a/src/lib/pages/workflow-call-stack.svelte
++++ b/src/lib/pages/workflow-call-stack.svelte
+@@ -18,7 +18,7 @@
+   import type { Eventual } from '$lib/types/global';
+ 
+   let { workflow, workers } = $derived($workflowRun);
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   let stackTrace: Eventual<ParsedQuery> = $state();
+ 
+   let refreshDate = $state<string>();
+diff --git a/src/lib/pages/workflow-nexus-links.svelte b/src/lib/pages/workflow-nexus-links.svelte
+index fa5d103..c7ee9e0 100644
+--- a/src/lib/pages/workflow-nexus-links.svelte
++++ b/src/lib/pages/workflow-nexus-links.svelte
+@@ -35,7 +35,7 @@
+   import { routeForEventHistoryEvent } from '$lib/utilities/route-for';
+   import { updateQueryParameters } from '$lib/utilities/update-query-parameters';
+ 
+-  const { namespace, workflow: workflowId, run } = $derived(page.params);
++  const { namespace = '', workflow: workflowId = '', run = '' } = $derived(page.params);
+   const { workflow } = $derived($workflowRun);
+   const pendingActivities = $derived(workflow?.pendingActivities);
+   const pendingNexusOperations = $derived(workflow?.pendingNexusOperations);
+diff --git a/src/lib/pages/workflow-query.svelte b/src/lib/pages/workflow-query.svelte
+index 60f4479..532c1a3 100644
+--- a/src/lib/pages/workflow-query.svelte
++++ b/src/lib/pages/workflow-query.svelte
+@@ -25,7 +25,7 @@
+   import { encodePayloads } from '$lib/utilities/encode-payload';
+   import { stringifyWithBigInt } from '$lib/utilities/parse-with-big-int';
+ 
+-  const { namespace, workflow: workflowId, run: runId } = page.params;
++  const { namespace = '', workflow: workflowId = '', run: runId = '' } = page.params;
+ 
+   const params = {
+     id: workflowId,
+diff --git a/src/lib/pages/workflows-with-new-search.svelte b/src/lib/pages/workflows-with-new-search.svelte
+index 0d14349..5f3fd99 100644
+--- a/src/lib/pages/workflows-with-new-search.svelte
++++ b/src/lib/pages/workflows-with-new-search.svelte
+@@ -69,7 +69,7 @@
+     $props();
+ 
+   const query = $derived(page.url.searchParams.get('query') ?? '');
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const perPage = $derived(page.url.searchParams.get('per-page'));
+   const searchParams = $derived(page.url.searchParams.toString());
+ 
+@@ -102,7 +102,7 @@
+   );
+ 
+   onMount(() => {
+-    $lastUsedNamespace = page.params.namespace;
++    $lastUsedNamespace = (page.params.namespace ?? '');
+     if (query) {
+       // Set filters from inital page load query if it exists
+       $workflowFilters = toListWorkflowFilters(query, $searchAttributes);
+diff --git a/src/lib/services/data-encoder.ts b/src/lib/services/data-encoder.ts
+index 1b35316..7e2b798 100644
+--- a/src/lib/services/data-encoder.ts
++++ b/src/lib/services/data-encoder.ts
+@@ -46,7 +46,7 @@ export async function codeServerRequest({
+   signal?: AbortSignal;
+ }): Promise<Payloads> {
+   const settings = page.data.settings;
+-  const namespace = page.params.namespace;
++  const namespace = (page.params.namespace ?? '');
+   const endpoint = getCodecEndpoint(settings);
+ 
+   if (!endpoint) {
+diff --git a/src/lib/services/workflow-service.ts b/src/lib/services/workflow-service.ts
+index ee05bf0..75ac424 100644
+--- a/src/lib/services/workflow-service.ts
++++ b/src/lib/services/workflow-service.ts
+@@ -1,6 +1,6 @@
+ import { get } from 'svelte/store';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import { translate } from '$lib/i18n/translate';
+ import {
+diff --git a/src/lib/stores/advanced-visibility.ts b/src/lib/stores/advanced-visibility.ts
+index 419260c..e08ca67 100644
+--- a/src/lib/stores/advanced-visibility.ts
++++ b/src/lib/stores/advanced-visibility.ts
+@@ -1,6 +1,6 @@
+ import { derived } from 'svelte/store';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import {
+   advancedVisibilityEnabled,
+diff --git a/src/lib/stores/api-pagination.ts b/src/lib/stores/api-pagination.ts
+index ea73dba..ee66c27 100644
+--- a/src/lib/stores/api-pagination.ts
++++ b/src/lib/stores/api-pagination.ts
+@@ -1,7 +1,7 @@
+ import type { Readable } from 'svelte/store';
+ import { derived, get, writable } from 'svelte/store';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import {
+   defaultItemsPerPage,
+diff --git a/src/lib/stores/auth-user.ts b/src/lib/stores/auth-user.ts
+index 2afbb43..34a4588 100644
+--- a/src/lib/stores/auth-user.ts
++++ b/src/lib/stores/auth-user.ts
+@@ -2,6 +2,8 @@ import { get } from 'svelte/store';
+ 
+ import { resolve } from '$app/paths';
+ 
++import { base } from '$lib/utilities/app-base';
++
+ import { persistStore } from '$lib/stores/persist-store';
+ import type { User } from '$lib/types/global';
+ import { getApiOrigin } from '$lib/utilities/get-api-origin';
+@@ -37,7 +39,7 @@ export const clearAuthUser = () => {
+ export async function logout(): Promise<void> {
+   try {
+     const logoutUrl = new URL(
+-      resolve('/auth/logout', {}),
++      `${base}/auth/logout`,
+       getApiOrigin() ?? window.location.origin,
+     ).toString();
+ 
+@@ -53,5 +55,5 @@ export async function logout(): Promise<void> {
+   }
+ 
+   clearAuthUser();
+-  window.location.assign(resolve('/', {}));
++  window.location.assign(resolve('/(app)'));
+ }
+diff --git a/src/lib/stores/capability-enablement.ts b/src/lib/stores/capability-enablement.ts
+index d4e23bf..a1aedb3 100644
+--- a/src/lib/stores/capability-enablement.ts
++++ b/src/lib/stores/capability-enablement.ts
+@@ -1,6 +1,6 @@
+ import { derived } from 'svelte/store';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import { minimumVersionRequired } from '$lib/utilities/version-check';
+ 
+diff --git a/src/lib/stores/cluster.ts b/src/lib/stores/cluster.ts
+index 2976832..4fb03df 100644
+--- a/src/lib/stores/cluster.ts
++++ b/src/lib/stores/cluster.ts
+@@ -1,6 +1,6 @@
+ import { derived } from 'svelte/store';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ export const cluster = derived([page], ([$page]) => {
+   return $page.data?.cluster;
+diff --git a/src/lib/stores/configurable-table-columns.ts b/src/lib/stores/configurable-table-columns.ts
+index 47dff61..afb732e 100644
+--- a/src/lib/stores/configurable-table-columns.ts
++++ b/src/lib/stores/configurable-table-columns.ts
+@@ -1,6 +1,6 @@
+ import { derived, type Readable, type Writable } from 'svelte/store';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import type { Settings } from '$lib/types/global';
+ import { MIN_COLUMN_WIDTH } from '$lib/utilities/column-width';
+@@ -360,7 +360,7 @@ export const configurableTableColumns: Readable<TableColumns> = derived(
+         },
+         state,
+       ) ?? {};
+-    const { namespace: currentNamespace } = $page.params;
++    const { namespace: currentNamespace = '' } = $page.params;
+ 
+     return namespaceColumns[currentNamespace]
+       ? namespaceColumns
+diff --git a/src/lib/stores/data-encoder.ts b/src/lib/stores/data-encoder.ts
+index d3714fd..e595500 100644
+--- a/src/lib/stores/data-encoder.ts
++++ b/src/lib/stores/data-encoder.ts
+@@ -1,6 +1,6 @@
+ import { derived } from 'svelte/store';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import { lastDataConverterStatus } from './data-converter-config';
+ import {
+@@ -37,7 +37,7 @@ export const dataEncoder = derived(
+     $lastDataEncoderStatus,
+     $lastDataConverterStatus,
+   ]): DataEncoder => {
+-    const namespace = $page.params.namespace;
++    const namespace = ($page.params.namespace ?? '');
+     const settingsEndpoint = $page?.data?.settings?.codec?.endpoint;
+     const customErrorMessage =
+       $page?.data?.settings?.codec?.customErrorMessage?.default?.message || '';
+diff --git a/src/lib/stores/events.ts b/src/lib/stores/events.ts
+index a12302e..2789de3 100644
+--- a/src/lib/stores/events.ts
++++ b/src/lib/stores/events.ts
+@@ -1,6 +1,6 @@
+ import { derived, type Readable, writable } from 'svelte/store';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import type { FetchEventsParameters } from '$lib/services/events-service';
+ import { getEventArray } from '$lib/services/grouped-event-buffer';
+diff --git a/src/lib/stores/filters.ts b/src/lib/stores/filters.ts
+index 3f769bc..0baff25 100644
+--- a/src/lib/stores/filters.ts
++++ b/src/lib/stores/filters.ts
+@@ -1,7 +1,7 @@
+ import type { StartStopNotifier } from 'svelte/store';
+ import { derived, get, writable } from 'svelte/store';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import { allEventTypeOptions } from '$lib/models/event-history/get-event-categorization';
+ import type { SearchAttributeFilter } from '$lib/models/search-attribute-filters';
+diff --git a/src/lib/stores/page.svelte.ts b/src/lib/stores/page.svelte.ts
+new file mode 100644
+index 0000000..558cfca
+--- /dev/null
++++ b/src/lib/stores/page.svelte.ts
+@@ -0,0 +1,41 @@
++import { readable, type Readable } from 'svelte/store';
++
++import { page as currentPage } from '$app/state';
++
++// Kit 3 removed `$app/stores`. This exposes `$app/state`'s reactive `page` as a
++// Svelte store with the Kit 2 `Page` shape, so store consumers keep `$page`.
++export interface AppPage {
++  url: URL;
++  params: Record<string, string | undefined>;
++  route: { id: string | null };
++  status: number;
++  error: App.Error | null;
++  data: App.PageData & Record<string, any>;
++  form: any;
++  state: App.PageState;
++}
++
++const snapshot = (): AppPage => ({
++  url: new URL(currentPage.url.href),
++  params: currentPage.params,
++  route: currentPage.route,
++  status: currentPage.status,
++  error: currentPage.error,
++  data: currentPage.data,
++  form: currentPage.form,
++  state: currentPage.state,
++});
++
++// Reading `$app/state` is only valid once a store subscriber exists, so the
++// initial value is filled in by `start` rather than at module evaluation.
++export const page: Readable<AppPage> = readable<AppPage>(
++  undefined as unknown as AppPage,
++  (set) => {
++    set(snapshot());
++    return $effect.root(() => {
++      $effect(() => {
++        set(snapshot());
++      });
++    });
++  },
++);
+diff --git a/src/lib/stores/persisted-search-parameter.ts b/src/lib/stores/persisted-search-parameter.ts
+index 5994849..8f5144b 100644
+--- a/src/lib/stores/persisted-search-parameter.ts
++++ b/src/lib/stores/persisted-search-parameter.ts
+@@ -2,7 +2,7 @@ import { get, type Writable, writable } from 'svelte/store';
+ 
+ import { BROWSER } from 'esm-env';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ type SearchParameterValue = string | number | boolean | null;
+ 
+diff --git a/src/lib/stores/settings.ts b/src/lib/stores/settings.ts
+index 15242ad..8322a74 100644
+--- a/src/lib/stores/settings.ts
++++ b/src/lib/stores/settings.ts
+@@ -1,5 +1,5 @@
+ import { derived } from 'svelte/store';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ export const settings = derived([page], ([$page]) => $page.data.settings);
+diff --git a/src/lib/stores/workflow-bulk-actions.test.ts b/src/lib/stores/workflow-bulk-actions.test.ts
+index 1a70712..84e33fd 100644
+--- a/src/lib/stores/workflow-bulk-actions.test.ts
++++ b/src/lib/stores/workflow-bulk-actions.test.ts
+@@ -16,7 +16,7 @@ const mockedPageStore = await vi.hoisted(async () => {
+   };
+ });
+ 
+-vi.mock('$app/stores', () => ({
++vi.mock('$lib/stores/page.svelte', () => ({
+   page: mockedPageStore,
+ }));
+ 
+diff --git a/src/lib/stores/workflows.ts b/src/lib/stores/workflows.ts
+index de421dc..433249a 100644
+--- a/src/lib/stores/workflows.ts
++++ b/src/lib/stores/workflows.ts
+@@ -1,6 +1,6 @@
+ import { derived, writable } from 'svelte/store';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import type { FilterParameters } from '$lib/types/workflows';
+ import { minimumVersionRequired } from '$lib/utilities/version-check';
+diff --git a/src/lib/utilities/app-base.ts b/src/lib/utilities/app-base.ts
+new file mode 100644
+index 0000000..3536113
+--- /dev/null
++++ b/src/lib/utilities/app-base.ts
+@@ -0,0 +1,5 @@
++import { resolve } from '$app/paths';
++
++// Kit 3 removed the `base` export from `$app/paths`. `resolve` already applies
++// the configured base path, so derive the prefix from it ('' when unset).
++export const base: string = resolve('/(app)').replace(/\/$/, '');
+diff --git a/src/lib/utilities/event-filter-params.ts b/src/lib/utilities/event-filter-params.ts
+index d0dbe7c..7fa4d1e 100644
+--- a/src/lib/utilities/event-filter-params.ts
++++ b/src/lib/utilities/event-filter-params.ts
+@@ -1,3 +1,4 @@
++import type { QueryableURL } from '$lib/utilities/update-query-parameters';
+ import { goto as navigateTo } from '$app/navigation';
+ 
+ import {
+@@ -17,7 +18,7 @@ export const SHARED_FILTER_PARAMS = [
+   'groups',
+ ] as const;
+ 
+-export function getSharedFilterParams(url: URL): Record<string, string> {
++export function getSharedFilterParams(url: QueryableURL): Record<string, string> {
+   const params: Record<string, string> = {};
+   for (const key of SHARED_FILTER_PARAMS) {
+     const value = url.searchParams.get(key);
+@@ -53,7 +54,7 @@ const parseEventGroups = (value: string | null): EventGroupKey[] =>
+ const serializeEventGroups = (keys: EventGroupKey[]): string =>
+   keys.map((key) => encodeURIComponent(key)).join(eventGroupSeparator);
+ 
+-export function parseEventFilterParams(url: URL) {
++export function parseEventFilterParams(url: QueryableURL) {
+   const categoryParam = url.searchParams.get('category');
+   return {
+     eventGroups: parseEventGroups(url.searchParams.get('groups')),
+@@ -75,7 +76,7 @@ type FilterUpdate = {
+ };
+ 
+ export function updateEventFilterParams(
+-  url: URL,
++  url: QueryableURL,
+   filters: FilterUpdate,
+   goto: typeof navigateTo = navigateTo,
+ ) {
+diff --git a/src/lib/utilities/handle-error.test.ts b/src/lib/utilities/handle-error.test.ts
+index 54a3be7..482439b 100644
+--- a/src/lib/utilities/handle-error.test.ts
++++ b/src/lib/utilities/handle-error.test.ts
+@@ -2,7 +2,7 @@ import { get } from 'svelte/store';
+ 
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import { lastUsedNamespace } from '$lib/stores/namespaces';
+ 
+diff --git a/src/lib/utilities/handle-error.ts b/src/lib/utilities/handle-error.ts
+index 80d67ff..7dd0138 100644
+--- a/src/lib/utilities/handle-error.ts
++++ b/src/lib/utilities/handle-error.ts
+@@ -2,7 +2,7 @@ import { get } from 'svelte/store';
+ 
+ import { BROWSER } from 'esm-env';
+ 
+-import { page } from '$app/stores';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import { networkError } from '$lib/stores/error';
+ import { lastUsedNamespace } from '$lib/stores/namespaces';
+diff --git a/src/lib/utilities/query/column-filter.ts b/src/lib/utilities/query/column-filter.ts
+index 94bc43b..899116e 100644
+--- a/src/lib/utilities/query/column-filter.ts
++++ b/src/lib/utilities/query/column-filter.ts
+@@ -1,10 +1,11 @@
++import type { QueryableURL } from '$lib/utilities/update-query-parameters';
+ import type { SearchAttributeFilter } from '$lib/models/search-attribute-filters';
+ 
+ import { isInConditional } from '../is';
+ import { MAX_QUERY_LENGTH } from '../request-from-api';
+ import { isValidFilterValue } from './filter-workflow-query';
+ 
+-export const isAtQueryLimit = (url: URL): boolean =>
++export const isAtQueryLimit = (url: QueryableURL): boolean =>
+   (url.searchParams.get('query') ?? '').length >= MAX_QUERY_LENGTH;
+ 
+ const EMPTY_LIST_VALUE = '()';
+diff --git a/src/lib/utilities/query/to-list-workflow-filters.ts b/src/lib/utilities/query/to-list-workflow-filters.ts
+index a61bea3..d8bbfe1 100644
+--- a/src/lib/utilities/query/to-list-workflow-filters.ts
++++ b/src/lib/utilities/query/to-list-workflow-filters.ts
+@@ -1,3 +1,4 @@
++import type { QueryableURL } from '$lib/utilities/update-query-parameters';
+ import { debounce } from 'es-toolkit';
+ 
+ import type { SearchAttributeFilter } from '$lib/models/search-attribute-filters';
+@@ -246,7 +247,7 @@ export const combineFilters = (filters: SearchAttributeFilter[]) => {
+ };
+ 
+ export const updateQueryParamsFromFilter = debounce(
+-  (url: URL, filters: SearchAttributeFilter[], isDropdownFilter = false) => {
++  (url: QueryableURL, filters: SearchAttributeFilter[], isDropdownFilter = false) => {
+     const allFilters = isDropdownFilter
+       ? combineDropdownFilters(filters)
+       : combineFilters(filters);
+diff --git a/src/lib/utilities/route-for-api.ts b/src/lib/utilities/route-for-api.ts
+index 9df8ab7..ecbb006 100644
+--- a/src/lib/utilities/route-for-api.ts
++++ b/src/lib/utilities/route-for-api.ts
+@@ -1,7 +1,7 @@
+ import { get } from 'svelte/store';
+ 
+-import { base as appBase } from '$app/paths';
+-import { page } from '$app/stores';
++import { base as appBase } from '$lib/utilities/app-base';
++import { page } from '$lib/stores/page.svelte';
+ 
+ import type {
+   APIRouteParameters,
+diff --git a/src/lib/utilities/route-for.ts b/src/lib/utilities/route-for.ts
+index 30ad17b..1bc7373 100644
+--- a/src/lib/utilities/route-for.ts
++++ b/src/lib/utilities/route-for.ts
+@@ -1,9 +1,10 @@
++import type { ReadableSearchParams } from '$lib/utilities/update-query-parameters';
+ import { get } from 'svelte/store';
+ 
+ import { BROWSER } from 'esm-env';
+ 
+ import { resolve } from '$app/paths';
+-import type { ResolvedPathname } from '$app/types';
++import { base } from '$lib/utilities/app-base';
+ 
+ import {
+   eventFilterSort,
+@@ -16,13 +17,18 @@ import { toURL } from '$lib/utilities/to-url';
+ 
+ import { getRoutePrefix } from './core-provider';
+ 
++const resolveDynamic = resolve as unknown as (
++  route: string,
++  params?: Record<string, string>,
++) => string;
++
+ const withPrefix = (
+   route: string,
+   params: Record<string, string>,
+-): ResolvedPathname => {
++): string => {
+   const prefix = getRoutePrefix();
+-  if (!prefix) return resolve(route, params);
+-  return resolve(`${prefix}${route}`, params);
++  if (!prefix) return resolveDynamic(route, params);
++  return resolveDynamic(`${prefix}${route}`, params);
+ };
+ 
+ interface RouteParameters {
+@@ -74,7 +80,7 @@ export type EventParameters = Pick<
+ 
+ export type AuthenticationParameters = {
+   settings: Settings;
+-  searchParams?: URLSearchParams;
++  searchParams?: ReadableSearchParams;
+   originUrl?: string;
+ };
+ 
+@@ -95,17 +101,17 @@ export interface StartNexusOperationQueryParams {
+   runId: string;
+ }
+ 
+-export const routeForNamespaces = (): ResolvedPathname => {
++export const routeForNamespaces = (): string => {
+   return withPrefix('/namespaces', {});
+ };
+ 
+-export const routeForNexus = (): ResolvedPathname => {
++export const routeForNexus = (): string => {
+   return withPrefix('/nexus', {});
+ };
+ 
+ export const routeForCatalog = ({
+   namespace,
+-}: NamespaceParameter): ResolvedPathname => {
++}: NamespaceParameter): string => {
+   return withPrefix('/namespaces/[namespace]/catalog', {
+     namespace,
+   });
+@@ -113,7 +119,7 @@ export const routeForCatalog = ({
+ 
+ export const routeForAgents = ({
+   namespace,
+-}: NamespaceParameter): ResolvedPathname => {
++}: NamespaceParameter): string => {
+   return withPrefix('/namespaces/[namespace]/agents', {
+     namespace,
+   });
+@@ -122,51 +128,51 @@ export const routeForAgents = ({
+ export const routeForCatalogExample = ({
+   namespace,
+   exampleId,
+-}: NamespaceParameter & { exampleId: string }): ResolvedPathname => {
++}: NamespaceParameter & { exampleId: string }): string => {
+   return withPrefix('/namespaces/[namespace]/catalog/[exampleId]', {
+     namespace,
+     exampleId: encodeURIForSvelte(exampleId),
+   });
+ };
+ 
+-export const routeForNexusEndpoint = (id: string): ResolvedPathname => {
++export const routeForNexusEndpoint = (id: string): string => {
+   return withPrefix('/nexus/[id]', { id });
+ };
+ 
+-export const routeForNexusEndpointEdit = (id: string): ResolvedPathname => {
++export const routeForNexusEndpointEdit = (id: string): string => {
+   return withPrefix('/nexus/[id]/edit', { id });
+ };
+ 
+-export const routeForNexusEndpointCreate = (): ResolvedPathname => {
++export const routeForNexusEndpointCreate = (): string => {
+   return withPrefix('/nexus/create', {});
+ };
+ 
+ export const routeForNamespace = ({
+   namespace,
+-}: NamespaceParameter): ResolvedPathname => {
++}: NamespaceParameter): string => {
+   return withPrefix('/namespaces/[namespace]', { namespace });
+ };
+ 
+-export const routeForNamespaceSelector = (): ResolvedPathname => {
++export const routeForNamespaceSelector = (): string => {
+   return withPrefix('/select-namespace', {});
+ };
+ 
+ export const routeForWorkflows = (
+   parameters: NamespaceParameter,
+-): ResolvedPathname => {
++): string => {
+   return `${routeForNamespace(parameters)}/workflows`;
+ };
+ 
+ export const routeForStandaloneActivities = (
+   parameters: NamespaceParameter,
+-): ResolvedPathname => {
++): string => {
+   return `${routeForNamespace(parameters)}/activities`;
+ };
+ 
+ export const routeForStandaloneActivitiesWithQuery = (
+   parameters: NamespaceParameter,
+   queryString: string,
+-): ResolvedPathname => {
++): string => {
+   const params = new URLSearchParams();
+   params.set('query', queryString);
+ 
+@@ -175,7 +181,7 @@ export const routeForStandaloneActivitiesWithQuery = (
+ 
+ export const routeForStartStandaloneActivity = (
+   parameters: NamespaceParameter & Partial<StartActivityExecutionQueryParams>,
+-): ResolvedPathname => {
++): string => {
+   const params = {
+     activityId: parameters.activityId ?? '',
+     activityType: parameters.activityType ?? '',
+@@ -189,7 +195,7 @@ export const routeForStartStandaloneActivity = (
+ 
+ const routeForStandaloneActivityBase = (
+   parameters: NamespaceParameter & { activityId: string; runId: string },
+-): ResolvedPathname => {
++): string => {
+   const activityId = encodeURIForSvelte(parameters.activityId);
+ 
+   return `${routeForStandaloneActivities(parameters)}/${activityId}/${parameters.runId}`;
+@@ -197,38 +203,38 @@ const routeForStandaloneActivityBase = (
+ 
+ export const routeForStandaloneActivityDetails = (
+   parameters: NamespaceParameter & { activityId: string; runId: string },
+-): ResolvedPathname => {
++): string => {
+   return `${routeForStandaloneActivityBase(parameters)}/details`;
+ };
+ 
+ export const routeForStandaloneActivityWorkers = (
+   parameters: NamespaceParameter & { activityId: string; runId: string },
+-): ResolvedPathname => {
++): string => {
+   return `${routeForStandaloneActivityBase(parameters)}/workers`;
+ };
+ 
+ export const routeForStandaloneActivitySearchAttributes = (
+   parameters: NamespaceParameter & { activityId: string; runId: string },
+-): ResolvedPathname => {
++): string => {
+   return `${routeForStandaloneActivityBase(parameters)}/search-attributes`;
+ };
+ 
+ export const routeForStandaloneActivityMetadata = (
+   parameters: NamespaceParameter & { activityId: string; runId: string },
+-): ResolvedPathname => {
++): string => {
+   return `${routeForStandaloneActivityBase(parameters)}/metadata`;
+ };
+ 
+ export const routeForStandaloneNexusOperations = (
+   parameters: NamespaceParameter,
+-): ResolvedPathname => {
++): string => {
+   return `${routeForNamespace(parameters)}/nexus-operations`;
+ };
+ 
+ export const routeForStandaloneNexusOperationsWithQuery = (
+   parameters: NamespaceParameter,
+   queryString: string,
+-): ResolvedPathname => {
++): string => {
+   const params = new URLSearchParams();
+   params.set('query', queryString);
+ 
+@@ -237,7 +243,7 @@ export const routeForStandaloneNexusOperationsWithQuery = (
+ 
+ export const routeForStartStandaloneNexusOperation = (
+   parameters: NamespaceParameter & Partial<StartNexusOperationQueryParams>,
+-): ResolvedPathname => {
++): string => {
+   const params = {
+     operationId: parameters.operationId ?? '',
+     endpoint: parameters.endpoint ?? '',
+@@ -253,7 +259,7 @@ export const routeForStartStandaloneNexusOperation = (
+ 
+ const routeForStandaloneNexusOperationBase = (
+   parameters: NamespaceParameter & { operationId: string; runId: string },
+-): ResolvedPathname => {
++): string => {
+   const operationId = encodeURIForSvelte(parameters.operationId);
+ 
+   return `${routeForStandaloneNexusOperations(parameters)}/${operationId}/${parameters.runId}`;
+@@ -261,19 +267,19 @@ const routeForStandaloneNexusOperationBase = (
+ 
+ export const routeForStandaloneNexusOperationDetails = (
+   parameters: NamespaceParameter & { operationId: string; runId: string },
+-): ResolvedPathname => {
++): string => {
+   return `${routeForStandaloneNexusOperationBase(parameters)}/details`;
+ };
+ 
+ export const routeForStandaloneNexusOperationSearchAttributes = (
+   parameters: NamespaceParameter & { operationId: string; runId: string },
+-): ResolvedPathname => {
++): string => {
+   return `${routeForStandaloneNexusOperationBase(parameters)}/search-attributes`;
+ };
+ 
+ export const routeForStandaloneNexusOperationMetadata = (
+   parameters: NamespaceParameter & { operationId: string; runId: string },
+-): ResolvedPathname => {
++): string => {
+   return `${routeForStandaloneNexusOperationBase(parameters)}/metadata`;
+ };
+ 
+@@ -290,7 +296,7 @@ export const routeForWorkflowStart = ({
+   runId,
+   taskQueue,
+   workflowType,
+-}: StartWorkflowParameters): ResolvedPathname => {
++}: StartWorkflowParameters): string => {
+   return toURL(`${routeForNamespace({ namespace })}/workflows/start-workflow`, {
+     workflowId: workflowId || '',
+     runId: runId || '',
+@@ -303,7 +309,7 @@ export const routeForWorkflowsWithQuery = ({
+   namespace,
+   query,
+   page,
+-}: QueryParameters): ResolvedPathname | undefined => {
++}: QueryParameters): string | undefined => {
+   if (!BROWSER) {
+     return undefined;
+   }
+@@ -316,7 +322,7 @@ export const routeForWorkflowsWithQuery = ({
+ 
+ export const routeForArchivalWorkflows = (
+   parameters: NamespaceParameter,
+-): ResolvedPathname => {
++): string => {
+   return `${routeForNamespace(parameters)}/archival`;
+ };
+ 
+@@ -324,7 +330,7 @@ export const baseRouteForWorkflow = ({
+   workflow,
+   run,
+   ...parameters
+-}: WorkflowParameters): ResolvedPathname => {
++}: WorkflowParameters): string => {
+   const id = encodeURIForSvelte(workflow);
+ 
+   return `${routeForWorkflows(parameters)}/${id}/${run}`;
+@@ -332,7 +338,7 @@ export const baseRouteForWorkflow = ({
+ 
+ export const routeForSchedules = (
+   parameters: NamespaceParameter,
+-): ResolvedPathname => {
++): string => {
+   return `${routeForNamespace(parameters)}/schedules`;
+ };
+ 
+@@ -340,7 +346,7 @@ export const routeForSchedulesWithQuery = ({
+   namespace,
+   query,
+   page,
+-}: QueryParameters): ResolvedPathname | undefined => {
++}: QueryParameters): string | undefined => {
+   if (!BROWSER) {
+     return undefined;
+   }
+@@ -353,14 +359,14 @@ export const routeForSchedulesWithQuery = ({
+ 
+ export const routeForScheduleCreate = ({
+   namespace,
+-}: NamespaceParameter): ResolvedPathname => {
++}: NamespaceParameter): string => {
+   return `${routeForSchedules({ namespace })}/create`;
+ };
+ 
+ export const routeForSchedule = ({
+   scheduleId,
+   namespace,
+-}: ScheduleParameters): ResolvedPathname => {
++}: ScheduleParameters): string => {
+   const id = encodeURIForSvelte(scheduleId);
+ 
+   return `${routeForSchedules({ namespace })}/${id}`;
+@@ -369,7 +375,7 @@ export const routeForSchedule = ({
+ export const routeForScheduleEdit = ({
+   scheduleId,
+   namespace,
+-}: ScheduleParameters): ResolvedPathname => {
++}: ScheduleParameters): string => {
+   const id = encodeURIForSvelte(scheduleId);
+ 
+   return `${routeForSchedules({ namespace })}/${id}/edit`;
+@@ -379,7 +385,7 @@ export const routeForArchivalEventHistory = ({
+   workflow,
+   run,
+   ...parameters
+-}: WorkflowParameters): ResolvedPathname => {
++}: WorkflowParameters): string => {
+   const id = encodeURIForSvelte(workflow);
+   return `${routeForArchivalWorkflows(parameters)}/${id}/${run}/history`;
+ };
+@@ -388,7 +394,7 @@ export const routeForEventHistory = ({
+   queryParams,
+   archival,
+   ...parameters
+-}: EventHistoryParameters & { archival?: boolean }): ResolvedPathname => {
++}: EventHistoryParameters & { archival?: boolean }): string => {
+   if (archival) return toURL(routeForArchivalEventHistory(parameters));
+   const eventHistoryPath = `${baseRouteForWorkflow(parameters)}/history`;
+   return toURL(`${eventHistoryPath}`, queryParams);
+@@ -398,7 +404,7 @@ export const routeForEventHistoryEvent = ({
+   eventId,
+   requestId,
+   ...parameters
+-}: EventParameters): ResolvedPathname => {
++}: EventParameters): string => {
+   return `${baseRouteForWorkflow(parameters)}/history/events/${eventId || requestId}`;
+ };
+ 
+@@ -409,7 +415,7 @@ export const routeForTimeline = ({
+ }: WorkflowParameters & {
+   queryParams?: Record<string, string>;
+   archival?: boolean;
+-}): ResolvedPathname => {
++}): string => {
+   if (archival) return toURL(routeForArchivalEventHistory(parameters));
+   const path = `${baseRouteForWorkflow(parameters)}/timeline`;
+   return toURL(path, queryParams);
+@@ -418,7 +424,7 @@ export const routeForTimeline = ({
+ export const routeForWorkflow = ({
+   queryParams,
+   ...parameters
+-}: EventHistoryParameters & { archival?: boolean }): ResolvedPathname => {
++}: EventHistoryParameters & { archival?: boolean }): string => {
+   if (!BROWSER) return routeForTimeline({ ...parameters, queryParams });
+ 
+   const view = get(workflowViewPreference);
+@@ -444,7 +450,7 @@ export const routeForWorkflow = ({
+ 
+ export const routeForWorkers = (
+   parameters: NamespaceParameter,
+-): ResolvedPathname => {
++): string => {
+   return `${routeForNamespace({ namespace: parameters.namespace })}/workers`;
+ };
+ 
+@@ -452,7 +458,7 @@ export const routeForWorkersWithQuery = ({
+   namespace,
+   query,
+   page,
+-}: QueryParameters): ResolvedPathname | undefined => {
++}: QueryParameters): string | undefined => {
+   if (!BROWSER) {
+     return undefined;
+   }
+@@ -465,7 +471,7 @@ export const routeForWorkersWithQuery = ({
+ 
+ export const routeForWorkflowWorkers = (
+   parameters: WorkflowParameters,
+-): ResolvedPathname => {
++): string => {
+   return `${baseRouteForWorkflow(parameters)}/workers`;
+ };
+ 
+@@ -473,7 +479,7 @@ export const routeForWorkerDeployments = ({
+   namespace,
+ }: {
+   namespace: string;
+-}): ResolvedPathname => {
++}): string => {
+   return withPrefix('/namespaces/[namespace]/workers/deployments', {
+     namespace,
+   });
+@@ -485,7 +491,7 @@ export const routeForWorkerInstance = ({
+ }: {
+   namespace: string;
+   workerInstanceKey: string;
+-}): ResolvedPathname => {
++}): string => {
+   const workerInstanceKeyEncoded = encodeURIForSvelte(workerInstanceKey);
+   return withPrefix('/namespaces/[namespace]/workers/[workerInstanceKey]', {
+     namespace,
+@@ -499,7 +505,7 @@ export const routeForWorkerDeployment = ({
+ }: {
+   namespace: string;
+   deployment: string;
+-}): ResolvedPathname => {
++}): string => {
+   const deploymentName = encodeURIForSvelte(deployment);
+   return withPrefix(
+     '/namespaces/[namespace]/workers/deployments/[deployment]',
+@@ -518,7 +524,7 @@ export const routeForWorkerDeploymentVersion = ({
+   namespace: string;
+   deployment: string;
+   version: string;
+-}): ResolvedPathname => {
++}): string => {
+   return `${routeForWorkerDeployment({
+     namespace,
+     deployment,
+@@ -531,7 +537,7 @@ export const routeForWorkerDeploymentVersionCreate = ({
+ }: {
+   namespace: string;
+   deployment: string;
+-}): ResolvedPathname => {
++}): string => {
+   const deploymentName = encodeURIForSvelte(deployment);
+   return withPrefix(
+     '/namespaces/[namespace]/workers/deployments/[deployment]/versions/create',
+@@ -550,7 +556,7 @@ export const routeForWorkerDeploymentVersionEdit = ({
+   namespace: string;
+   deployment: string;
+   buildId: string;
+-}): ResolvedPathname => {
++}): string => {
+   const deploymentName = encodeURIForSvelte(deployment);
+   const buildIdEncoded = encodeURIForSvelte(buildId);
+   return withPrefix(
+@@ -567,7 +573,7 @@ export const routeForWorkerDeploymentCreate = ({
+   namespace,
+ }: {
+   namespace: string;
+-}): ResolvedPathname => {
++}): string => {
+   return withPrefix('/namespaces/[namespace]/workers/deployments/create', {
+     namespace,
+   });
+@@ -575,13 +581,13 @@ export const routeForWorkerDeploymentCreate = ({
+ 
+ export const routeForRelationships = (
+   parameters: WorkflowParameters,
+-): ResolvedPathname => {
++): string => {
+   return `${baseRouteForWorkflow(parameters)}/relationships`;
+ };
+ 
+ export const routeForTaskQueue = (
+   parameters: TaskQueueParameters,
+-): ResolvedPathname => {
++): string => {
+   const queue = encodeURIForSvelte(parameters.queue);
+ 
+   return `${routeForNamespace({
+@@ -591,49 +597,49 @@ export const routeForTaskQueue = (
+ 
+ export const routeForCallStack = (
+   parameters: WorkflowParameters,
+-): ResolvedPathname => {
++): string => {
+   return `${baseRouteForWorkflow(parameters)}/call-stack`;
+ };
+ 
+ export const routeForWorkflowQuery = (
+   parameters: WorkflowParameters,
+-): ResolvedPathname => {
++): string => {
+   return `${baseRouteForWorkflow(parameters)}/query`;
+ };
+ 
+ export const routeForUserMetadata = (
+   parameters: WorkflowParameters,
+-): ResolvedPathname => {
++): string => {
+   return `${baseRouteForWorkflow(parameters)}/user-metadata`;
+ };
+ 
+ export const routeForWorkflowSearchAttributes = (
+   parameters: WorkflowParameters,
+-): ResolvedPathname => {
++): string => {
+   return `${baseRouteForWorkflow(parameters)}/search-attributes`;
+ };
+ 
+ export const routeForWorkflowMemo = (
+   parameters: WorkflowParameters,
+-): ResolvedPathname => {
++): string => {
+   return `${baseRouteForWorkflow(parameters)}/memo`;
+ };
+ 
+ export const routeForWorkflowUpdate = (
+   parameters: WorkflowParameters,
+-): ResolvedPathname => {
++): string => {
+   return `${baseRouteForWorkflow(parameters)}/update`;
+ };
+ 
+ export const routeForPendingActivities = (
+   parameters: WorkflowParameters,
+-): ResolvedPathname => {
++): string => {
+   return `${baseRouteForWorkflow(parameters)}/pending-activities`;
+ };
+ 
+ export const routeForNexusLinks = (
+   parameters: WorkflowParameters,
+-): ResolvedPathname => {
++): string => {
+   return `${baseRouteForWorkflow(parameters)}/nexus-links`;
+ };
+ 
+@@ -642,7 +648,7 @@ export const routeForAuthentication = (
+ ): string => {
+   const { settings, searchParams: currentSearchParams, originUrl } = parameters;
+ 
+-  const login = new URL(resolve('/auth/sso', {}), settings.baseUrl);
++  const login = new URL(`${base}/auth/sso`, settings.baseUrl);
+   let opts = settings.auth.options ?? [];
+ 
+   opts = [...opts, 'returnUrl'];
+@@ -665,9 +671,9 @@ export const routeForAuthentication = (
+ export const routeForLoginPage = (
+   error = '',
+   isBrowser = BROWSER,
+-): ResolvedPathname => {
++): string => {
+   if (isBrowser) {
+-    const login = new URL(resolve('/login', {}), window.location.origin);
++    const login = new URL(resolve('/(login)/login'), window.location.origin);
+     login.searchParams.set('returnUrl', window.location.href);
+     if (error) {
+       login.searchParams.set('error', error);
+@@ -675,7 +681,7 @@ export const routeForLoginPage = (
+     return login.toString();
+   }
+ 
+-  return resolve('/login', {});
++  return resolve('/(login)/login');
+ };
+ 
+ export const routeForAuthenticationRedirect = (
+@@ -696,7 +702,7 @@ export const routeForAuthenticationRedirect = (
+ export const routeForEventHistoryImport = (
+   namespace?: string,
+   view?: EventView,
+-): ResolvedPathname => {
++): string => {
+   if (namespace && view) {
+     return withPrefix(
+       '/import/events/[namespace]/workflow/run/history/[view]',
+@@ -713,7 +719,7 @@ export const routeForBatchOperations = ({
+   namespace,
+ }: {
+   namespace: string;
+-}): ResolvedPathname => {
++}): string => {
+   return withPrefix('/namespaces/[namespace]/batch-operations', {
+     namespace,
+   });
+@@ -725,7 +731,7 @@ export const routeForBatchOperation = ({
+ }: {
+   namespace: string;
+   jobId: string;
+-}): ResolvedPathname => {
++}): string => {
+   const jId = encodeURIForSvelte(jobId);
+ 
+   return withPrefix('/namespaces/[namespace]/batch-operations/[jobId]', {
+diff --git a/src/lib/utilities/standalone-activities-commands-disabled.ts b/src/lib/utilities/standalone-activities-commands-disabled.ts
+index 4ba27ae..ffcca65 100644
+--- a/src/lib/utilities/standalone-activities-commands-disabled.ts
++++ b/src/lib/utilities/standalone-activities-commands-disabled.ts
+@@ -1,6 +1,6 @@
+ import { get } from 'svelte/store';
+ 
+-import type { Page } from '@sveltejs/kit';
++import type { Page } from '$app/state';
+ 
+ import { coreUserStore } from '$lib/stores/core-user';
+ 
+@@ -14,7 +14,7 @@ export const standaloneActivityWriteActionsDisabled = (
+ 
+   const coreUser = coreUserStore();
+   const namespaceWriteDisabled = get(coreUser).namespaceWriteDisabled(
+-    namespace ?? page.params.namespace,
++    namespace ?? (page.params.namespace ?? ''),
+   );
+   return namespaceWriteDisabled;
+ };
+@@ -33,7 +33,7 @@ export const standaloneActivityCommandsDisabled = (
+   return !activityCommandsEnabled(
+     page?.data?.settings,
+     get(coreUser),
+-    namespace ?? page.params.namespace,
++    namespace ?? (page.params.namespace ?? ''),
+   );
+ };
+ 
+diff --git a/src/lib/utilities/standalone-nexus-operations-commands-disabled.ts b/src/lib/utilities/standalone-nexus-operations-commands-disabled.ts
+index 41fd13a..4d20fac 100644
+--- a/src/lib/utilities/standalone-nexus-operations-commands-disabled.ts
++++ b/src/lib/utilities/standalone-nexus-operations-commands-disabled.ts
+@@ -1,6 +1,6 @@
+ import { get } from 'svelte/store';
+ 
+-import type { Page } from '@sveltejs/kit';
++import type { Page } from '$app/state';
+ 
+ import { coreUserStore } from '$lib/stores/core-user';
+ 
+@@ -12,7 +12,7 @@ export const standaloneNexusOperationsCommandsDisabled = (
+ 
+   const coreUser = coreUserStore();
+   const namespaceWriteDisabled = get(coreUser).namespaceWriteDisabled(
+-    namespace ?? page.params.namespace,
++    namespace ?? (page.params.namespace ?? ''),
+   );
+   return namespaceWriteDisabled;
+ };
+diff --git a/src/lib/utilities/update-query-parameters.ts b/src/lib/utilities/update-query-parameters.ts
+index 2383e18..fef0532 100644
+--- a/src/lib/utilities/update-query-parameters.ts
++++ b/src/lib/utilities/update-query-parameters.ts
+@@ -2,10 +2,19 @@ import { BROWSER } from 'esm-env';
+ 
+ import { goto as navigateTo } from '$app/navigation';
+ 
++export type ReadableSearchParams = Pick<
++  URLSearchParams,
++  'get' | 'getAll' | 'has' | 'entries' | 'keys' | 'values' | 'forEach' | 'toString'
++>;
++
++export type QueryableURL = Pick<URL, 'href' | 'origin' | 'pathname' | 'search'> & {
++  searchParams: ReadableSearchParams;
++};
++
+ type UpdateQueryParams = {
+   parameter: string;
+   value?: string | number | boolean;
+-  url: URL;
++  url: QueryableURL;
+   goto?: typeof navigateTo;
+   allowEmpty?: boolean;
+   clearParameters?: string[];
+@@ -75,7 +84,7 @@ export type QueryParameter = {
+ 
+ type UpdateMultipleQueryParams = {
+   parameters: QueryParameter[];
+-  url: URL;
++  url: QueryableURL;
+   goto?: typeof navigateTo;
+   clearParameters?: string[];
+ };
+diff --git a/src/routes/(app)/+layout.svelte b/src/routes/(app)/+layout.svelte
+index 1e0a474..ef46dce 100644
+--- a/src/routes/(app)/+layout.svelte
++++ b/src/routes/(app)/+layout.svelte
+@@ -90,7 +90,7 @@
+   );
+   let namespaceNames = $derived(
+     isCloud || (!$namespacesLoading && !$namespaces.length)
+-      ? [page.params.namespace].filter(Boolean)
++      ? [(page.params.namespace ?? '')].filter(Boolean)
+       : $namespaces.map(
+           (namespace: Namespace) => namespace?.namespaceInfo?.name as string,
+         ),
+@@ -372,7 +372,7 @@
+     ];
+ 
+     const segments = page.url.pathname.split('/').filter(Boolean);
+-    const namespaceIndex = segments.indexOf(page.params.namespace);
++    const namespaceIndex = segments.indexOf((page.params.namespace ?? ''));
+     const sectionSegments = segments.slice(namespaceIndex + 1);
+ 
+     for (const { subPath, fullRoute } of namespacePages) {
+diff --git a/src/routes/(app)/+layout.ts b/src/routes/(app)/+layout.ts
+index 794d51d..7265b91 100644
+--- a/src/routes/(app)/+layout.ts
++++ b/src/routes/(app)/+layout.ts
+@@ -29,7 +29,10 @@ export const load: LayoutLoad = async function ({
+   const user = getAuthUser();
+ 
+   if (!isAuthorized(settings, user)) {
+-    redirect(302, routeForAuthenticationRedirect(settings, url));
++    // The SSO endpoint lives on the configured baseUrl, which may be another origin.
++    redirect(302, routeForAuthenticationRedirect(settings, url), {
++      external: true,
++    });
+   }
+ 
+   if (settings.customUi.enabled) {
+diff --git a/src/routes/(app)/namespaces/+page.svelte b/src/routes/(app)/namespaces/+page.svelte
+index 712acf7..b51047a 100644
+--- a/src/routes/(app)/namespaces/+page.svelte
++++ b/src/routes/(app)/namespaces/+page.svelte
+@@ -1,5 +1,5 @@
+ <script lang="ts">
+-  import { page } from '$app/stores';
++  import { page } from '$lib/stores/page.svelte';
+ 
+   import PageTitle from '$lib/components/page-title.svelte';
+   import EmptyState from '$lib/holocene/empty-state.svelte';
+diff --git a/src/routes/(app)/namespaces/[namespace]/activities/+layout.svelte b/src/routes/(app)/namespaces/[namespace]/activities/+layout.svelte
+index 3f16cad..8d93dbe 100644
+--- a/src/routes/(app)/namespaces/[namespace]/activities/+layout.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/activities/+layout.svelte
+@@ -14,7 +14,7 @@
+   {#snippet fallback()}
+     <StandaloneActivitiesDisabled
+       href={page.url.href}
+-      namespace={page.params.namespace}
++      namespace={(page.params.namespace ?? '')}
+     />
+   {/snippet}
+ </StandaloneActivitiesGuard>
+diff --git a/src/routes/(app)/namespaces/[namespace]/activities/[activityId]/[runId]/details/+page.svelte b/src/routes/(app)/namespaces/[namespace]/activities/[activityId]/[runId]/details/+page.svelte
+index e807d38..a6427a9 100644
+--- a/src/routes/(app)/namespaces/[namespace]/activities/[activityId]/[runId]/details/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/activities/[activityId]/[runId]/details/+page.svelte
+@@ -4,8 +4,8 @@
+   import PageTitle from '$lib/components/page-title.svelte';
+   import StandaloneActivityDetails from '$lib/pages/standalone-activity-details.svelte';
+ 
+-  const namespace = $derived(page.params.namespace);
+-  const activityId = $derived(page.params.activityId);
++  const namespace = $derived((page.params.namespace ?? ''));
++  const activityId = $derived((page.params.activityId ?? ''));
+ </script>
+ 
+ <PageTitle
+diff --git a/src/routes/(app)/namespaces/[namespace]/activities/[activityId]/[runId]/workers/+page.svelte b/src/routes/(app)/namespaces/[namespace]/activities/[activityId]/[runId]/workers/+page.svelte
+index 94a39e4..319e602 100644
+--- a/src/routes/(app)/namespaces/[namespace]/activities/[activityId]/[runId]/workers/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/activities/[activityId]/[runId]/workers/+page.svelte
+@@ -4,8 +4,8 @@
+   import PageTitle from '$lib/components/page-title.svelte';
+   import ActivityExecutionWorkers from '$lib/pages/standalone-activity-workers.svelte';
+ 
+-  const namespace = $derived(page.params.namespace);
+-  const activityId = $derived(page.params.activityId);
++  const namespace = $derived((page.params.namespace ?? ''));
++  const activityId = $derived((page.params.activityId ?? ''));
+ </script>
+ 
+ <PageTitle
+diff --git a/src/routes/(app)/namespaces/[namespace]/activities/start/+page.svelte b/src/routes/(app)/namespaces/[namespace]/activities/start/+page.svelte
+index fb3c54d..1772bd1 100644
+--- a/src/routes/(app)/namespaces/[namespace]/activities/start/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/activities/start/+page.svelte
+@@ -5,7 +5,7 @@
+   import { translate } from '$lib/i18n/translate';
+   import StartActivityExecution from '$lib/pages/start-standalone-activity.svelte';
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+ </script>
+ 
+ <PageTitle
+diff --git a/src/routes/(app)/namespaces/[namespace]/archival/[workflow]/[run]/history/+page.svelte b/src/routes/(app)/namespaces/[namespace]/archival/[workflow]/[run]/history/+page.svelte
+index 587089c..1aa5c7a 100644
+--- a/src/routes/(app)/namespaces/[namespace]/archival/[workflow]/[run]/history/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/archival/[workflow]/[run]/history/+page.svelte
+@@ -14,9 +14,9 @@
+ 
+   let { data }: { data: PageData } = $props();
+ 
+-  const workflowId = $derived(page.params.workflow);
++  const workflowId = $derived((page.params.workflow ?? ''));
+   const workflowsHref = $derived(
+-    routeForArchivalWorkflows({ namespace: page.params.namespace }),
++    routeForArchivalWorkflows({ namespace: (page.params.namespace ?? '') }),
+   );
+ </script>
+ 
+@@ -37,7 +37,7 @@
+ </div>
+ 
+ <h1>
+-  {page.params.workflow}
++  {(page.params.workflow ?? '')}
+ </h1>
+ {#await data.fetchHistory}
+   <SkeletonWorkflow />
+diff --git a/src/routes/(app)/namespaces/[namespace]/archival/_archival-table.svelte b/src/routes/(app)/namespaces/[namespace]/archival/_archival-table.svelte
+index e4e5330..be458dc 100644
+--- a/src/routes/(app)/namespaces/[namespace]/archival/_archival-table.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/archival/_archival-table.svelte
+@@ -11,7 +11,7 @@
+   import { DEFAULT_WORKFLOWS_COLUMNS } from '$lib/stores/configurable-table-columns';
+   import { searchAttributes } from '$lib/stores/search-attributes';
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const query = $derived(page.url.searchParams.get('query') ?? undefined);
+ 
+   const onFetch = $derived(() =>
+diff --git a/src/routes/(app)/namespaces/[namespace]/batch-operations/+page.svelte b/src/routes/(app)/namespaces/[namespace]/batch-operations/+page.svelte
+index 039c5c2..404ce1b 100644
+--- a/src/routes/(app)/namespaces/[namespace]/batch-operations/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/batch-operations/+page.svelte
+@@ -5,7 +5,7 @@
+   import { translate } from '$lib/i18n/translate';
+   import BatchOperations from '$lib/pages/batch-operations.svelte';
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+ </script>
+ 
+ <PageTitle title={translate('batch.list-page-title')} />
+diff --git a/src/routes/(app)/namespaces/[namespace]/batch-operations/[jobId]/+page.svelte b/src/routes/(app)/namespaces/[namespace]/batch-operations/[jobId]/+page.svelte
+index 566c62f..8b57ea4 100644
+--- a/src/routes/(app)/namespaces/[namespace]/batch-operations/[jobId]/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/batch-operations/[jobId]/+page.svelte
+@@ -5,8 +5,8 @@
+   import { translate } from '$lib/i18n/translate';
+   import BatchOperation from '$lib/pages/batch-operation.svelte';
+ 
+-  const namespace = $derived(page.params.namespace);
+-  const jobId = $derived(page.params.jobId);
++  const namespace = $derived((page.params.namespace ?? ''));
++  const jobId = $derived((page.params.jobId ?? ''));
+ </script>
+ 
+ <PageTitle title="{translate('batch.describe-page-title')} | {jobId}" />
+diff --git a/src/routes/(app)/namespaces/[namespace]/catalog/+page.svelte b/src/routes/(app)/namespaces/[namespace]/catalog/+page.svelte
+index 4cda7fc..ea16586 100644
+--- a/src/routes/(app)/namespaces/[namespace]/catalog/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/catalog/+page.svelte
+@@ -20,7 +20,7 @@
+ 
+   const coreUser = coreUserStore();
+   const identity = getIdentity();
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const descriptors = $derived(resolveCatalogForNamespace(namespace));
+   const services = $derived(
+     getCatalogServices({
+diff --git a/src/routes/(app)/namespaces/[namespace]/catalog/[exampleId]/+page.svelte b/src/routes/(app)/namespaces/[namespace]/catalog/[exampleId]/+page.svelte
+index c491ce9..d91ee68 100644
+--- a/src/routes/(app)/namespaces/[namespace]/catalog/[exampleId]/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/catalog/[exampleId]/+page.svelte
+@@ -18,8 +18,8 @@
+ 
+   const coreUser = coreUserStore();
+   const identity = getIdentity();
+-  const namespace = $derived(page.params.namespace);
+-  const exampleId = $derived(page.params.exampleId);
++  const namespace = $derived((page.params.namespace ?? ''));
++  const exampleId = $derived((page.params.exampleId ?? ''));
+   const descriptor = $derived(
+     findRouteCatalogDescriptor(
+       resolveCatalogForNamespace(namespace),
+diff --git a/src/routes/(app)/namespaces/[namespace]/nexus-operations/+layout.svelte b/src/routes/(app)/namespaces/[namespace]/nexus-operations/+layout.svelte
+index b3e1371..fe8867c 100644
+--- a/src/routes/(app)/namespaces/[namespace]/nexus-operations/+layout.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/nexus-operations/+layout.svelte
+@@ -14,7 +14,7 @@
+   {#snippet fallback()}
+     <StandaloneNexusOperationsDisabled
+       href={page.url.href}
+-      namespace={page.params.namespace}
++      namespace={(page.params.namespace ?? '')}
+     />
+   {/snippet}
+ </StandaloneNexusOperationsGuard>
+diff --git a/src/routes/(app)/namespaces/[namespace]/nexus-operations/+page.svelte b/src/routes/(app)/namespaces/[namespace]/nexus-operations/+page.svelte
+index 76b934f..a2273af 100644
+--- a/src/routes/(app)/namespaces/[namespace]/nexus-operations/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/nexus-operations/+page.svelte
+@@ -9,7 +9,7 @@
+   import { routeForStartStandaloneNexusOperation } from '$lib/utilities/route-for';
+   import { standaloneNexusOperationsCommandsDisabled } from '$lib/utilities/standalone-nexus-operations-commands-disabled';
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const startDisabled = $derived(
+     standaloneNexusOperationsCommandsDisabled(page, namespace),
+   );
+diff --git a/src/routes/(app)/namespaces/[namespace]/nexus-operations/[operationId]/[runId]/details/+page.svelte b/src/routes/(app)/namespaces/[namespace]/nexus-operations/[operationId]/[runId]/details/+page.svelte
+index bae6392..aeb3233 100644
+--- a/src/routes/(app)/namespaces/[namespace]/nexus-operations/[operationId]/[runId]/details/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/nexus-operations/[operationId]/[runId]/details/+page.svelte
+@@ -4,8 +4,8 @@
+   import PageTitle from '$lib/components/page-title.svelte';
+   import StandaloneNexusOperationDetails from '$lib/pages/standalone-nexus-operation-details.svelte';
+ 
+-  const operationId = $derived(page.params.operationId);
+-  const namespace = $derived(page.params.namespace);
++  const operationId = $derived((page.params.operationId ?? ''));
++  const namespace = $derived((page.params.namespace ?? ''));
+ </script>
+ 
+ <PageTitle
+diff --git a/src/routes/(app)/namespaces/[namespace]/nexus-operations/start/+page.svelte b/src/routes/(app)/namespaces/[namespace]/nexus-operations/start/+page.svelte
+index 90e0030..a1b41d0 100644
+--- a/src/routes/(app)/namespaces/[namespace]/nexus-operations/start/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/nexus-operations/start/+page.svelte
+@@ -5,7 +5,7 @@
+   import { translate } from '$lib/i18n/translate';
+   import StartNexusOperationExecution from '$lib/pages/start-standalone-nexus-operation.svelte';
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+ </script>
+ 
+ <PageTitle
+diff --git a/src/routes/(app)/namespaces/[namespace]/schedules/+page.svelte b/src/routes/(app)/namespaces/[namespace]/schedules/+page.svelte
+index 8e07130..efd9a77 100644
+--- a/src/routes/(app)/namespaces/[namespace]/schedules/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/schedules/+page.svelte
+@@ -1,5 +1,5 @@
+ <script lang="ts">
+-  import { page } from '$app/stores';
++  import { page } from '$lib/stores/page.svelte';
+ 
+   import PageTitle from '$lib/components/page-title.svelte';
+   import Schedules from '$lib/pages/schedules.svelte';
+diff --git a/src/routes/(app)/namespaces/[namespace]/schedules/[schedule]/edit/+page.svelte b/src/routes/(app)/namespaces/[namespace]/schedules/[schedule]/edit/+page.svelte
+index d3df314..ee89a5d 100644
+--- a/src/routes/(app)/namespaces/[namespace]/schedules/[schedule]/edit/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/schedules/[schedule]/edit/+page.svelte
+@@ -1,5 +1,5 @@
+ <script lang="ts">
+-  import { page } from '$app/stores';
++  import { page } from '$lib/stores/page.svelte';
+ 
+   import PageTitle from '$lib/components/page-title.svelte';
+   import ScheduleEdit from '$lib/pages/schedule-edit.svelte';
+diff --git a/src/routes/(app)/namespaces/[namespace]/task-queues/[queue]/+page.svelte b/src/routes/(app)/namespaces/[namespace]/task-queues/[queue]/+page.svelte
+index f3f6e94..1d1e981 100644
+--- a/src/routes/(app)/namespaces/[namespace]/task-queues/[queue]/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/task-queues/[queue]/+page.svelte
+@@ -5,7 +5,7 @@
+   import { translate } from '$lib/i18n/translate';
+   import TaskQueue from '$lib/pages/task-queue.svelte';
+ 
+-  const { namespace, queue } = $derived(page.params);
++  const { namespace = '', queue = '' } = $derived(page.params);
+ </script>
+ 
+ <PageTitle
+diff --git a/src/routes/(app)/namespaces/[namespace]/workers/+page.svelte b/src/routes/(app)/namespaces/[namespace]/workers/+page.svelte
+index cc6894c..deb364b 100644
+--- a/src/routes/(app)/namespaces/[namespace]/workers/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/workers/+page.svelte
+@@ -8,7 +8,7 @@
+   import Workers from '$lib/pages/workers.svelte';
+   import { routeForWorkerDeploymentCreate } from '$lib/utilities/route-for';
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const createHref = $derived(routeForWorkerDeploymentCreate({ namespace }));
+ </script>
+ 
+diff --git a/src/routes/(app)/namespaces/[namespace]/workers/deployments/+page.svelte b/src/routes/(app)/namespaces/[namespace]/workers/deployments/+page.svelte
+index 9695217..47ec0c1 100644
+--- a/src/routes/(app)/namespaces/[namespace]/workers/deployments/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/workers/deployments/+page.svelte
+@@ -8,7 +8,7 @@
+   import WorkerDeployments from '$lib/pages/deployments.svelte';
+   import { routeForWorkerDeploymentCreate } from '$lib/utilities/route-for';
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const createHref = $derived(routeForWorkerDeploymentCreate({ namespace }));
+ </script>
+ 
+diff --git a/src/routes/(app)/namespaces/[namespace]/workers/deployments/[deployment]/versions/[buildId]/edit/+page.svelte b/src/routes/(app)/namespaces/[namespace]/workers/deployments/[deployment]/versions/[buildId]/edit/+page.svelte
+index f353ee8..4b266c4 100644
+--- a/src/routes/(app)/namespaces/[namespace]/workers/deployments/[deployment]/versions/[buildId]/edit/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/workers/deployments/[deployment]/versions/[buildId]/edit/+page.svelte
+@@ -5,9 +5,9 @@
+   import { translate } from '$lib/i18n/translate';
+   import WorkerDeploymentVersionEdit from '$lib/pages/worker-deployment-version-edit.svelte';
+ 
+-  const namespace = $derived(page.params.namespace);
+-  const deployment = $derived(page.params.deployment);
+-  const buildId = $derived(page.params.buildId);
++  const namespace = $derived((page.params.namespace ?? ''));
++  const deployment = $derived((page.params.deployment ?? ''));
++  const buildId = $derived((page.params.buildId ?? ''));
+ </script>
+ 
+ <PageTitle
+diff --git a/src/routes/(app)/namespaces/[namespace]/workers/deployments/[deployment]/versions/create/+page.svelte b/src/routes/(app)/namespaces/[namespace]/workers/deployments/[deployment]/versions/create/+page.svelte
+index 47feac8..92b4ea2 100644
+--- a/src/routes/(app)/namespaces/[namespace]/workers/deployments/[deployment]/versions/create/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/workers/deployments/[deployment]/versions/create/+page.svelte
+@@ -7,8 +7,8 @@
+   import WorkerDeploymentVersionCreatePage from '$lib/pages/worker-deployment-version-create.svelte';
+   import { routeForWorkerDeployment } from '$lib/utilities/route-for';
+ 
+-  const namespace = $derived(page.params.namespace);
+-  const deployment = $derived(page.params.deployment);
++  const namespace = $derived((page.params.namespace ?? ''));
++  const deployment = $derived((page.params.deployment ?? ''));
+   const backHref = $derived(
+     routeForWorkerDeployment({ namespace, deployment }),
+   );
+diff --git a/src/routes/(app)/namespaces/[namespace]/workers/deployments/create/+page.svelte b/src/routes/(app)/namespaces/[namespace]/workers/deployments/create/+page.svelte
+index 1cd9d54..60f16da 100644
+--- a/src/routes/(app)/namespaces/[namespace]/workers/deployments/create/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/workers/deployments/create/+page.svelte
+@@ -9,7 +9,7 @@
+   import ServerlessWorkerCreate from '$lib/pages/serverless-worker-create.svelte';
+   import { routeForWorkerDeployments } from '$lib/utilities/route-for';
+ 
+-  const namespace = $derived(page.params.namespace);
++  const namespace = $derived((page.params.namespace ?? ''));
+   const deploymentsHref = $derived(routeForWorkerDeployments({ namespace }));
+ </script>
+ 
+diff --git a/src/routes/(app)/namespaces/[namespace]/workflows/+page.svelte b/src/routes/(app)/namespaces/[namespace]/workflows/+page.svelte
+index f5a20dc..3eb2977 100644
+--- a/src/routes/(app)/namespaces/[namespace]/workflows/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/workflows/+page.svelte
+@@ -1,5 +1,5 @@
+ <script lang="ts">
+-  import { page } from '$app/stores';
++  import { page } from '$lib/stores/page.svelte';
+ 
+   import PageTitle from '$lib/components/page-title.svelte';
+   import WorkflowsWithNewSearch from '$lib/pages/workflows-with-new-search.svelte';
+diff --git a/src/routes/(app)/namespaces/[namespace]/workflows/[workflow]/[run]/workers/+page.svelte b/src/routes/(app)/namespaces/[namespace]/workflows/[workflow]/[run]/workers/+page.svelte
+index 71735f8..c1366ad 100644
+--- a/src/routes/(app)/namespaces/[namespace]/workflows/[workflow]/[run]/workers/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/workflows/[workflow]/[run]/workers/+page.svelte
+@@ -6,7 +6,7 @@
+   import { translate } from '$lib/i18n/translate';
+   import { workflowRun } from '$lib/stores/workflow-run';
+ 
+-  const { namespace, workflow: workflowId } = $derived(page.params);
++  const { namespace = '', workflow: workflowId = '' } = $derived(page.params);
+   const taskQueue = $derived($workflowRun?.workflow?.taskQueue ?? '');
+   const workerHeartbeatsEnabled = $derived(
+     !!page.data.namespace.namespaceInfo?.capabilities?.workerHeartbeats,
+diff --git a/src/routes/(app)/namespaces/[namespace]/workflows/start-workflow/+page.svelte b/src/routes/(app)/namespaces/[namespace]/workflows/start-workflow/+page.svelte
+index c7e1e86..0bdddb9 100644
+--- a/src/routes/(app)/namespaces/[namespace]/workflows/start-workflow/+page.svelte
++++ b/src/routes/(app)/namespaces/[namespace]/workflows/start-workflow/+page.svelte
+@@ -1,5 +1,5 @@
+ <script lang="ts">
+-  import { page } from '$app/stores';
++  import { page } from '$lib/stores/page.svelte';
+ 
+   import PageTitle from '$lib/components/page-title.svelte';
+   import StartWorkflow from '$lib/pages/start-workflow.svelte';
+diff --git a/src/routes/(app)/nexus/[id]/+page.svelte b/src/routes/(app)/nexus/[id]/+page.svelte
+index 43183af..250f3f3 100644
+--- a/src/routes/(app)/nexus/[id]/+page.svelte
++++ b/src/routes/(app)/nexus/[id]/+page.svelte
+@@ -1,7 +1,7 @@
+ <script lang="ts">
+   import { type ClassNameValue, twMerge as merge } from 'tailwind-merge';
+ 
+-  import { page } from '$app/stores';
++  import { page } from '$lib/stores/page.svelte';
+ 
+   import type { LayoutData } from './$types';
+ 
+diff --git a/src/routes/(app)/nexus/[id]/edit/+page.svelte b/src/routes/(app)/nexus/[id]/edit/+page.svelte
+index 1646e62..08f82be 100644
+--- a/src/routes/(app)/nexus/[id]/edit/+page.svelte
++++ b/src/routes/(app)/nexus/[id]/edit/+page.svelte
+@@ -75,13 +75,13 @@
+ </script>
+ 
+ <PageTitle
+-  title={`Edit ${translate('nexus.nexus-endpoint', { id: page.params.id })}`}
++  title={`Edit ${translate('nexus.nexus-endpoint', { id: (page.params.id ?? '') })}`}
+   url={page.url.href}
+ />
+ {#if endpoint}
+   <div class="flex flex-col gap-4">
+     <Link
+-      href={routeForNexusEndpoint(page.params.id)}
++      href={routeForNexusEndpoint((page.params.id ?? ''))}
+       LeadingIcon={IconChevronLeft}
+     >
+       {translate('nexus.back-to-endpoint')}
+@@ -92,7 +92,7 @@
+       {onUpdate}
+       {onDelete}
+       {loading}
+-      cancelHref={routeForNexusEndpoint(page.params.id)}
++      cancelHref={routeForNexusEndpoint((page.params.id ?? ''))}
+     />
+   </div>
+ {/if}
+diff --git a/src/routes/(login)/+layout.ts b/src/routes/(login)/+layout.ts
+index d7b779d..b30bab9 100644
+--- a/src/routes/(login)/+layout.ts
++++ b/src/routes/(login)/+layout.ts
+@@ -25,6 +25,8 @@ export const load: LayoutLoad = async function ({ fetch, url }) {
+         searchParams: url.searchParams,
+         originUrl: url.origin,
+       }),
++      // The SSO endpoint lives on the configured baseUrl, which may be another origin.
++      { external: true },
+     );
+   }
+ 
+diff --git a/svelte.config.js b/svelte.config.js
+deleted file mode 100644
+index 0e514bd..0000000
+--- a/svelte.config.js
++++ /dev/null
+@@ -1,56 +0,0 @@
+-import adapter from '@sveltejs/adapter-static';
+-import vercel from '@sveltejs/adapter-vercel';
+-import { sveltePreprocess } from 'svelte-preprocess';
+-
+-// Workaround until SvelteKit uses Vite 2.3.8 (and it's confirmed to fix the Tailwind JIT problem)
+-const mode = process.env.NODE_ENV;
+-const dev = mode === 'development';
+-process.env.TAILWIND_MODE = dev ? 'watch' : 'build';
+-
+-const ci = !!process.env.VERCEL;
+-
+-const buildPath = process.env.BUILD_PATH || 'build';
+-
+-/** @type {import('@sveltejs/kit').Config} */
+-export default {
+-  // Consult https://github.com/sveltejs/svelte-preprocess
+-  // for more information about preprocessors
+-  preprocess: [
+-    sveltePreprocess({
+-      postcss: true,
+-    }),
+-  ],
+-  compilerOptions: {
+-    runes: ({ filename }) =>
+-      filename.includes('node_modules') ? undefined : true,
+-  },
+-  kit: {
+-    alias: {
+-      $lib: 'src/lib',
+-      '$lib/*': 'src/lib/*',
+-      $types: 'src/lib/types',
+-      '$types/*': 'src/lib/types/*',
+-      '$components/*': 'src/components/*',
+-      '$fixtures/*': 'src/fixtures/*',
+-    },
+-
+-    adapter: ci
+-      ? vercel()
+-      : adapter({
+-          fallback: 'index.html',
+-          pages: buildPath,
+-          assets: buildPath,
+-        }),
+-    prerender: {
+-      entries: [],
+-    },
+-    csp: {
+-      mode: 'auto',
+-      // 'self' rather than 'strict-dynamic': the static build gets a hash, not
+-      // a nonce, and hashes don't propagate to the bootstrap's import() of the
+-      // entry chunks. Chrome 158+ blocks those imports under 'strict-dynamic'
+-      // (crbug.com/515948871). See temporalio/ui#4125.
+-      directives: { 'script-src': ['self'] },
+-    },
+-  },
+-};
+diff --git a/tsconfig.json b/tsconfig.json
+index 5994bf8..531fc75 100644
+--- a/tsconfig.json
++++ b/tsconfig.json
+@@ -1,5 +1,5 @@
+ {
+-  "extends": "./.svelte-kit/tsconfig.json",
++  "extends": "$app/tsconfig",
+   "compilerOptions": {
+     "moduleResolution": "bundler",
+     "strict": true,
+diff --git a/vite.config.ts b/vite.config.ts
+index 0cdfb38..cdbe78b 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -1,6 +1,9 @@
+ import path from 'path';
+ 
+ import { sveltekit } from '@sveltejs/kit/vite';
++import adapter from '@sveltejs/adapter-static';
++import vercel from '@sveltejs/adapter-vercel';
++import { sveltePreprocess } from 'svelte-preprocess';
+ import { defineConfig } from 'vite';
+ 
+ import { catalogLocalPlugin } from './plugins/vite-plugin-catalog-local';
+@@ -8,10 +11,57 @@ import { oidcServerPlugin } from './plugins/vite-plugin-oidc-server';
+ import { temporalServer } from './plugins/vite-plugin-temporal-server';
+ import { uiServerPlugin } from './plugins/vite-plugin-ui-server';
+ 
++// Workaround until SvelteKit uses Vite 2.3.8 (and it's confirmed to fix the Tailwind JIT problem)
++const mode = process.env.NODE_ENV;
++const dev = mode === 'development';
++process.env.TAILWIND_MODE = dev ? 'watch' : 'build';
++
++const ci = !!process.env.VERCEL;
++
++const buildPath = process.env.BUILD_PATH || 'build';
++
+ export default defineConfig({
+   plugins: [
+     catalogLocalPlugin(),
+-    sveltekit(),
++    sveltekit({
++      // Consult https://github.com/sveltejs/svelte-preprocess
++      // for more information about preprocessors
++      preprocess: [
++        sveltePreprocess({
++          postcss: true,
++        }),
++      ],
++      compilerOptions: {
++        runes: ({ filename }) =>
++          filename.includes('node_modules') ? undefined : true,
++      },
++      alias: {
++        $lib: 'src/lib',
++        '$lib/*': 'src/lib/*',
++        $types: 'src/lib/types',
++        '$types/*': 'src/lib/types/*',
++        '$components/*': 'src/components/*',
++        '$fixtures/*': 'src/fixtures/*',
++      },
++      adapter: ci
++        ? vercel()
++        : adapter({
++            fallback: 'index.html',
++            pages: buildPath,
++            assets: buildPath,
++          }),
++      prerender: {
++        entries: [],
++      },
++      csp: {
++        mode: 'auto',
++        // 'self' rather than 'strict-dynamic': the static build gets a hash, not
++        // a nonce, and hashes don't propagate to the bootstrap's import() of the
++        // entry chunks. Chrome 158+ blocks those imports under 'strict-dynamic'
++        // (crbug.com/515948871). See temporalio/ui#4125.
++        directives: { 'script-src': ['self'] },
++      },
++    }),
+     oidcServerPlugin(),
+     temporalServer(),
+     uiServerPlugin(),
