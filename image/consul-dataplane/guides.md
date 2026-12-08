@@ -10,6 +10,14 @@ For example:
 
 For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
 
+### What's included in this consul-dataplane image
+
+This Docker Hardened consul-dataplane image includes:
+
+- `consul-dataplane`: the Consul Dataplane proxy manager, which is the image entrypoint and starts Envoy.
+- `discover`: the go-discover CLI, which resolves Consul server addresses from cloud provider metadata for
+  `externalServers.hosts`.
+
 ## Start a Consul Dataplane image
 
 This image contains `consul-dataplane`, the Envoy proxy it starts, and `discover`. They are reachable at the upstream
@@ -18,17 +26,16 @@ paths in `/usr/local/bin`: `consul-dataplane`, `envoy` and `discover` link to th
 so they can bind ports below 1024 when that capability is in the container's bounding set. As upstream, the entrypoint
 is `/usr/local/bin/dumb-init /usr/local/bin/consul-dataplane`, and the runtime images run as UID 100.
 
-Each tag line follows one consul-dataplane release line and ships the Envoy release line that upstream pairs with it:
+Each tag line follows one Consul Dataplane release line and ships the Envoy minor line that upstream pairs with that
+release:
 
-| Tag   | consul-dataplane | Envoy  | consul-k8s Helm chart |
-| :---- | :--------------- | :----- | :-------------------- |
-| `2.1` | 2.1.x            | 1.39.x | 2.1.x                 |
-| `1.8` | 1.8.x            | 1.38.x | 1.8.x                 |
+| Tag   | consul-dataplane | Envoy              | consul-k8s Helm chart |
+| :---- | :--------------- | :----------------- | :-------------------- |
+| `2.1` | 2.1.x            | 1.40.x as of 2.1.1 | 2.1.x                 |
+| `1.8` | 1.8.x            | 1.38.x             | 1.8.x                 |
 
-The Envoy patch release can differ from the one upstream's image pins for the same consul-dataplane release. The image
-installs the newest Envoy patch release of the line that Docker Hardened Images publishes, so it can be newer than
-upstream's, for example Envoy 1.39.6 where upstream's `hashicorp/consul-dataplane:2.1.0` ships Envoy 1.39.1. To check
-the Envoy version of an image:
+The Envoy patch release can differ from the one upstream's image pins for the same Consul Dataplane release. Docker
+Hardened Images uses the newest published patch of the same Envoy minor line. To check the Envoy version of an image:
 
 ```bash
 $ docker run --rm --entrypoint envoy dhi.io/consul-dataplane:<tag> --version
