@@ -1,0 +1,89 @@
+// Gradle init script: force CVE-remediated dependency versions at resolution time.
+//
+// Replaces the per-version `.patch` files that previously edited
+// `build-tools-internal/version.properties`, `gradle/build.versions.toml`,
+// `gradle/verification-metadata.xml`, and individual module build.gradle files.
+// The matching definition step regenerates verification-metadata.xml via
+// `./gradlew --write-verification-metadata sha256 ...` so the forced artifacts
+// pass strict dependency verification.
+//
+// Each rule matches the exact old version the upstream tag ships with, so this
+// is a deterministic override (not a blanket "always-bump" rule). To support a
+// new upstream point release, update only the version literals below.
+
+allprojects {
+    configurations.all {
+        resolutionStrategy.eachDependency { details ->
+            def grp = details.requested.group
+            def name = details.requested.name
+            def ver = details.requested.version
+
+            // commons-lang3 3.14.0 -> 3.18.0
+            if (grp == "org.apache.commons" && name == "commons-lang3" && ver == "3.14.0") {
+                details.useVersion("3.18.0")
+                details.because("CVE remediation: pin commons-lang3")
+            }
+
+            // SLF4J 2.0.6 -> 2.0.17 for legacy transitive pins. 9.6.0 ships
+            // slf4j 2.0.18 in version.properties.
+            if (grp == "org.slf4j" && ver == "2.0.6") {
+                details.useVersion("2.0.17")
+                details.because("CVE remediation: pin slf4j")
+            }
+
+            // OpenTelemetry API 1.62.0 -> 1.67.0 (CVE-2026-45292:
+            // unbounded baggage memory allocation in W3CBaggagePropagator;
+            // CVE-2026-118259). 9.5 also matches 1.47.0 and 1.64.0; 9.6.0 requests neither.
+            if (grp == "io.opentelemetry" && name == "opentelemetry-api" && ver == "1.62.0") {
+                details.useVersion("1.67.0")
+                details.because("CVE remediation: CVE-2026-45292, CVE-2026-118259")
+            }
+
+            // jline 3.21.0 -> 3.30.15 (elasticsearch-sql-cli fat jar embeds
+            // org.jline:jline-reader; bump all jline modules together)
+            if (grp == "org.jline" && ver == "3.21.0") {
+                details.useVersion("3.30.15")
+                details.because("CVE remediation: CVE-2026-77420")
+            }
+
+            // guava 33.4.8-jre -> 33.7.2-jre. 9.6.0 requests 33.4.8-jre in 11 configurations;
+            // this rule rewrites them to 33.7.2-jre, which is what resolves today.
+            // Kept as a guard: without it, 33.4.8-jre would win if 33.7.2-jre left the graph.
+            if (grp == "com.google.guava" && name == "guava" && ver == "33.4.8-jre") {
+                details.useVersion("33.7.2-jre")
+                details.because("CVE remediation: CVE-2026-102554")
+            }
+
+            // snappy-java 1.1.10.8 -> 1.1.10.9
+            if (grp == "org.xerial.snappy" && name == "snappy-java" && ver == "1.1.10.8") {
+                details.useVersion("1.1.10.9")
+                details.because("CVE remediation: CVE-2026-108106, CVE-2026-93451, CVE-2026-116590")
+            }
+
+            // owasp-java-html-sanitizer 20211018.2 -> 20260101.1 (CVE-2025-66021). The
+            // fixed release calls org.owasp.shim.Java8Shim from a separate java8-shim
+            // artifact; see the allprojects block below.
+            if (grp == "com.googlecode.owasp-java-html-sanitizer"
+                    && name == "owasp-java-html-sanitizer" && ver == "20211018.2") {
+                details.useVersion("20260101.1")
+                details.because("CVE remediation: CVE-2025-66021")
+            }
+        }
+    }
+}
+
+// x-pack/plugin/watcher declares owasp-java-html-sanitizer as api and
+// ExcludeAllTransitivesRule clears that module's transitive dependencies, so
+// java8-shim would be missing at runtime. Add it as a watcher runtimeOnly
+// dependency and map its license to the sanitizer's license files (same project,
+// same dual Apache-2.0 / BSD-3-Clause terms).
+allprojects { project ->
+    if (project.path == ":x-pack:plugin:watcher") {
+        project.afterEvaluate {
+            project.dependencies.add("runtimeOnly", "com.googlecode.owasp-java-html-sanitizer:java8-shim:20260101.1")
+            project.tasks.named("dependencyLicenses").configure {
+                mapping from: /java8-shim.*/, to: "owasp-java-html-sanitizer"
+            }
+        }
+    }
+}
