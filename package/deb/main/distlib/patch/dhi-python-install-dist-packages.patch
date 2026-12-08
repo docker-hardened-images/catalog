@@ -1,0 +1,29 @@
+Subject: Install python3-distlib to dist-packages without the setuptools deb install scheme
+Origin: DHI-internal (DHI build harness)
+Description: Keep Debian's dist-packages destinations for python3-distlib when the builder setuptools lacks the deb install layout.
+Base-Tree: debian distlib 0.3.9-1
+Verify: cmd `sh -c 'dpkg-deb -c python3-distlib_0.3.9-1+deb13u0+dhi0_all.deb | grep -q " ./usr/lib/python3/dist-packages/distlib/__init__.py" && dpkg-deb -c python3-distlib_0.3.9-1+deb13u0+dhi0_all.deb | grep -q " ./usr/lib/python3/dist-packages/distlib-0.3.9.egg-info/PKG-INFO" && ! dpkg-deb -c python3-distlib_0.3.9-1+deb13u0+dhi0_all.deb | grep -q " ./usr/local/" && echo clean'` expect "clean"
+Forwarded: not-needed (DHI build environment workaround only)
+Drop-When: never: no version of the dhi.io python3-setuptools is known to ship the deb install scheme (84.2.1-0 lacks it); drop the install override once the builder's python3-setuptools provides it.
+
+Debian's pybuild install step (dh_auto_install) passes --install-layout=deb to setup.py install through the ~/.pydistutils.cfg it generates. That option needs the deb install scheme from Debian's patched python3-setuptools, but the DHI hermetic builder ships setuptools 84.x without it, so the install step fails with KeyError 'deb_system'. The override runs setup.py install directly with the same destinations: modules stay under /usr/lib/python3/dist-packages and shared data under /usr instead of falling back to /usr/local. setuptools tags the egg-info with the interpreter version; the override renames it to the untagged distlib-<version>.egg-info Debian ships, taking <version> from the single tagged directory it wrote, so the install step does not depend on the release.
+
+--- a/debian/rules
++++ b/debian/rules
+@@ -6,3 +6,16 @@
+ 
+ %:
+ 	dh $@ --with python3 --buildsystem=pybuild
++
++override_dh_auto_install:
++	python3 setup.py install --root=$(CURDIR)/debian/python3-distlib --prefix=/usr \
++		--install-purelib=/usr/lib/python3/dist-packages --install-platlib=/usr/lib/python3/dist-packages \
++		--install-scripts=/usr/bin --install-data=/usr
++	# setuptools tags the egg-info with the interpreter version, as distlib-<version>-py<X.Y>.egg-info. Debian's
++	# distlib package ships it untagged, as distlib-<version>.egg-info: take <version> from the single tagged
++	# directory and drop only the -py suffix.
++	d=$(CURDIR)/debian/python3-distlib/usr/lib/python3/dist-packages; \
++		set -- $$d/distlib-*-py*.egg-info; \
++		test $$# -eq 1 && test -d "$$1" || { echo "expected exactly one tagged distlib egg-info in $$d" >&2; exit 1; }; \
++		v=$${1##*/distlib-}; v=$${v%-py*}; \
++		mv "$$1" "$$d/distlib-$$v.egg-info"
