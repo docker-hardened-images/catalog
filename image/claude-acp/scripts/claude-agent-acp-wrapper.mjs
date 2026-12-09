@@ -46,7 +46,14 @@ if (!claude.found) {
   );
   process.exit(127);
 }
-const env = { ...process.env, CLAUDE_CODE_EXECUTABLE: claude.found };
+// claude leaves its claude.ai Artifacts server out of SDK sessions unless
+// CLAUDE_CODE_ARTIFACT is set, so ACP sessions would lose the artifact tools an
+// interactive claude has. A value the user set, 0 included, is kept.
+const env = {
+  ...process.env,
+  CLAUDE_CODE_EXECUTABLE: claude.found,
+  CLAUDE_CODE_ARTIFACT: process.env.CLAUDE_CODE_ARTIFACT ?? "1",
+};
 
 const child = spawn(process.execPath, [adapter, ...process.argv.slice(2)], {
   env,
