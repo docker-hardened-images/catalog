@@ -64,6 +64,15 @@ metadata_writer.write_execution_metadata(
 )
 ```
 
+### Use TLS for the metadata store connection
+
+The metadata writer connects to the Kubernetes API over TLS. It connects to the metadata gRPC service without TLS unless
+`METADATA_TLS_ENABLED` is set to `true`, `1` or `yes`. With TLS enabled, `CA_CERT_PATH` names the file that holds the CA
+certificate of the metadata gRPC service. In FIPS variants, both TLS connections use the OpenSSL FIPS provider and only
+the P-256, P-384 and P-521 key exchange groups, and a TLS 1.2 connection also needs the Extended Master Secret
+extension. For example, the metadata writer refuses a metadata gRPC service that offers only the ChaCha20-Poly1305
+cipher suite, only the X25519 key exchange, or TLS 1.2 without Extended Master Secret.
+
 ## Non-hardened images vs Docker Hardened Images
 
 ### Key differences
@@ -76,6 +85,10 @@ metadata_writer.write_execution_metadata(
 | User            | Runs as root by default                            | Runs as nonroot user                                |
 | Attack surface  | Larger due to additional utilities                 | Minimal, only essential components                  |
 | Debugging       | Traditional shell debugging                        | Use Docker Debug or Image Mount for troubleshooting |
+
+This image does not include the native extension of the `ml-metadata` Python package, so the direct database API
+(`ConnectionConfig`) and the `mlmd_types` system types of `ml-metadata` are not available. The metadata writer uses
+neither.
 
 ### Why no shell or package manager?
 
@@ -111,21 +124,29 @@ docker run --rm -it --pid container:my-image \
 
 ## Image variants
 
-Docker Hardened Images come in different variants depending on their intended use.
+Docker Hardened Images come in different variants depending on their intended use. Image variants are identified by
+their tag.
 
-Runtime variants are designed to run your application in production. These images are intended to be used either
-directly or as the `FROM` image in the final stage of a multi-stage build. These images typically:
+- Runtime variants are designed to run your application in production. These images are intended to be used either
+  directly or as the FROM image in the final stage of a multi-stage build. These images typically:
 
-- Run as the nonroot user
-- Do not include a shell or a package manager
-- Contain only the minimal set of libraries needed to run the app
+  - Run as a nonroot user
+  - Do not include a shell or a package manager
+  - Contain only the minimal set of libraries needed to run the app
 
-Build-time variants typically include `dev` in the variant name and are intended for use in the first stage of a
-multi-stage Dockerfile. These images typically:
+- Build-time variants typically include `dev` in the tag name and are intended for use in the first stage of a
+  multi-stage Dockerfile. These images typically:
 
-- Run as the root user
-- Include a shell and package manager
-- Are used to build or compile applications
+  - Run as the root user
+  - Include a shell and package manager
+  - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
+
+To view the image variants and get more information about them, select the Tags tab for this repository, and then select
+a tag.
 
 ## Migrate to a Docker Hardened Image
 
