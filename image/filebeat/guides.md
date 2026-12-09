@@ -119,6 +119,12 @@ Then apply the manifest to your Kubernetes cluster.
 $ kubectl apply -n <kubernetes-namespace> -f filebeat.yaml
 ```
 
+## MD5 fingerprints in FIPS variants
+
+The `fingerprint` processor with `method: md5` still returns a digest in FIPS variants under the shipped defaults. The
+processor rejects MD5 only when you opt into strict Go FIPS mode with `GODEBUG=fips140=only`. If you need a digest that
+is approved in FIPS mode, use `method: sha256`.
+
 ## Image variants
 
 Docker Hardened Images come in different variants depending on their intended use. The Filebeat image comes in both
@@ -134,7 +140,7 @@ typically:
 
 - FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
   variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
-  cryptographic operations. For example, usage of MD5 fails in FIPS variants.
+  cryptographic operations.
 
 ## Non-hardened image vs. Docker Hardened Image
 
