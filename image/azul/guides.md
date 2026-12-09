@@ -194,6 +194,27 @@ For example, you can use Docker Debug:
 docker debug <container-name>
 ```
 
+## Use a FIPS variant
+
+The `<major>-jdk-zulu-fips` images run the JVM with the Bouncy Castle FIPS provider first in the security provider list,
+in approved-only mode, and with TLS served by the Bouncy Castle JSSE provider. The provider jars are in
+`/usr/lib/bouncycastle`, and `CLASSPATH` and `JAVA_TOOL_OPTIONS` are already set for them. Applications that depend on
+algorithms the module does not approve, such as MD5, or on TLS RSA key exchange cipher suites, fail on these images.
+
+The JDK's own `cacerts` is converted to a BCFKS truststore at `/usr/lib/bouncycastle/cacerts.bcfks`. To trust it, add
+the following options to your command:
+
+```text
+-Djavax.net.ssl.trustStore=/usr/lib/bouncycastle/cacerts.bcfks
+-Djavax.net.ssl.trustStoreType=BCFKS
+-Djavax.net.ssl.trustStoreProvider=BCFIPS
+-Djavax.net.ssl.trustStorePassword=changeit
+```
+
+`keytool` does not read `CLASSPATH`. To open the BCFKS store with it, also pass
+`-providerclass org.bouncycastle.jcajce.provider.BouncyCastleFipsProvider`,
+`-providerpath /usr/lib/bouncycastle/current/bc-fips.jar`, and `-providerName BCFIPS`.
+
 ## Image variants
 
 The Azul Docker Hardened Images are available as runtime images that include full JDK capabilities in two flavors:
@@ -207,8 +228,9 @@ The Azul Docker Hardened Images are available as runtime images that include ful
 - Azul Zulu (OpenJDK builds): Production-ready, certified OpenJDK builds from Azul suitable for general-purpose Java
   workloads.
 
-  - **Available versions**: 8, 11, 17, 21, and 25
+  - **Available versions**: 8, 11, 17, 21, 25, and 27
   - **Tag format**: `<major>-jdk-zulu` (examples: `17-jdk-zulu`, `21-jdk-zulu`)
+  - **FIPS tag format**: `<major>-jdk-zulu-fips` (example: `17-jdk-zulu-fips`), for versions 8, 11, 17, 21, 25, and 27
 
 Common characteristics for both variants:
 
@@ -221,6 +243,10 @@ These images are designed to run your application in production while still prov
 Java code when needed. They are intended to be used either directly or as the `FROM` image in a Dockerfile.
 
 Note: No separate dev variants are available as the runtime images include the full JDK toolchain.
+
+- FIPS variants include `fips` in the variant name and tag. They come in runtime variants only, for Azul Zulu. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations. For example, usage of MD5 fails in FIPS variants.
 
 ## Migrate to a Docker Hardened Image
 
