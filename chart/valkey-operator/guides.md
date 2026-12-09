@@ -92,7 +92,7 @@ metadata:
   namespace: default
 spec:
   shards: 3
-  replicas: 1
+  replicasPerShard: 1
   image: dhi/valkey:9.1-debian13
   exporter:
     image: dhi/redis-exporter:1-debian13
