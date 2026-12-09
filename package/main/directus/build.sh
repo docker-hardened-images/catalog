@@ -86,8 +86,8 @@ node -e '
     "hono@4": "4.13.16", // CVE-2026-126355, CVE-2026-126356, CVE-2026-126357, CVE-2026-126358, CVE-2026-126359
     "follow-redirects": "1.16.2", // CVE-2026-116689
     "joi": "18.3.1", // CVE-2026-118772
-    // minimatch 10.x copies are pinned by patch/pnpm-bumps.json, which the
-    // bump step checks against the workspace; the catalog covers the 11.x copies.
+    // minimatch (10.x copies and the 11.x catalog copies) is pinned by
+    // patch/pnpm-bumps.json, which the bump step checks against the workspace.
     "zod@4": "4.6.6", // CVE-2023-54404
     "undici@6": "6.29.1", // CVE-2026-109383, CVE-2026-109869, CVE-2026-109924, CVE-2026-109932, CVE-2026-87018
     "undici@7": "7.30.1", // CVE-2026-109383, CVE-2026-109829, CVE-2026-109869, CVE-2026-109841, CVE-2026-109924, CVE-2026-109932, CVE-2026-87018, CVE-2026-87029
