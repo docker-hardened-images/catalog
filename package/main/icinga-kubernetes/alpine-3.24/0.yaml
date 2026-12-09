@@ -1,0 +1,426 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-icinga-kubernetes
+variant: runtime
+tags:
+  - 0.4.0-alpine3.24
+  - 0.4.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 04d6174c8fb289c10e622ba64911520ab31d8fde
+  GO_RELEASE: 1.27.5
+  GOLANG_VERSION: 1.27.5-r0
+  PACKAGE_LICENSE: AGPL-3.0-only AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT AND MPL-2.0
+  PACKAGE_NAME: icinga-kubernetes-0
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.4"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.4.0
+  VERSION: 0.4.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: icinga-kubernetes-0
+      work-dir: /go/src/github.com/icinga/icinga-kubernetes
+      environment:
+        CGO_ENABLED: "0"
+        GOFLAGS: -buildvcs=false
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - binutils
+          - ca-certificates-bundle
+          - golang-1.27=1.27.5-r0
+          - golang-1.27-oci-config=1.27.5-r0
+        files:
+          - url: git+https://github.com/Icinga/icinga-kubernetes.git#v0.4.0
+            checksum: 04d6174c8fb289c10e622ba64911520ab31d8fde
+            path: /go/src/github.com/icinga/icinga-kubernetes
+            spdx:
+              name: icinga-kubernetes
+              version: 0.4.0
+              packages:
+                - name: icinga-kubernetes
+                  purl: pkg:golang/github.com/icinga/icinga-kubernetes@0.4.0
+                  license: AGPL-3.0-only
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          environment:
+            GOSUMDB: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
+          with:
+            deps:
+              - golang.org/x/net@v0.62.0
+              - filippo.io/edwards25519@v1.1.1
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            test "$(go env GOTOOLCHAIN)" = local
+            go version | grep -q 'go1\.27\.'
+            GODEBUG='' go test ./... -count=1
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s
+            output: ${target.dir}/usr/sbin/icinga-kubernetes
+            packages: ./cmd/icinga-kubernetes
+        - name: build dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -checklinkname=1
+            output: ${target.dir}/dev/usr/sbin/icinga-kubernetes
+            packages: ./cmd/icinga-kubernetes
+            strip: false
+        - name: verify build
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/sbin/icinga-kubernetes
+            devbin=${target.dir}/dev/usr/sbin/icinga-kubernetes
+            fips_snapshot=v1.0.0-c2097c7c
+            test -x "$runtime"
+            test -x "$devbin"
+
+            cat > /tmp/min-deps.txt << 'EOF'
+            filippo.io/edwards25519 v1.1.1
+            golang.org/x/net v0.62.0
+            golang.org/x/sys v0.44.0
+            golang.org/x/text v0.41.0
+            EOF
+
+            for bin in "$runtime" "$devbin"; do
+              "$bin" --version > /tmp/version.txt
+              cat /tmp/version.txt
+              test "$(head -n 1 /tmp/version.txt)" = "Icinga Kubernetes version: 0.4.0"
+
+              go version -m "$bin" > /tmp/buildinfo.txt
+              head -n 1 /tmp/buildinfo.txt | grep -q ': go1.27.5$'
+              grep -Eq '^[[:space:]]+build[[:space:]]+CGO_ENABLED=0$' /tmp/buildinfo.txt
+              if grep -Eq '^[[:space:]]+build[[:space:]]+vcs\.' /tmp/buildinfo.txt; then
+                echo "$bin must not embed VCS settings" >&2
+                exit 1
+              fi
+              while read -r mod min; do
+                have=$(awk -v m="$mod" '$1=="dep" && $2==m {print $3}' /tmp/buildinfo.txt)
+                test -n "$have"
+                test "$(printf '%s\n%s\n' "$min" "$have" | sort -V | head -n 1)" = "$min"
+              done < /tmp/min-deps.txt
+
+              if readelf -lW "$bin" | grep -q 'INTERP'; then
+                echo "$bin must be statically linked" >&2
+                exit 1
+              fi
+              readelf -SW "$bin" > /tmp/sections.txt
+              if [ "$bin" = "$runtime" ]; then
+                if grep -Fq '.symtab' /tmp/sections.txt; then
+                  echo "runtime binary must have no symbol table" >&2
+                  exit 1
+                fi
+                if grep -Eq '\.z?debug_info' /tmp/sections.txt; then
+                  echo "runtime binary must have no DWARF" >&2
+                  exit 1
+                fi
+              else
+                grep -Fq '.symtab' /tmp/sections.txt
+                grep -Eq '\.z?debug_info' /tmp/sections.txt
+              fi
+
+              grep -aoE 'crypto/internal/fips140/v[0-9]+(\.|%2e)[0-9]+(\.|%2e)[0-9]+(-[0-9a-f]+)?' "$bin" | sed 's/%2e/./g' | sort -u > /tmp/fips-modules.txt || true
+              if [ "false" = "true" ]; then
+                grep -Eqx "[[:space:]]+build[[:space:]]+GOFIPS140=$fips_snapshot" /tmp/buildinfo.txt
+                grep -Eq '^[[:space:]]+build[[:space:]]+-tags=fips140v1\.0$' /tmp/buildinfo.txt
+                grep -Eq '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)' /tmp/buildinfo.txt
+                test "$(cat /tmp/fips-modules.txt)" = "crypto/internal/fips140/$fips_snapshot"
+              else
+                if grep -q 'GOFIPS140' /tmp/buildinfo.txt; then
+                  echo "$bin must not select a Go FIPS module" >&2
+                  exit 1
+                fi
+                if grep -q . /tmp/fips-modules.txt; then
+                  echo "$bin must not link a Go FIPS module snapshot" >&2
+                  exit 1
+                fi
+              fi
+            done
+
+            if [ "false" = "true" ]; then
+              echo "daf3614e0406f67ae6323c902db3f953a1effb199142362a039e7526dfb9368b  $(go env GOROOT)/lib/fips140/$fips_snapshot.zip" | sha256sum -c -
+            fi
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/icinga/icinga-kubernetes
+            runtime=${target.dir}/usr/sbin/icinga-kubernetes
+            devbin=${target.dir}/dev/usr/sbin/icinga-kubernetes
+            lic=${target.dir}/usr/share/licenses/icinga-kubernetes
+            map=/go/src/icinga-kubernetes-licenses.txt
+            golicense=/go/src/go-license/LICENSE
+            gopatents=/go/src/go-license/PATENTS
+
+            test "$(go env GOVERSION)" = "go1.27.5"
+            test -s "$src/LICENSE"
+            grep -q 'GNU AFFERO GENERAL PUBLIC LICENSE' "$src/LICENSE"
+            grep -q 'Version 3, 19 November 2007' "$src/LICENSE"
+            grep -q 'Copyright 2009 The Go Authors' "$golicense"
+            grep -q 'Additional IP Rights Grant (Patents)' "$gopatents"
+            golicense_sha=$(sha256sum "$golicense" | cut -d' ' -f1)
+            gopatents_sha=$(sha256sum "$gopatents" | cut -d' ' -f1)
+
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+            if awk '$1=="=>"' /tmp/runtime-buildinfo.txt | grep -q .; then
+              echo "replaced modules are not handled" >&2
+              exit 1
+            fi
+            awk '$1=="dep"{print $2, $3}' /tmp/runtime-buildinfo.txt | sort -u > /tmp/bin-mods.txt
+            awk '$1=="dep"{print $2, $3}' /tmp/dev-buildinfo.txt | sort -u > /tmp/dev-mods.txt
+            test -s /tmp/bin-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dev-mods.txt
+
+            fmt='{{if .Module}}{{if not .Module.Main}}{{.Module.Path}} {{.Module.Version}} {{.Module.Dir}} {{.Dir}}{{end}}{{end}}'
+            {
+              go list -deps -f "$fmt" ./cmd/icinga-kubernetes
+              GOFIPS140=v1.0.0 go list -deps -f "$fmt" ./cmd/icinga-kubernetes
+            } | awk 'NF' | sort -u > /tmp/pkgs.txt
+            awk '{print $1, $2}' /tmp/pkgs.txt | sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+
+            while read -r mod ver moddir dir; do
+              case "$dir" in "$moddir" | "$moddir"/*) ;; *)
+                echo "$dir is outside $moddir" >&2
+                exit 1
+                ;;
+              esac
+              d=$dir
+              while :; do
+                find "$d" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) ! -name '*.go' \
+                  | while read -r f; do printf '%s %s %s %s %s\n' "$mod" "$ver" "$(sha256sum "$f" | cut -d' ' -f1)" "${f#"$moddir"/}" "$moddir"; done
+                [ "$d" = "$moddir" ] && break
+                d=${d%/*}
+              done
+            done < /tmp/pkgs.txt | sort -u > /tmp/found.txt
+
+            grep -v '^#' "$map" | awk 'NF' > /tmp/map.txt
+            test "$(awk 'NF < 5' /tmp/map.txt | wc -l)" -eq 0
+            awk '$4 != "go:LICENSE" {print $1, $2, $3, $4}' /tmp/map.txt | sort > /tmp/map-files.txt
+            awk '{print $1, $2, $3, $4}' /tmp/found.txt | sort > /tmp/found-files.txt
+            if ! diff /tmp/map-files.txt /tmp/found-files.txt; then
+              echo "notice files reached by linked packages differ from licenses-0.txt (< map only, > unmapped or changed)" >&2
+              exit 1
+            fi
+            awk -v want="$golicense_sha" '$4 == "go:LICENSE" && $3 != want {print "go:LICENSE row with a different hash: " $0; bad=1} END {exit bad}' /tmp/map.txt
+            awk '{print $1, $2}' /tmp/map.txt | sort -u | diff /tmp/bin-mods.txt -
+            awk '$5 != "-" {print $1, $2}' /tmp/map.txt | sort -u | diff /tmp/bin-mods.txt -
+
+            goroot=$(go env GOROOT)
+            {
+              go list -deps -f '{{if .Standard}}{{.ImportPath}}{{end}}' ./cmd/icinga-kubernetes
+              GOFIPS140=v1.0.0 go list -deps -f '{{if .Standard}}{{.ImportPath}}{{end}}' ./cmd/icinga-kubernetes
+            } | awk -F/ '$1=="vendor"{print $2 "/" $3 "/" $4}' | sort -u > /tmp/std-vendor.txt
+            test -s /tmp/std-vendor.txt
+            while read -r v; do
+              test "$(sha256sum "$goroot/src/vendor/$v/LICENSE" | cut -d' ' -f1)" = "$golicense_sha"
+              test "$(sha256sum "$goroot/src/vendor/$v/PATENTS" | cut -d' ' -f1)" = "$gopatents_sha"
+            done < /tmp/std-vendor.txt
+
+            signature() {
+              case "$1" in
+                MIT) grep -q 'Permission is hereby granted' "$2" ;;
+                ISC) grep -q 'Permission to use, copy, modify, and' "$2" ;;
+                BSD-2-Clause) grep -q 'Redistribution and use' "$2" && ! grep -q 'Neither the name' "$2" ;;
+                BSD-3-Clause) grep -q 'Redistribution and use' "$2" && grep -Eq 'Neither the name|names of its' "$2" ;;
+                Apache-2.0) grep -q 'Apache License' "$2" && grep -q 'Version 2.0' "$2" ;;
+                MPL-2.0) grep -q 'Mozilla Public License Version 2.0' "$2" ;;
+                *)
+                  echo "no signature check for $1" >&2
+                  return 1
+                  ;;
+              esac
+            }
+
+            install -d "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 "$golicense" "$lic/third_party/go/LICENSE"
+            install -m 0644 "$gopatents" "$lic/third_party/go/PATENTS"
+            : > /tmp/grants.txt
+            while read -r mod ver sha rel spdx; do
+              if [ "$rel" = go:LICENSE ]; then
+                file=$golicense
+              else
+                moddir=$(awk -v m="$mod" -v v="$ver" -v r="$rel" '$1==m && $2==v && $4==r {print $5; exit}' /tmp/found.txt)
+                file=$moddir/$rel
+                test "$(sha256sum "$file" | cut -d' ' -f1)" = "$sha"
+                install -D -m 0644 "$file" "$lic/third_party/$mod@$ver/$rel"
+              fi
+              if [ "$spdx" != - ]; then
+                for id in $(printf '%s\n' "$spdx" | sed 's/ AND / /g'); do
+                  if ! signature "$id" "$file"; then
+                    echo "$mod $ver $rel is mapped to $id but lacks its license text" >&2
+                    exit 1
+                  fi
+                  printf '%s %s %s\n' "$mod" "$ver" "$id" >> /tmp/grants.txt
+                done
+              fi
+            done < /tmp/map.txt
+
+            sort -u /tmp/grants.txt | awk '
+              { key = $1 " " $2; if (key in ids) ids[key] = ids[key] " AND " $3; else ids[key] = $3 }
+              END { for (k in ids) print k, ids[k] }' | sort > /tmp/modules.txt
+            install -m 0644 /tmp/modules.txt "$lic/third_party/MODULES.txt"
+            awk '{print $1, $2}' "$lic/third_party/MODULES.txt" | diff /tmp/bin-mods.txt -
+
+            union=$({
+              echo AGPL-3.0-only
+              awk '{for (i = 3; i <= NF; i++) if ($i != "AND") print $i}' /tmp/modules.txt
+            } | LC_ALL=C sort -u | paste -sd' ' - | sed 's/ / AND /g')
+            if [ "$union" != "AGPL-3.0-only AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT AND MPL-2.0" ]; then
+              echo "license union '$union' differs from the build-pkg license 'AGPL-3.0-only AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT AND MPL-2.0'" >&2
+              exit 1
+            fi
+
+            install -d "${target.dir}/dev/usr/share/licenses"
+            cp -a "$lic" "${target.dir}/dev/usr/share/licenses/icinga-kubernetes"
+            diff -r "$lic" "${target.dir}/dev/usr/share/licenses/icinga-kubernetes"
+        - name: binary sbom
+          uses: sbom@v1
+          with:
+            prefix: icinga-kubernetes-bin
+            source: ${target.dir}/usr/sbin/icinga-kubernetes
+        - name: dev binary sbom
+          uses: sbom@v1
+          with:
+            prefix: icinga-kubernetes-dev-bin
+            source: ${target.dir}/dev/usr/sbin/icinga-kubernetes
+        - name: reconcile sbom
+          runs: |
+            set -eux -o pipefail
+
+            awk '{print $1, $2}' ${target.dir}/usr/share/licenses/icinga-kubernetes/third_party/MODULES.txt > /tmp/modules-ids.txt
+            reconcile() {
+              bin=$1
+              sbom=$2
+              test -s "$sbom"
+              grep -oE '"pkg:golang/[^"]+"' "$sbom" | tr -d '"' | sed 's/?.*//' \
+                | grep -v '^pkg:golang/github.com/icinga/icinga-kubernetes@' \
+                | grep -v '^pkg:golang/stdlib@' \
+                | sed 's#^pkg:golang/##; s#@# #' | sort -u > /tmp/sbom-mods.txt
+              diff /tmp/modules-ids.txt /tmp/sbom-mods.txt
+              grep -oE '"checksumValue": *"[0-9a-f]{64}"' "$sbom" | grep -oE '[0-9a-f]{64}' | sort -u > /tmp/sbom-sha256.txt
+              sha256sum "$bin" | cut -d' ' -f1 | diff - /tmp/sbom-sha256.txt
+            }
+            reconcile ${target.dir}/usr/sbin/icinga-kubernetes /opt/docker/sbom/icinga-kubernetes-bin/.spdx.icinga-kubernetes-bin.json
+            reconcile ${target.dir}/dev/usr/sbin/icinga-kubernetes /opt/docker/sbom/icinga-kubernetes-dev-bin/.spdx.icinga-kubernetes-dev-bin.json
+        - name: stage payload
+          runs: |
+            set -eux -o pipefail
+
+            source_sbom=/opt/docker/sbom/icinga-kubernetes/.spdx.icinga-kubernetes.json
+            test -s "$source_sbom"
+            grep -qF 'pkg:golang/github.com/icinga/icinga-kubernetes@0.4.0' "$source_sbom"
+
+            install -d "${target.dir}/opt/docker/sbom" "${target.dir}/dev/opt/docker/sbom/icinga-kubernetes-bin"
+            cp -a /opt/docker/sbom/icinga-kubernetes /opt/docker/sbom/icinga-kubernetes-bin "${target.dir}/opt/docker/sbom/"
+            cp -a /opt/docker/sbom/icinga-kubernetes "${target.dir}/dev/opt/docker/sbom/"
+            install -m 0644 /opt/docker/sbom/icinga-kubernetes-dev-bin/.spdx.icinga-kubernetes-dev-bin.json \
+              "${target.dir}/dev/opt/docker/sbom/icinga-kubernetes-bin/.spdx.icinga-kubernetes-bin.json"
+            for root in "${target.dir}" "${target.dir}/dev"; do
+              test -s "$root/opt/docker/sbom/icinga-kubernetes/.spdx.icinga-kubernetes.json"
+              sbom=$root/opt/docker/sbom/icinga-kubernetes-bin/.spdx.icinga-kubernetes-bin.json
+              grep -qF "$(sha256sum "$root/usr/sbin/icinga-kubernetes" | cut -d' ' -f1)" "$sbom"
+              test -s "$root/usr/share/licenses/icinga-kubernetes/LICENSE"
+              test -s "$root/usr/share/licenses/icinga-kubernetes/third_party/MODULES.txt"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!icinga-kubernetes-0-dev'
+                - '!icinga-kubernetes-0-fips'
+                - '!icinga-kubernetes-0-fips-dev'
+            commit: 04d6174c8fb289c10e622ba64911520ab31d8fde
+            conflicts:
+              - icinga-kubernetes-0-dev
+              - icinga-kubernetes-0-fips
+              - icinga-kubernetes-0-fips-dev
+            depends:
+              - ca-certificates-bundle
+            description: Icinga for Kubernetes daemon, syncs Kubernetes cluster state and events into MySQL or MariaDB for Icinga Web
+            files:
+              - usr/sbin/icinga-kubernetes
+              - usr/share/licenses/icinga-kubernetes
+              - opt/docker/sbom/icinga-kubernetes
+              - opt/docker/sbom/icinga-kubernetes-bin
+            license: AGPL-3.0-only AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT AND MPL-2.0
+            name: icinga-kubernetes-0
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!icinga-kubernetes-0'
+                    - '!icinga-kubernetes-0-fips'
+                    - '!icinga-kubernetes-0-fips-dev'
+                conflicts:
+                  - icinga-kubernetes-0
+                  - icinga-kubernetes-0-fips
+                  - icinga-kubernetes-0-fips-dev
+                depends:
+                  - ca-certificates-bundle
+                description: Icinga for Kubernetes daemon with symbols and DWARF, for debugging
+                files:
+                  - path: usr/sbin/icinga-kubernetes
+                    source: dev/usr/sbin/icinga-kubernetes
+                  - path: usr/share/licenses/icinga-kubernetes
+                    source: dev/usr/share/licenses/icinga-kubernetes
+                  - path: opt/docker/sbom/icinga-kubernetes
+                    source: dev/opt/docker/sbom/icinga-kubernetes
+                  - path: opt/docker/sbom/icinga-kubernetes-bin
+                    source: dev/opt/docker/sbom/icinga-kubernetes-bin
+                name: icinga-kubernetes-0-dev
+            url: https://github.com/Icinga/icinga-kubernetes
+            version: 0.4.0
+      paths:
+        - type: file
+          path: /go/src/icinga-kubernetes-licenses.txt
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/icinga-kubernetes/licenses-0.txt
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
