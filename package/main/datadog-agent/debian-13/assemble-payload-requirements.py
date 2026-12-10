@@ -8,8 +8,8 @@ This script's own job is narrower: select which integrations-core checks to
 ship, by reimplementing upstream's agent.collect-integrations manifest.json
 + pyproject filter, and strip pymqi from the lock on arm64 (IBM ships no
 arm64 MQ redistributable, matching upstream's own arm exclusion of
-ibm_mq/ibm_ace below). ddtrace is also stripped: it installs from the
-checksummed sdist tree whose Cargo.lock the build patches.
+ibm_mq/ibm_ace below). ddtrace and pydantic-core are also stripped: each
+installs from the checksummed sdist tree whose Cargo.lock the build patches.
 """
 import json, os, re, tomllib
 from packaging.specifiers import SpecifierSet
@@ -21,7 +21,7 @@ is_arm = mach in ("aarch64", "arm64")
 lock_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements-lock.txt")
 with open(lock_path) as f:
     lock = f.read()
-stripped = ("ddtrace==", "pymqi==") if is_arm else ("ddtrace==",)
+stripped = ("ddtrace==", "pydantic-core==", "pymqi==") if is_arm else ("ddtrace==", "pydantic-core==")
 entries = re.split(r"\n(?=\S)", lock.strip())
 kept = [e for e in entries if not e.startswith(stripped)]
 assert len(entries) - len(kept) == len(stripped)
@@ -86,6 +86,7 @@ with open("/build/selected.txt", "w") as f:
     f.write("\n".join(checks) + "\n")
 with open("/build/requirements-local.txt", "w") as f:
     f.write("/build/ddtrace\n")
+    f.write("/build/pydantic-core\n")
     f.write(ic + "/datadog_checks_base\n")
     for c in checks:
         f.write(ic + "/" + c + "\n")
