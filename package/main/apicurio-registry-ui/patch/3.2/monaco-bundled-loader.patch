@@ -1,0 +1,80 @@
+Subject: ui-app: configure @monaco-editor/react to load the bundled monaco-editor
+Origin: backport, https://github.com/Apicurio/apicurio-registry/commit/b07e7101a050c0717f0aeba284f48ef4d0c83a4a
+Description: Point the shared @monaco-editor/react loader at the monaco-editor package bundled with ui-app, so the 3.2 editors stop fetching Monaco 0.55.1 from jsDelivr, whose copy vendors DOMPurify 3.2.7.
+CVE: CVE-2026-140391
+CVE: CVE-2026-144292
+Base-Tree: git https://github.com/Apicurio/apicurio-registry 80b51a694b7176b06654d3b8cb9c6f295a3838d3
+Adaptation: Upstream commit b07e7101 wraps Editor and DiffEditor in lazily loaded components and calls loader.init(). 3.2 has no such wrappers and its editors import @monaco-editor/react directly, so this patch takes only the worker label mapping and loader.config({ monaco }) from upstream monacoRuntime.ts. The configuration lives in src/app/bundledMonaco.ts and runs once in main.tsx before the first render instead of on first editor mount. loader.init() is not called, so the loader initializes on the first editor mount. The protobuf registration is not moved: ProtoEditor.tsx registers protobuf in its own beforeMount and now runs on the bundled instance. 3.2 has no registerLanguages.ts and no graphql registration, so none is added. src/vite-env.d.ts is added for ?worker typing because 3.2 has no vite-env.d.ts. monaco-editor is not added to package.json because it is already installed with ui-app as a peer.
+Verify: test tests/apicurio_registry_ui_test.go::TestBundledMonacoDeb
+
+The 3.2.6 ui-app never calls loader.config, so @monaco-editor/react fetches monaco-editor 0.55.1 from jsDelivr at the first
+editor mount. That copy vendors DOMPurify 3.2.7, so the sanitizer the packaged Content tab runs is the old one even though
+patch/3.2/ui-app.json pins the npm dompurify to 3.5.1. This patch makes the loader use the monaco-editor package installed
+with ui-app, whose vendored DOMPurify import patch/3.2/monaco-dompurify-vite.patch redirects to the npm dompurify. Workers are
+imported from the same package so Monaco never requests a script from a CDN. The loader is configured before the first render
+because the loader ignores configuration made after it initializes.
+
+--- /dev/null
++++ b/ui/ui-app/src/app/bundledMonaco.ts
+@@ -0,0 +1,40 @@
++import { loader } from "@monaco-editor/react";
++import EditorWorker from "monaco-editor/esm/vs/editor/editor.worker.js?worker";
++import JsonWorker from "monaco-editor/esm/vs/language/json/json.worker.js?worker";
++import CssWorker from "monaco-editor/esm/vs/language/css/css.worker.js?worker";
++import HtmlWorker from "monaco-editor/esm/vs/language/html/html.worker.js?worker";
++import TypeScriptWorker from "monaco-editor/esm/vs/language/typescript/ts.worker.js?worker";
++
++/**
++ * Worker constructor for each Monaco worker label, mirroring Monaco's default mapping but sourcing the
++ * workers from this bundle instead of the CDN.
++ */
++const WORKERS: Record<string, new () => Worker> = {
++    json: JsonWorker,
++    css: CssWorker,
++    scss: CssWorker,
++    less: CssWorker,
++    html: HtmlWorker,
++    handlebars: HtmlWorker,
++    razor: HtmlWorker,
++    typescript: TypeScriptWorker,
++    javascript: TypeScriptWorker
++};
++
++/**
++ * Points the shared "@monaco-editor/react" loader at the monaco-editor package bundled with the app,
++ * instead of its default jsDelivr CDN copy. Every editor (and the PatternFly CodeEditor, which uses the same
++ * loader) then uses the bundled Monaco. Must run before the first editor mounts: the loader ignores
++ * configuration made after it has initialized.
++ */
++export async function configureBundledMonaco(): Promise<void> {
++    (globalThis as any).MonacoEnvironment = {
++        getWorker(_workerId: string, label: string): Worker {
++            const WorkerConstructor: new () => Worker = WORKERS[label] ?? EditorWorker;
++            return new WorkerConstructor();
++        }
++    };
++
++    const monaco = await import("monaco-editor");
++    loader.config({ monaco });
++}
+--- a/ui/ui-app/src/main.tsx
++++ b/ui/ui-app/src/main.tsx
+@@ -1,11 +1,13 @@
+ import React from "react";
+ import ReactDOM from "react-dom/client";
+ import { App } from "@app/App.tsx";
++import { configureBundledMonaco } from "@app/bundledMonaco.ts";
+ import { ConfigService, useConfigService } from "@services/useConfigService.ts";
+ 
+ // eslint-disable-next-line react-hooks/rules-of-hooks
+ const config: ConfigService = useConfigService();
+-config.fetchAndMergeConfigs().then(() => {
++config.fetchAndMergeConfigs().then(async () => {
++    await configureBundledMonaco();
+     ReactDOM.createRoot(document.getElementById("root")!).render(
+         <React.Fragment>
+             <App />
+--- /dev/null
++++ b/ui/ui-app/src/vite-env.d.ts
+@@ -0,0 +1 @@
++/// <reference types="vite/client" />
