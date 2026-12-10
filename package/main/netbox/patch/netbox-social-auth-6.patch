@@ -1,0 +1,49 @@
+Subject: Adapt NetBox SSO code to the social-auth-core 6.2.0 pin
+Origin: DHI-internal (adapts shipped NetBox v4.7.7 source to the social-auth-core 6.2.0 pin)
+Base-Tree: git https://github.com/netbox-community/netbox 7bc9aa6a9edf6f4f1ef0fa8fc226babfb3c5bb8e
+Verify: test netbox/netbox/tests/test_authentication.py::SocialAuthBeginViewTestCase
+Forwarded: not-needed (upstream NetBox v4.7.7 targets social-auth-core 5.x; this change exists only for the DHI pin)
+Drop-When: never: required while the DHI pin stays at social-auth-core 6.2.0
+
+NetBox v4.7.7 ships its SSO settings and its SSO test module written for social-auth-core 5.x. This patch adapts the three places the 6.2.0 pin changes. The shipped test module imports AuthException in place of AuthFailed, which social-auth-core 6.2.0 removed. The SOCIAL_AUTH_PIPELINE in settings.py gains social_names directly after social_details, so a provider full name is split into first and last name. The test test_session_state_recorded reads the OAuth2 state from the login-start authorization URL and checks the per-transaction session entry that social-auth-core 6.2.0 records.
+
+diff --git a/netbox/netbox/settings.py b/netbox/netbox/settings.py
+index 46ae23a5c..1d8783315 100644
+--- a/netbox/netbox/settings.py
++++ b/netbox/netbox/settings.py
+@@ -737,6 +737,7 @@ NETBOX_COPILOT_URL = 'https://static.copilot.netboxlabs.ai/load.js'
+ 
+ SOCIAL_AUTH_PIPELINE = (
+     'social_core.pipeline.social_auth.social_details',
++    'social_core.pipeline.social_auth.social_names',
+     'social_core.pipeline.social_auth.social_uid',
+     'social_core.pipeline.social_auth.auth_allowed',
+     'social_core.pipeline.social_auth.social_user',
+diff --git a/netbox/netbox/tests/test_authentication.py b/netbox/netbox/tests/test_authentication.py
+index 894ed1e1d..a8a263ffb 100644
+--- a/netbox/netbox/tests/test_authentication.py
++++ b/netbox/netbox/tests/test_authentication.py
+@@ -15,7 +15,7 @@ from django.urls import reverse
+ from django.utils.timezone import now
+ from rest_framework.test import APIClient
+ from social_core.backends.base import BaseAuth
+-from social_core.exceptions import AuthFailed
++from social_core.exceptions import AuthException as AuthFailed
+ from social_django.models import UserSocialAuth
+ 
+ from account.views import LoginView
+@@ -1260,8 +1260,12 @@ class SocialAuthBeginViewTestCase(DjangoTestCase):
+         """
+         response = self.client.post(self.url, headers={'accept': 'application/json'})
+ 
+-        state = self.client.session['google-oauth2_state']
+-        self.assertIn(f'state={state}', response.json()['url'])
++        authorization_url = response.json()['url']
++        match = re.search(r'[?&]state=([^&#]+)', authorization_url)
++        self.assertIsNotNone(match, 'The authorization URL carries no state parameter')
++        state = match.group(1)
++        transaction = self.client.session[f'google-oauth2_oauth2_state_{state}']
++        self.assertEqual(transaction['state'], state)
+ 
+     @override_settings(AUTHENTICATION_BACKENDS=SSO_BACKENDS)
+     def test_next_recorded_in_session(self):

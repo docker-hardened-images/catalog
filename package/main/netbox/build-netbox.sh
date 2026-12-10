@@ -32,6 +32,11 @@ uv pip install --python "${VENV}/bin/python" \
 
 mv "${SOURCE_DIR}/netbox-src/netbox" "${APP}/netbox"
 
+# The social-auth-core 6.x compatibility edits to netbox-src are a committed patch, applied
+# with patch@v1 before this script runs (patch/netbox-social-auth-6.patch). The patch changes
+# the shipped SSO test module imports and test_session_state_recorded, and inserts
+# social_names into SOCIAL_AUTH_PIPELINE. patch@v1 fails the build if any hunk does not apply.
+
 cd "${SOURCE_DIR}/netbox-docker-src"
 install -m 0755 docker/docker-entrypoint.sh "${APP}/docker-entrypoint.sh"
 install -m 0755 docker/launch-netbox.sh "${APP}/launch-netbox.sh"
