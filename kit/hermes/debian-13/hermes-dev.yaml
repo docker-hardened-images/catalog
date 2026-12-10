@@ -1,0 +1,253 @@
+schemaVersion: '3'
+displayName: Hermes Agent
+description: Hermes Agent coding workload by Nous Research, with native ACP and multiple model providers.
+kind: workload
+version: ${{ kit.args.version }}
+args:
+  version:
+    pattern: ^[0-9]+\.[0-9]+\.[0-9]+$
+    description: hermes-agent release to install, without the tag's leading "v"
+    buildArg: VERSION
+    required: true
+provides:
+  - hermes-agent@${{ kit.args.version }}
+providesFrom:
+  bash: /usr/bin/bash
+  curl: /usr/bin/curl
+  wget: /usr/bin/wget
+  git: /usr/bin/git
+  jq: /usr/bin/jq
+  make: /usr/bin/make
+  unzip: /usr/bin/unzip
+  ssh: /usr/bin/ssh
+  gpg: /usr/bin/gpg
+  ripgrep: /usr/bin/rg
+  glibc: /usr/bin/ldd
+  openssl: /usr/bin/openssl
+  coreutils: /usr/bin/env
+  flock: /usr/bin/flock
+  grep: /usr/bin/grep
+  sed: /usr/bin/sed
+  libgcc: /usr/share/sandbox/lib/libgcc_s.so.1
+  awk: /usr/bin/awk
+  ssh-add: /usr/bin/ssh-add
+  ssh-keygen: /usr/bin/ssh-keygen
+  apt-get: /usr/bin/apt-get
+  libstdcxx: /usr/share/sandbox/lib/libstdc++.so.6
+capabilities:
+  - type: com.docker.sandbox/sbx@1
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - deb.debian.org:80
+          - dhi.io:80
+          - openrouter.ai:443
+          - '*.openrouter.ai:443'
+          - api.openai.com:443
+          - api.anthropic.com:443
+          - platform.claude.com:443
+          - models.dev:443
+          - opencode.ai:443
+          - github.com:443
+          - api.github.com:443
+          - raw.githubusercontent.com:443
+          - api.githubcopilot.com:443
+          - api.individual.githubcopilot.com:443
+          - api.business.githubcopilot.com:443
+          - api.enterprise.githubcopilot.com:443
+          - copilot.github.com:443
+          - hermes-agent.nousresearch.com:443
+  - type: com.docker.sandbox/credential@1
+    optional: true
+    description: Anthropic API access (API key or claude.ai OAuth)
+    config:
+      service: anthropic
+      phase: runtime
+      apiKey:
+        name: ANTHROPIC_API_KEY
+        proxyManaged: true
+        inject:
+          - domain: api.anthropic.com
+            header: x-api-key
+            format: '%s'
+      oauth:
+        tokenEndpoint:
+          host: platform.claude.com
+          path: /v1/oauth/token
+        resourceHosts:
+          - api.anthropic.com
+        sentinels:
+          accessToken: sk-ant-oat01-proxy-managed
+          refreshToken: sk-ant-ort01-proxy-managed
+        credentialFile:
+          path: ~/.claude/.credentials.json
+          structure:
+            claudeAiOauth:
+              accessToken: '{{.AccessToken}}'
+              refreshToken: '{{.RefreshToken}}'
+              expiresAt: '{{.ExpiresAt}}'
+              scopes: '{{.Scopes}}'
+  - type: com.docker.sandbox/credential@1
+    optional: true
+    description: OpenAI API access
+    config:
+      service: openai
+      phase: runtime
+      apiKey:
+        name: OPENAI_API_KEY
+        proxyManaged: true
+        inject:
+          - domain: api.openai.com
+            header: Authorization
+            format: Bearer %s
+  - type: com.docker.sandbox/credential@1
+    optional: true
+    description: OpenRouter API access (200+ models)
+    config:
+      service: openrouter
+      phase: runtime
+      apiKey:
+        name: OPENROUTER_API_KEY
+        proxyManaged: true
+        inject:
+          - domain: openrouter.ai
+            header: Authorization
+            format: Bearer %s
+  - type: com.docker.sandbox/credential@1
+    optional: true
+    description: GitHub Copilot model access
+    config:
+      service: copilot
+      phase: runtime
+      apiKey:
+        name: COPILOT_GITHUB_TOKEN
+        proxyManaged: true
+        inject:
+          - domain: api.githubcopilot.com
+            header: Authorization
+            format: Bearer %s
+          - domain: api.individual.githubcopilot.com
+            header: Authorization
+            format: Bearer %s
+          - domain: api.business.githubcopilot.com
+            header: Authorization
+            format: Bearer %s
+          - domain: api.enterprise.githubcopilot.com
+            header: Authorization
+            format: Bearer %s
+          - domain: copilot.github.com
+            header: Authorization
+            format: Bearer %s
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      startup:
+        - command:
+            - sh
+            - /opt/hermes-agent/bin/hermes-credential-auth.sh
+          user: '1000'
+          env:
+            - HERMES_HOME
+            - SBX_CRED_ANTHROPIC_MODE
+            - SBX_CRED_OPENAI_MODE
+            - SBX_CRED_OPENROUTER_MODE
+            - SBX_CRED_COPILOT_MODE
+          description: Resolve which of the anthropic/openai/openrouter/copilot credentials are genuinely bound, record the result for the entrypoint and `sbx exec` shells, and pin the active provider in config.yaml (Anthropic, then OpenAI, then Copilot; OpenRouter or nothing bound keeps the image default)
+        - command:
+            - sh
+            - -c
+            - |
+              set -eu
+              [ -n "${MCP_GATEWAY_URL:-}" ] || exit 0
+              HOME="${HOME:-/home/agent}"
+              CONFIG_PATH="${HERMES_HOME:-$HOME/.hermes}/config.yaml"
+              GATEWAY_URL="$MCP_GATEWAY_URL"
+              GATEWAY_TOKEN_NAME="${MCP_SENTINEL_TOKEN_NAME:-mcp-gateway}"
+              export CONFIG_PATH GATEWAY_URL GATEWAY_TOKEN_NAME
+              # Hermes only learns about an HTTP MCP server from mcp_servers in
+              # config.yaml, and `hermes mcp add` prompts, so merge the entry with
+              # the YAML library Hermes itself ships. Only url and the
+              # Authorization header are owned here; other keys on the entry stay.
+              exec /opt/hermes-agent/app/.venv/bin/python - <<'PY'
+              import os, stat
+              from ruamel.yaml import YAML
+
+              path = os.environ["CONFIG_PATH"]
+              yaml = YAML()
+              yaml.preserve_quotes = True
+              yaml.indent(mapping=2, sequence=4, offset=2)
+              yaml.width = 4096
+              config, mode = {}, 0o600
+              if os.path.exists(path):
+                  mode = stat.S_IMODE(os.stat(path).st_mode)
+                  with open(path, encoding="utf-8") as f:
+                      config = yaml.load(f) or {}
+              if not isinstance(config, dict):
+                  raise SystemExit(f"hermes-mcp-gateway: {path} is not a mapping; MCP gateway not registered")
+
+              def mapping(parent, key):
+                  if not isinstance(parent.get(key), dict):
+                      parent[key] = {}
+                  return parent[key]
+
+              entry = mapping(mapping(config, "mcp_servers"), "mcp-gateway")
+              entry["url"] = os.environ["GATEWAY_URL"]
+              mapping(entry, "headers")["Authorization"] = "Bearer " + os.environ["GATEWAY_TOKEN_NAME"]
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              tmp = path + ".mcp-gateway.tmp"
+              fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+              with os.fdopen(fd, "w", encoding="utf-8") as f:
+                  yaml.dump(config, f)
+              os.chmod(tmp, mode)
+              os.replace(tmp, path)
+              PY
+          user: '1000'
+          env:
+            - HERMES_HOME
+            - MCP_GATEWAY_URL
+            - MCP_SENTINEL_TOKEN_NAME
+          description: Register the sandbox MCP gateway in Hermes's config.yaml when one is reserved
+  - type: com.docker.sandbox/agent-context@1
+    config:
+      filename: AGENTS.md
+      directory: /home/agent
+      content: Hermes is installed at /usr/local/bin/hermes. Credentials are proxy-managed. Do not print or replace credential sentinels. Runtime package installation is disabled; the image includes the Anthropic, ACP and MCP extras.
+    optional: true
+  - type: com.docker.sandbox/agent-context@2
+    optional: true
+    config:
+      filename: AGENTS.md
+      directory: /home/agent
+      content: Hermes is installed at /usr/local/bin/hermes. Credentials are proxy-managed. Do not print or replace credential sentinels. Runtime package installation is disabled; the image includes the Anthropic, ACP and MCP extras.
+  - type: com.docker.sandbox/agent-sessions@1
+    optional: true
+    config:
+      prompt:
+        - chat
+        - --oneshot
+        - --query={{.Prompt}}
+      continue:
+        - --continue
+      resume:
+        - --resume
+        - '{{.SessionID}}'
+  - type: com.docker.sandbox/agent-interactive-sessions@1
+    optional: true
+    config:
+      prompt:
+        - chat
+        - --query={{.Prompt}}
+      continue:
+        - --continue
+      resume:
+        - --resume
+        - '{{.SessionID}}'
+  - type: com.docker.sandbox/acp@1
+    optional: true
+    config:
+      agent: hermes-agent
+      command:
+        - hermes
+        - acp
+licenses:
+  - MIT

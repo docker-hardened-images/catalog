@@ -1,5 +1,8 @@
 # Hermes Agent for Docker Sandboxes
 
+> **Deprecated.** This Kit is now published as [`sbx/hermes`](https://hub.docker.com/r/sbx/hermes). Switch to
+> `sbx run sbx/hermes:latest /path/to/workspace`. `sbx/hermes-agent` still receives the same updates for now.
+
 This v3 workload Kit packages [Hermes Agent](https://github.com/NousResearch/hermes-agent) for Docker Sandboxes. It
 includes the agent and a development environment. Start the workload to use Hermes Agent in an isolated workspace.
 
