@@ -1,0 +1,399 @@
+Subject: Keep bundled npm pack, install and diff working on tar 8
+Origin: DHI-internal (CVE remediation)
+Description: The vendored tar moves from 7.5.21 to 8.1.5 to clear the tar path traversal, resource exhaustion and input validation advisories. tar 8 changed its entry points: create() without a file returns a web ReadableStream, t()/list() and x()/extract() are async and take their archive as input, and entries read bodies with bytes() or text(). This patch adapts the bundled npm 11.21.3 call sites: pacote directory packing (dir.js) and tarball extraction (fetcher.js), libnpmdiff tarball and untar, npm pack's getContents, npm stage download's manifest reader, and node-gyp's download extraction. Each keeps the same output as the 7.x code path.
+Base-Tree: tarball https://registry.npmjs.org/npm/-/npm-11.21.3.tgz sha256:ee5fc68e724c4bdba38db9d96d9c661d4e736e4be7001ae44d2fbbaa52159514 path=package
+CVE: CVE-2026-140250
+CVE: CVE-2026-140249
+CVE: CVE-2026-140247
+CVE: CVE-2026-140246
+CVE: CVE-2026-140245
+CVE: CVE-2026-140244
+CVE: CVE-2026-140242
+CVE: CVE-2026-140240
+CVE: CVE-2026-140239
+CVE: CVE-2026-140238
+CVE: CVE-2026-140237
+CVE: CVE-2026-140236
+CVE: CVE-2026-140235
+CVE: CVE-2026-140234
+CVE: CVE-2026-140231
+CVE: CVE-2026-140230
+CVE: CVE-2026-140229
+CVE: CVE-2026-140119
+CVE: CVE-2026-140118
+Forwarded: not-needed (npm 12.2.3 still declares tar ^7 and no upstream npm release adopts the tar 8 API yet)
+Verify: test tests/actions_runner_test.go::TestBundledNpmMajorBumpBehavior
+Drop-When: never: npm 12.2.3 still declares tar ^7 and the call sites this patch adapts are npm's own; retire with the README decision entry when a bundled npm ships tar 8 natively
+
+diff -ruN a/lib/commands/stage/download.js b/lib/commands/stage/download.js
+--- a/lib/commands/stage/download.js
++++ b/lib/commands/stage/download.js
+@@ -45,21 +45,15 @@
+ 
+   async #readManifestFromTarball (tarballData) {
+     let manifestJson
+-    const stream = tar.t({
+-      onentry (entry) {
++    // tar 8 list is async and takes its archive as input; unread bodies are skipped
++    await tar.t({
++      input: tarballData,
++      async onentry (entry) {
+         if (entry.path === 'package/package.json') {
+-          const chunks = []
+-          entry.on('data', c => chunks.push(c))
+-          entry.on('end', () => {
+-            manifestJson = JSON.parse(Buffer.concat(chunks).toString())
+-          })
+-        } else {
+-          entry.resume()
++          manifestJson = JSON.parse(await entry.text())
+         }
+       },
+     })
+-    // node-tar uses Minipass which processes synchronously on .end()
+-    stream.end(tarballData)
+     if (!manifestJson) {
+       throw new Error('Could not read package.json from tarball')
+     }
+diff -ruN a/lib/utils/tar.js b/lib/utils/tar.js
+--- a/lib/utils/tar.js
++++ b/lib/utils/tar.js
+@@ -54,7 +54,8 @@
+   let totalEntrySize = 0
+ 
+   // reads contents of tarball
+-  const stream = tar.t({
++  await tar.t({
++    input: tarball,
+     onentry (entry) {
+       totalEntries++
+       totalEntrySize += entry.size
+@@ -70,7 +71,6 @@
+       })
+     },
+   })
+-  stream.end(tarball)
+ 
+   const integrity = ssri.fromData(tarball, {
+     algorithms: ['sha1', 'sha512'],
+diff -ruN a/node_modules/libnpmdiff/lib/tarball.js b/node_modules/libnpmdiff/lib/tarball.js
+--- a/node_modules/libnpmdiff/lib/tarball.js
++++ b/node_modules/libnpmdiff/lib/tarball.js
+@@ -6,6 +6,15 @@
+ const pacote = require('pacote')
+ const { tarCreateOptions } = pacote.DirFetcher
+ const tar = require('tar')
++const { Readable } = require('node:stream')
++
++const collect = async (web) => {
++  const chunks = []
++  for await (const chunk of Readable.fromWeb(web)) {
++    chunks.push(chunk)
++  }
++  return Buffer.concat(chunks)
++}
+ 
+ // returns a simplified tarball when reading files from node_modules folder,
+ // thus avoiding running the prepare scripts and the extra logic from packlist
+@@ -15,7 +24,7 @@
+       files.map(file => relative(manifest._resolved, file))
+     )
+     .then(files =>
+-      tar.c(tarCreateOptions(manifest), files).concat()
++      collect(tar.c(tarCreateOptions(manifest), files))
+     )
+ 
+ const tarball = (manifest, opts) => {
+diff -ruN a/node_modules/libnpmdiff/lib/untar.js b/node_modules/libnpmdiff/lib/untar.js
+--- a/node_modules/libnpmdiff/lib/untar.js
++++ b/node_modules/libnpmdiff/lib/untar.js
+@@ -7,9 +7,11 @@
+ 
+ // files and refs are mutating params
+ // filterFiles, item, prefix and opts are read-only options
+-const untar = ({ files, refs }, { filterFiles, item, prefix }) => {
+-  tar.list({
+-    filter: (path, entry) => {
++const untar = async ({ files, refs }, { filterFiles, item, prefix }) => {
++  await tar.list({
++    input: item,
++    onentry: async (entry) => {
++      const path = entry.path
+       const fileMatch = () =>
+         (!filterFiles.length ||
+           filterFiles.some(f => {
+@@ -37,7 +39,7 @@
+         // should skip reading file when using --name-only option
+         let content
+         try {
+-          content = entry.concat()
++          content = Buffer.from(await entry.bytes())
+         } catch (e) {
+           /* istanbul ignore next */
+           throw Object.assign(
+@@ -50,14 +52,9 @@
+           content,
+           mode: `100${entry.mode.toString(8)}`,
+         })
+-        return true
+       }
+     },
+   })
+-    .on('error', /* istanbul ignore next */ e => {
+-      throw e
+-    })
+-    .end(item)
+ }
+ 
+ const readTarballs = async (tarballs, opts = {}) => {
+@@ -68,7 +65,7 @@
+   const filterFiles = opts.diffFiles || []
+ 
+   for (const i of arr) {
+-    untar({
++    await untar({
+       files,
+       refs,
+     }, {
+diff -ruN a/node_modules/node-gyp/lib/install.js b/node_modules/node-gyp/lib/install.js
+--- a/node_modules/node-gyp/lib/install.js
++++ b/node_modules/node-gyp/lib/install.js
+@@ -177,6 +177,7 @@
+     let extractCount = 0
+     const contentShasums = {}
+     const expectShasums = {}
++    let shasumsRequested = false
+ 
+     // checks if a file to be extracted from the tarball is valid.
+     // only .h header files and the gyp files get extracted
+@@ -223,21 +224,36 @@
+               throw new Error(`${res.status} response downloading ${release.tarballUrl}`)
+             }
+ 
+-            await pipeline(
+-              res.body,
+-              // content checksum
+-              new ShaSum((_, checksum) => {
+-                const filename = path.basename(release.tarballUrl).trim()
+-                contentShasums[filename] = checksum
+-                log.verbose('content checksum', filename, checksum)
+-              }),
+-              tar.extract({
++            // Stream the archive to a temporary file, hashing it on the way, so
++            // the whole archive is never held in memory. The checksum is
++            // verified before the file is extracted.
++            const tarballDir = await fs.mkdtemp(path.join(os.tmpdir(), 'node-gyp-download-'))
++            try {
++              const tarballFile = path.join(tarballDir, path.basename(release.tarballUrl).trim())
++              await pipeline(
++                res.body,
++                // content checksum
++                new ShaSum((_, checksum) => {
++                  const filename = path.basename(release.tarballUrl).trim()
++                  contentShasums[filename] = checksum
++                  log.verbose('content checksum', filename, checksum)
++                }),
++                createWriteStream(tarballFile)
++              )
++              await downloadShasums()
++              verifyContentShasums()
++              await tar.extract({
++                file: tarballFile,
+                 strip: 1,
+                 cwd: tarExtractDir,
+                 filter: isValid,
+                 onwarn
+               })
+-            )
++            } finally {
++              await fs.rm(tarballDir, { recursive: true, force: true }).catch(() => {
++                log.warn('failed to clean up temp tarball download')
++              })
++            }
+           } catch (err) {
+           // something went wrong downloading the tarball?
+             if (err.code === 'ENOTFOUND') {
+@@ -267,14 +283,7 @@
+         ...(!tarPath || win ? [downloadShasums()] : [])
+       ])
+ 
+-      log.verbose('download contents checksum', JSON.stringify(contentShasums))
+-      // check content shasums
+-      for (const k in contentShasums) {
+-        log.verbose('validating download checksum for ' + k, '(%s == %s)', contentShasums[k], expectShasums[k])
+-        if (contentShasums[k] !== expectShasums[k]) {
+-          throw new Error(k + ' local checksum ' + contentShasums[k] + ' not match remote ' + expectShasums[k])
+-        }
+-      }
++      verifyContentShasums()
+ 
+       // copy over the files from the temp tarball extract directory to devDir
+       await copyDirectory(tarExtractDir, devDir)
+@@ -287,7 +296,21 @@
+       }
+     }
+ 
++    // check content shasums against the entries in SHASUMS256.txt
++    function verifyContentShasums () {
++      log.verbose('download contents checksum', JSON.stringify(contentShasums))
++      for (const k in contentShasums) {
++        log.verbose('validating download checksum for ' + k, '(%s == %s)', contentShasums[k], expectShasums[k])
++        if (contentShasums[k] !== expectShasums[k]) {
++          throw new Error(k + ' local checksum ' + contentShasums[k] + ' not match remote ' + expectShasums[k])
++        }
++      }
++    }
++
+     async function downloadShasums () {
++      // fetched once: the tarball path needs it before extraction
++      if (shasumsRequested) return
++      shasumsRequested = true
+       log.verbose('check download content checksum, need to download `SHASUMS256.txt`...')
+       log.verbose('checksum url', release.shasumsUrl)
+ 
+diff -ruN a/node_modules/pacote/lib/dir.js b/node_modules/pacote/lib/dir.js
+--- a/node_modules/pacote/lib/dir.js
++++ b/node_modules/pacote/lib/dir.js
+@@ -1,3 +1,4 @@
++const { Readable } = require('node:stream')
+ const { resolve } = require('node:path')
+ const packlist = require('npm-packlist')
+ const runScript = require('@npmcli/run-script')
+@@ -78,7 +79,7 @@
+         }
+         return packlist(this.tree, { path: this.resolved, prefix, workspaces })
+       })
+-      .then(files => tar.c(tarCreateOptions(this.package), files)
++      .then(files => Readable.fromWeb(tar.c(tarCreateOptions(this.package), files))
+         .on('error', er => stream.emit('error', er)).pipe(stream))
+       .catch(er => stream.emit('error', er))
+     return stream
+diff -ruN a/node_modules/pacote/lib/fetcher.js b/node_modules/pacote/lib/fetcher.js
+--- a/node_modules/pacote/lib/fetcher.js
++++ b/node_modules/pacote/lib/fetcher.js
+@@ -216,7 +216,9 @@
+       const istream = ssri.integrityStream(this.opts)
+       istream.on('integrity', i => this.integrity = i)
+       stream.on('error', err => istream.emit('error', err))
+-      return stream.pipe(istream)
++      return this.#cancelOnDestroy(stream.pipe(istream), er => {
++        if (!stream.destroyed) stream.destroy(er)
++      })
+     }
+ 
+     // we have to return a stream that gets ALL the data, and proxies errors,
+@@ -240,7 +242,22 @@
+ 
+     // eslint-disable-next-line promise/catch-or-return
+     cstream.promise().catch(() => {}).then(() => middleStream.end())
+-    return middleStream
++    return this.#cancelOnDestroy(middleStream, er => {
++      if (!cstream.destroyed) cstream.destroy(er)
++      if (!stream.destroyed) stream.destroy(er)
++    })
++  }
++
++  // Minipass destroy only discards its buffer and emits the error. It does not
++  // stop the stream piped into it, so destroying the returned stream has to run
++  // cancel as well, to stop the download and the cache write.
++  #cancelOnDestroy (out, cancel) {
++    const destroy = out.destroy
++    out.destroy = function (er) {
++      cancel(er)
++      return destroy.call(this, er)
++    }
++    return out
+   }
+ 
+   pickIntegrityAlgorithm () {
+@@ -382,27 +399,50 @@
+   }
+ 
+   #extract (dest, tarball) {
+-    const extractor = tar.x(this.#tarxOptions({ cwd: dest }))
+-    const p = new Promise((resolve, reject) => {
+-      extractor.on('end', () => {
+-        resolve({
++    // tar 8 extract is async and reads the input itself. It can stop at the
++    // end-of-archive marker before the stream ends, and the end of the stream
++    // is where the integrity check (or the cache write it is piped into)
++    // finishes. Keep draining the stream and resolve only once it has ended,
++    // so an EINTEGRITY error still rejects the install. A failure on either
++    // side waits for the other to settle before it rejects, so the retry in
++    // tarballStream and the cleanup in extract never start while tar is still
++    // writing into dest. The first failure is the cause; destroying the input
++    // when extraction fails cancels the download, and its error is not reported.
++    let cause = null
++    const failFirst = er => {
++      cause = cause || er
++    }
++    const streamEnded = new Promise((resolve, reject) => {
++      tarball.on('error', er => {
++        failFirst(er)
++        reject(er)
++      })
++      tarball.on('end', () => resolve())
++    })
++    const extracted = tar.x({ input: tarball, ...this.#tarxOptions({ cwd: dest }) })
++      .then(() => {
++        // tar stopped reading; flow the rest of the stream so it can end
++        tarball.resume()
++      }, er => {
++        // extraction failed: destroy the input, which cancels the download and
++        // the cache write, so the stream settles without writing any more
++        failFirst(er)
++        tarball.destroy(er)
++        throw er
++      })
++    return Promise.allSettled([extracted, streamEnded])
++      .then(() => {
++        if (cause) {
++          log.warn('tar', cause.message)
++          log.silly('tar', cause)
++          throw cause
++        }
++        return {
+           resolved: this.resolved,
+           integrity: this.integrity && String(this.integrity),
+           from: this.from,
+-        })
+-      })
+-
+-      extractor.on('error', er => {
+-        log.warn('tar', er.message)
+-        log.silly('tar', er)
+-        reject(er)
++        }
+       })
+-
+-      tarball.on('error', er => reject(er))
+-    })
+-
+-    tarball.pipe(extractor)
+-    return p
+   }
+ 
+   // always ensure that entries are at least as permissive as our configured
+diff -ruN a/node_modules/pacote/lib/remote.js b/node_modules/pacote/lib/remote.js
+--- a/node_modules/pacote/lib/remote.js
++++ b/node_modules/pacote/lib/remote.js
+@@ -31,12 +31,19 @@
+     const stream = new Minipass()
+     stream.hasIntegrityEmitter = true
+ 
++    // destroying this stream (for example when extraction fails first) must stop
++    // the download, not leave it writing into a stream nobody reads
++    const controller = new AbortController()
++    stream.on('error', er => controller.abort(er))
++
+     const fetchOpts = {
+       ...this.opts,
+       headers: this.#headers(),
+       spec: this.spec,
+       integrity: this.integrity,
+       algorithms: [this.pickIntegrityAlgorithm()],
++      // keep the caller's own signal: either one stops the download
++      signal: AbortSignal.any([controller.signal, ...(this.opts.signal ? [this.opts.signal] : [])]),
+     }
+ 
+     // eslint-disable-next-line promise/always-return
