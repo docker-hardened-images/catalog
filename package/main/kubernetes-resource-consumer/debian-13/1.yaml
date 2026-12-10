@@ -1,0 +1,278 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-kubernetes-resource-consumer
+variant: runtime
+tags:
+  - 1.15.0
+  - 1.15.0-r0
+  - 1.15.0-debian13
+  - 1.15.0-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2017-06-30"
+vars:
+  COMMIT_SHA: f81a9c5f95912fd97b7c8aa4966301aeae84a253
+  GO_LICENSE_SHA256: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  GO_UPSTREAM_VERSION: 1.27.5
+  GOLANG_VERSION: 1.27.5-2
+  KUBERNETES_MODULE_VERSION: 1.37.3
+  KUBERNETES_VERSION: v1.37.3
+  PACKAGE_NAME: kubernetes-resource-consumer-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.15"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.15.0
+  STRESS_SHA256: sha256:80d966622c4e8d0981f64f56c06a191ef7c9a32c2660b3b957ef7f014dfd78cd
+  STRESS_VERSION: 1.0.7
+  VERSION: 1.15.0
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: kubernetes-resource-consumer-1
+      work-dir: /go/src/k8s.io/kubernetes
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - bash
+          - build-essential
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - grep
+          - gzip
+          - mawk
+          - sed
+          - tar
+          - golang-1.27=1.27.5-2
+          - golang-1.27-oci-config=1.27.5-2
+        files:
+          - url: git+https://github.com/kubernetes/kubernetes.git#v1.37.3
+            checksum: f81a9c5f95912fd97b7c8aa4966301aeae84a253
+            path: /go/src/k8s.io/kubernetes
+            spdx:
+              name: kubernetes
+              version: 1.37.3
+              packages:
+                - name: kubernetes
+                  purl: pkg:golang/k8s.io/kubernetes@1.37.3
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://github.com/resurrecting-open-source-projects/stress/releases/download/1.0.7/stress-1.0.7.tar.gz
+            checksum: sha256:80d966622c4e8d0981f64f56c06a191ef7c9a32c2660b3b957ef7f014dfd78cd
+            path: ${source.dir}/stress.tar.gz
+            spdx:
+              name: stress
+              version: 1.0.7
+              packages:
+                - name: stress
+                  purl: pkg:github/resurrecting-open-source-projects/stress@1.0.7
+                  license: GPL-2.0-or-later
+                  path: /usr/bin/stress
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: ${source.dir}/go-LICENSE
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps: []
+        - uses: go/hermetic@v1
+        - name: build consumer
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -w
+              - -X main.consumeCPUBinary=/usr/lib/kubernetes-resource-consumer/consume-cpu
+            output: ${target.dir}/usr/bin/consumer
+            packages: ./test/images/resource-consumer
+        - name: build consume-cpu
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -w
+            output: ${target.dir}/usr/lib/kubernetes-resource-consumer/consume-cpu
+            packages: ./test/images/resource-consumer/consume-cpu
+        - name: build consumer dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -X main.consumeCPUBinary=/usr/lib/kubernetes-resource-consumer/consume-cpu
+            output: ${target.dir}/usr/bin/consumer-dev
+            packages: ./test/images/resource-consumer
+            strip: false
+        - name: build consume-cpu dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -linkmode=internal
+            output: ${target.dir}/usr/lib/kubernetes-resource-consumer/consume-cpu-dev
+            packages: ./test/images/resource-consumer/consume-cpu
+            strip: false
+        - name: verify go builds
+          runs: |
+            set -eux -o pipefail
+
+            helper=/usr/lib/kubernetes-resource-consumer/consume-cpu
+            for bin in consumer consumer-dev; do
+              f="${target.dir}/usr/bin/$bin"
+              go tool nm "$f" | awk '$3 == "main.consumeCPUBinary" { found = 1 } END { exit !found }'
+              test "$(grep -c -a -F "$helper" "$f")" -ge 1
+            done
+            for f in "${target.dir}/usr/bin/consumer" "${target.dir}/usr/bin/consumer-dev" \
+                "${target.dir}$helper" "${target.dir}$helper-dev"; do
+              go version -m "$f" > /tmp/buildinfo.txt
+              grep -F -- 'CGO_ENABLED=0' /tmp/buildinfo.txt
+              test "$(awk 'NR == 1 { print $2 }' /tmp/buildinfo.txt)" = "go1.27.5"
+              if [ "false" = "true" ]; then
+                grep -F 'GOFIPS140=' /tmp/buildinfo.txt
+              elif grep -F 'GOFIPS140=' /tmp/buildinfo.txt; then
+                exit 1
+              fi
+            done
+            go version -m "${target.dir}$helper" | grep -E '^\s+dep\s+bitbucket.org/bertimus9/systemstat\s'
+        - name: build stress
+          work-dir: ${source.dir}
+          runs: |
+            set -eux -o pipefail
+
+            CC=gcc
+            CPPFLAGS="-D_FORTIFY_SOURCE=2"
+            CFLAGS="-O2 -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security"
+            LDFLAGS="-Wl,-z,relro -Wl,-z,now"
+            tarball="stress-1.0.7.tar.gz"
+
+            rm -rf stress-build
+            mkdir stress-build
+            tar -xzf stress.tar.gz -C stress-build --strip-components=1
+            cd stress-build
+            ./configure --prefix=/usr CC="$CC" CPPFLAGS="$CPPFLAGS" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS"
+            make
+            test "$(./src/stress --version 2>&1)" = "stress 1.0.7"
+            install -D -m 0755 src/stress "${target.dir}/usr/bin/stress"
+            strip "${target.dir}/usr/bin/stress"
+
+            cat > "${source.dir}/stress-BUILD-INSTRUCTIONS" << EOF
+            Corresponding source for /usr/bin/stress
+            ========================================
+
+            Source: $tarball, the unmodified upstream release from
+            https://github.com/resurrecting-open-source-projects/stress/releases/download/1.0.7/$tarball
+            sha256:80d966622c4e8d0981f64f56c06a191ef7c9a32c2660b3b957ef7f014dfd78cd
+
+            No modifications or patches are applied.
+
+            Build, from the top of the extracted source tree, with $(gcc --version | head -n 1):
+
+              ./configure --prefix=/usr CC="$CC" CPPFLAGS="$CPPFLAGS" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS"
+              make
+
+            Install:
+
+              install -D -m 0755 src/stress /usr/bin/stress
+              strip /usr/bin/stress
+            EOF
+        - name: stage licenses and stress source
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/k8s.io/kubernetes
+            stress_src=${source.dir}/stress-build
+
+            test "$(go env GOVERSION)" = "go1.27.5"
+            head -n 1 "${source.dir}/go-LICENSE" | grep -qx 'Copyright 2009 The Go Authors.'
+            grep -qF 'THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS' "${source.dir}/go-LICENSE"
+            grep -qF 'Apache License' "$src/LICENSE"
+            grep -qF 'MIT License' "$src/vendor/bitbucket.org/bertimus9/systemstat/LICENSE"
+            grep -qF 'GNU GENERAL PUBLIC LICENSE' "$stress_src/COPYING"
+            grep -qF 'Version 2' "$stress_src/COPYING"
+
+            for pkg in "kubernetes-resource-consumer-1" "kubernetes-resource-consumer-1-dev"; do
+              lic="${target.dir}/usr/share/licenses/$pkg"
+              install -D -m 0644 "$src/LICENSE" "$lic/kubernetes/LICENSE"
+              install -D -m 0644 "$src/vendor/bitbucket.org/bertimus9/systemstat/LICENSE" "$lic/systemstat/LICENSE"
+              install -D -m 0644 "${source.dir}/go-LICENSE" "$lic/go/LICENSE"
+              for f in COPYING AUTHORS README; do
+                install -D -m 0644 "$stress_src/$f" "$lic/stress/$f"
+              done
+              install -D -m 0644 "${source.dir}/stress.tar.gz" "$lic/stress/source/stress-1.0.7.tar.gz"
+              install -D -m 0644 "${source.dir}/stress-BUILD-INSTRUCTIONS" "$lic/stress/source/BUILD-INSTRUCTIONS"
+            done
+
+            install -m 0755 "${target.dir}/usr/bin/stress" "${target.dir}/usr/bin/stress-dev"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            for doc in kubernetes stress; do
+              test -s "/opt/docker/sbom/$doc/.spdx.$doc.json"
+              install -d "${target.dir}/opt/docker/sbom" "${target.dir}/opt/docker/sbom-dev"
+              cp -a "/opt/docker/sbom/$doc" "${target.dir}/opt/docker/sbom/"
+              cp -a "/opt/docker/sbom/$doc" "${target.dir}/opt/docker/sbom-dev/"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            commit: f81a9c5f95912fd97b7c8aa4966301aeae84a253
+            depends:
+              - libc6
+            description: Kubernetes e2e resource-consumer server, with its CPU helper and stress
+            files:
+              - usr/bin/consumer
+              - usr/bin/stress
+              - usr/lib/kubernetes-resource-consumer/consume-cpu
+              - usr/share/licenses/kubernetes-resource-consumer-1
+              - opt/docker/sbom/kubernetes
+              - opt/docker/sbom/stress
+            formats:
+              - deb
+            license: Apache-2.0 AND BSD-3-Clause AND GPL-2.0-or-later AND MIT
+            name: kubernetes-resource-consumer-1
+            rel: 0
+            subpackages:
+              - depends:
+                  - libc6
+                description: Kubernetes e2e resource-consumer server, with its CPU helper and stress (debug build)
+                files:
+                  - path: usr/bin/consumer
+                    source: usr/bin/consumer-dev
+                  - path: usr/bin/stress
+                    source: usr/bin/stress-dev
+                  - path: usr/lib/kubernetes-resource-consumer/consume-cpu
+                    source: usr/lib/kubernetes-resource-consumer/consume-cpu-dev
+                  - path: usr/share/licenses/kubernetes-resource-consumer-1-dev
+                  - path: opt/docker/sbom/kubernetes
+                    source: opt/docker/sbom-dev/kubernetes
+                  - path: opt/docker/sbom/stress
+                    source: opt/docker/sbom-dev/stress
+                license: Apache-2.0 AND BSD-3-Clause AND GPL-2.0-or-later AND MIT
+                name: kubernetes-resource-consumer-1-dev
+            url: https://github.com/kubernetes/kubernetes/tree/master/test/images/resource-consumer
+            version: 1.15.0
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
