@@ -1,0 +1,294 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-kata-containers-kata-monitor
+variant: runtime
+tags:
+  - 4.4.0-alpine3.24
+  - 4.4.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-07-20"
+vars:
+  COMMIT_SHA: f9cbda4d235b345340bf461e4aaba8c89e841d8d
+  GOLANG_MAJOR_MINOR_VERSION: "1.26"
+  GOLANG_VERSION: 1.26.11-r1
+  PACKAGE_LICENSE: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND MIT AND MPL-2.0
+  PACKAGE_NAME: kata-containers-kata-monitor-4
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "4.4"
+  SEMVER_MAJOR_VERSION: "4"
+  SEMVER_VERSION: 4.4.0
+  VERSION: 4.4.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: kata-containers-kata-monitor-4
+      work-dir: /go/src/github.com/kata-containers/kata-containers/src/runtime
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - git
+          - make
+          - golang-1.26=1.26.11-r1
+          - golang-1.26-oci-config=1.26.11-r1
+        files:
+          - url: git+https://github.com/kata-containers/kata-containers.git#4.4.0
+            checksum: f9cbda4d235b345340bf461e4aaba8c89e841d8d
+            path: /go/src/github.com/kata-containers/kata-containers
+            spdx:
+              name: kata-containers-kata-monitor
+              version: 4.4.0
+              packages:
+                - name: kata-containers-kata-monitor
+                  purl: pkg:golang/github.com/kata-containers/kata-containers/src/runtime@4.4.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.0/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.0/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel/trace@v1.47.0
+            download: true
+            pin-only: true
+        - name: generate config-settings.go
+          runs: |
+            set -eux -o pipefail
+
+            make pkg/katautils/config-settings.go SKIP_GO_VERSION_CHECK=1 PREFIX=/opt/kata
+            test -s pkg/katautils/config-settings.go
+            if grep -n '@[A-Z_0-9]*@' pkg/katautils/config-settings.go; then
+              echo "unsubstituted placeholders in config-settings.go" >&2
+              exit 1
+            fi
+            grep -qF 'COMMIT = "f9cbda4d235b345340bf461e4aaba8c89e841d8d"' pkg/katautils/config-settings.go
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            go test -count=1 ./pkg/kata-monitor/... ./cmd/kata-monitor/...
+        - name: build
+          uses: go/build@v1
+          with:
+            extra-env: GOFLAGS=-buildvcs=false
+            fips: false
+            ldflags:
+              - -X main.GitCommit=f9cbda4d235b345340bf461e4aaba8c89e841d8d
+            output: ${target.dir}/usr/bin/kata-monitor
+            packages: ./cmd/kata-monitor
+        - name: build dev
+          uses: go/build@v1
+          with:
+            extra-env: GOFLAGS=-buildvcs=false
+            fips: false
+            ldflags:
+              - -X main.GitCommit=f9cbda4d235b345340bf461e4aaba8c89e841d8d
+            output: ${target.dir}/usr/bin/kata-monitor-dev
+            packages: ./cmd/kata-monitor
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            gover="go$(printf '%s' "1.26.11-r1" | sed 's/-r[0-9]*$//')"
+            runtime=${target.dir}/usr/bin/kata-monitor
+            devbin=${target.dir}/usr/bin/kata-monitor-dev
+            for bin in "$runtime" "$devbin"; do
+              test -x "$bin"
+              go version -m "$bin" > /tmp/buildinfo.txt
+              head -n1 /tmp/buildinfo.txt | grep -qE ": $gover\$"
+              awk -F'\t' '$2 == "mod" && $3 == "github.com/kata-containers/kata-containers/src/runtime" && $4 == "(devel)" {ok=1} END {exit !ok}' /tmp/buildinfo.txt
+              if grep -qE 'vcs\.|\+dirty' /tmp/buildinfo.txt; then
+                echo "$bin: VCS stamping must be off" >&2
+                exit 1
+              fi
+              grep -qxF "$(printf '\tbuild\tCGO_ENABLED=0')" /tmp/buildinfo.txt
+              grep -qF 'main.GitCommit=f9cbda4d235b345340bf461e4aaba8c89e841d8d' /tmp/buildinfo.txt
+              for m in go.opentelemetry.io/otel go.opentelemetry.io/otel/metric go.opentelemetry.io/otel/sdk go.opentelemetry.io/otel/trace go.opentelemetry.io/otel/log; do
+                awk -F'\t' -v m="$m" '$2 == "dep" && $3 == m && $4 == "v1.47.0" {ok=1} END {exit !ok}' /tmp/buildinfo.txt
+              done
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=v1\.0\.0' /tmp/buildinfo.txt
+                grep -qE '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=.*fips140=on' /tmp/buildinfo.txt
+                grep -aqF 'crypto/internal/fips140/v1.0.0' "$bin"
+              else
+                if grep -qE 'GOFIPS140|fips140=on' /tmp/buildinfo.txt; then
+                  echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                  exit 1
+                fi
+                if grep -aqF 'crypto/internal/fips140/v1.0.0' "$bin"; then
+                  echo "$bin: frozen FIPS module linked into a non-FIPS build" >&2
+                  exit 1
+                fi
+              fi
+              "$bin" --version > /tmp/version.txt
+              grep -qxF "$(printf ' Version:\t0.3.0')" /tmp/version.txt
+              grep -qxF "$(printf ' Git commit:\t%s' "f9cbda4d235b345340bf461e4aaba8c89e841d8d")" /tmp/version.txt
+            done
+            go version -m "$runtime" | grep -qxF "$(printf '\tbuild\t-trimpath=true')"
+            if go version -m "$devbin" | grep -E -- '-trimpath=true|-w( |"|$)'; then
+              echo "$devbin: dev binary must keep symbols and paths" >&2
+              exit 1
+            fi
+        - name: third-party licences drift check
+          runs: |
+            set -eux -o pipefail
+
+            out=/tmp/third-party
+            lic=${target.dir}/usr/share/licenses/kata-containers-kata-monitor
+            rm -rf "$out"
+            mkdir -p "$out"
+            export GOPROXY=off
+
+            inventory="${source.dir}/third-party-licenses.tsv"
+            tsv="$out/third-party-licenses.tsv"
+            awk -F'\t' -v OFS='\t' -v arch="${target.arch}" '
+              /^#/ { print; next }
+              NF != 6 && (NF != 7 || $7 !~ /^(amd64|arm64)$/) {
+                print FILENAME ":" FNR ": invalid licence inventory row" > "/dev/stderr"
+                exit 1
+              }
+              NF == 6 || $7 == arch { print $1, $2, $3, $4, $5, $6 }
+            ' "$inventory" > "$tsv"
+
+            for b in "${target.dir}/usr/bin/kata-monitor" "${target.dir}/usr/bin/kata-monitor-dev"; do
+              go version -m "$b"
+            done | awk -F'\t' '
+              $2 == "=>" { print "replace directive in buildinfo, not supported: " $0 > "/dev/stderr"; exit 1 }
+              $2 == "dep" { print $3 "@" $4 }
+            ' | LC_ALL=C sort -u > "$out/modules"
+            test -s "$out/modules"
+
+            : > "$out/rows"
+            while IFS='@' read -r m v; do
+              dir=$(go mod download -json "$m@$v" | awk -F'"' '/"Dir":/ {print $4; exit}')
+              test -d "$dir"
+              files=$(cd "$dir" && find . -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) ! -name '*.go' ! -path '*/testdata/*' ! -path '*/vendor/*' | sed 's|^\./||' | LC_ALL=C sort)
+              test -n "$files"
+              printf '%s\n' "$files" | awk '!/\// && toupper($0) ~ /^(LICENSE|LICENCE|COPYING)/ {ok=1} END {exit !ok}'
+              joined=$(printf '%s\n' "$files" | awk 'NR > 1 {printf ","} {printf "%s", $0}')
+              hash=$(cd "$dir" && printf '%s\n' "$files" | xargs sha256sum | sha256sum | cut -d' ' -f1)
+              printf '%s\t%s\t%s\t%s\n' "$m" "$v" "$joined" "$hash" >> "$out/rows"
+              printf '%s\n' "$files" | while read -r f; do
+                install -D -m 0644 "$dir/$f" "$lic/third_party/$m/$f"
+              done
+            done < "$out/modules"
+
+            gomm=$(go version "${target.dir}/usr/bin/kata-monitor" | sed -E 's/^.*: go([0-9]+\.[0-9]+)(\..*)?$/\1/')
+            test "$gomm" = "1.26"
+            golic=/go/src/go-license
+            hash=$(cd "$golic" && printf 'LICENSE\nPATENTS\n' | xargs sha256sum | sha256sum | cut -d' ' -f1)
+            printf 'go\t%s\tLICENSE,PATENTS\t%s\n' "$gomm" "$hash" >> "$out/rows"
+            install -D -m 0644 "$golic/LICENSE" "$lic/third_party/go/LICENSE"
+            install -D -m 0644 "$golic/PATENTS" "$lic/third_party/go/PATENTS"
+
+            awk -F'\t' '$0 !~ /^#/ {print $1 "\t" $2 "\t" $4 "\t" $5}' "$tsv" | LC_ALL=C sort > "$out/expected"
+            LC_ALL=C sort "$out/rows" > "$out/actual"
+            if ! cmp "$out/expected" "$out/actual"; then
+              diff "$out/expected" "$out/actual" >&2 || true
+              exit 1
+            fi
+            if awk -F'\t' '$0 !~ /^#/ && $3 ~ /MPL-2\.0/ && $6 != ("https://proxy.golang.org/" $1 "/@v/" $2 ".zip")' "$inventory" | grep .; then
+              echo "MPL-2.0 rows must name where the source is available" >&2
+              exit 1
+            fi
+
+            {
+              echo Apache-2.0
+              awk -F'\t' '$0 !~ /^#/ {print $3}' "$tsv" | sed 's/ AND /\n/g'
+            } | LC_ALL=C sort -u > "$out/spdx-tsv"
+            printf '%s\n' "Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND MIT AND MPL-2.0" | sed 's/ AND /\n/g' | LC_ALL=C sort -u > "$out/spdx-declared"
+            cmp "$out/spdx-tsv" "$out/spdx-declared"
+
+            install -D -m 0644 ../../LICENSE "$lic/LICENSE"
+            grep -q 'Apache License' "$lic/LICENSE"
+            install -D -m 0644 "$tsv" "$lic/third-party-licenses.tsv"
+        - name: stage sbom and dev copies
+          runs: |
+            set -eux -o pipefail
+
+            sbom=/opt/docker/sbom/kata-containers-kata-monitor
+            test -s "$sbom/.spdx.kata-containers-kata-monitor.json"
+            install -d "${target.dir}/opt/docker/sbom" "${target.dir}/dev/opt/docker/sbom" "${target.dir}/dev/usr/share/licenses"
+            cp -a "$sbom" "${target.dir}/opt/docker/sbom/"
+            cp -a "$sbom" "${target.dir}/dev/opt/docker/sbom/"
+            cp -a "${target.dir}/usr/share/licenses/kata-containers-kata-monitor" "${target.dir}/dev/usr/share/licenses/"
+            test -s "${target.dir}/dev/usr/share/licenses/kata-containers-kata-monitor/third_party/go/LICENSE"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!kata-containers-kata-monitor-4-dev'
+                - '!kata-containers-kata-monitor-4-fips'
+                - '!kata-containers-kata-monitor-4-fips-dev'
+            conflicts:
+              - kata-containers-kata-monitor-4-dev
+              - kata-containers-kata-monitor-4-fips
+              - kata-containers-kata-monitor-4-fips-dev
+            description: Kata Containers monitor daemon that aggregates and exposes Prometheus metrics from Kata sandboxes
+            files:
+              - usr/bin/kata-monitor
+              - opt/docker/sbom/kata-containers-kata-monitor
+              - usr/share/licenses/kata-containers-kata-monitor
+            license: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND MIT AND MPL-2.0
+            name: kata-containers-kata-monitor-4
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!kata-containers-kata-monitor-4'
+                    - '!kata-containers-kata-monitor-4-fips'
+                    - '!kata-containers-kata-monitor-4-fips-dev'
+                conflicts:
+                  - kata-containers-kata-monitor-4
+                  - kata-containers-kata-monitor-4-fips
+                  - kata-containers-kata-monitor-4-fips-dev
+                files:
+                  - path: usr/bin/kata-monitor
+                    source: usr/bin/kata-monitor-dev
+                  - path: opt/docker/sbom/kata-containers-kata-monitor
+                    source: dev/opt/docker/sbom/kata-containers-kata-monitor
+                  - path: usr/share/licenses/kata-containers-kata-monitor
+                    source: dev/usr/share/licenses/kata-containers-kata-monitor
+                name: kata-containers-kata-monitor-4-dev
+            url: https://github.com/kata-containers/kata-containers
+            version: 4.4.0
+      paths:
+        - type: file
+          path: ${source.dir}/third-party-licenses.tsv
+          uid: 0
+          gid: 0
+          source: package/main/kata-containers-kata-monitor/third-party-licenses.tsv
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
