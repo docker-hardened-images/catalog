@@ -14,16 +14,16 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 
 Each tag names a version, an optional distribution, and an optional variant suffix:
 
-- Version: `0.66b2` (the OpenTelemetry Python distribution version), `0.66`, or `0` (Debian only).
+- Version: `0.67b1` (the OpenTelemetry Python distribution version), `0.67`, or `0` (Debian only).
 - Distribution: `-debian13` or `-alpine3.24`. Tags without a distribution suffix refer to Debian 13.
 - Variant: `-dev` for build-time variants, `-fips` for FIPS variants, or `-fips-dev` for both.
 
 Examples:
 
-- Debian 13 runtime: `0.66b2`, `0.66b2-debian13`, `0.66`, `0`
-- Alpine 3.24 runtime: `0.66b2-alpine3.24`, `0.66-alpine3.24`, `0-alpine3.24`
-- Build-time variants: `0.66b2-dev`, `0.66b2-alpine3.24-dev`
-- FIPS variants: `0.66b2-fips`, `0.66b2-fips-dev`, `0.66b2-alpine3.24-fips`
+- Debian 13 runtime: `0`, `0.67`, `0.67b1`, `0-debian13`, `0.67b1-debian13`
+- Alpine 3.24 runtime: `0-alpine3.24`, `0.67-alpine3.24`, `0.67b1-alpine3.24`
+- Build-time variants: `0-dev`, `0-alpine3.24-dev`
+- FIPS variants: `0-fips`, `0-fips-dev`, `0-alpine3.24-fips`
 
 ## Start an OpenTelemetry Python Autoinstrumentation image
 
@@ -72,7 +72,7 @@ spec:
   exporter:
     endpoint: http://otel-collector:4318
   python:
-    image: dhi.io/opentelemetry-autoinstrumentation-python:0.66b2
+    image: dhi.io/opentelemetry-autoinstrumentation-python:0
 ```
 
 Annotate the workload that you want instrumented:
@@ -127,7 +127,7 @@ use the `-dev` variant. Dev variants run as root and include a shell.
 ```yaml
 initContainers:
   - name: copy-python-autoinstrumentation
-    image: dhi.io/opentelemetry-autoinstrumentation-python:0.66b2-dev
+    image: dhi.io/opentelemetry-autoinstrumentation-python:0-dev
     command: ["sh", "-c", "cp -r /autoinstrumentation/. /otel-auto-instrumentation-python"]
     volumeMounts:
       - name: otel-auto-instrumentation-python

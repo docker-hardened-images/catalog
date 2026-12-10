@@ -1,7 +1,7 @@
 ## About the OpenTelemetry Python Autoinstrumentation
 
-OpenTelemetry Python Autoinstrumentation packages the OpenTelemetry Python auto-instrumentation distribution (0.66b2) in
-the layout that the OpenTelemetry Operator expects, so the Operator can copy it into a Python workload through an init
+OpenTelemetry Python Autoinstrumentation packages the OpenTelemetry Python auto-instrumentation distribution in the
+layout that the OpenTelemetry Operator expects, so the Operator can copy it into a Python workload through an init
 container. The image is published for Debian 13 and Alpine 3.24, with runtime, dev, FIPS, and FIPS dev variants, and it
 carries the same bundle tree as the upstream `otel/autoinstrumentation-python` image plus a Python 3.15 interpreter. The
 `-fips` variants add the OpenSSL FIPS provider to that interpreter, which does not change the cryptography of the
