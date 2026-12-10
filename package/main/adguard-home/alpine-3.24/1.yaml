@@ -1,0 +1,472 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-adguard-home
+variant: runtime
+tags:
+  - 1.0.2-alpine3.24
+  - 1.0.2-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-11-19"
+vars:
+  COMMIT_SHA: f22b1d1a1418189d6d2b07742f25df6fc3c4b32b
+  GO_RELEASE: 1.27.5
+  GOLANG_MAJOR_MINOR_VERSION: "1.27"
+  GOLANG_VERSION: 1.27.5-r1
+  NODEJS_VERSION: 24.23.0-r0
+  NPM_VERSION: 11.21.3-r2
+  PACKAGE_NAME: adguard-home-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.0"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.0.2
+  VERSION: 1.0.2
+  VERSION_PKG: github.com/AdguardTeam/AdGuardHome/internal/version
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: adguard-home-1
+      work-dir: /go/src/github.com/AdguardTeam/AdGuardHome
+      environment:
+        GOTOOLCHAIN: local
+      caches:
+        - path: /root/.cache/go-build
+        - path: /root/.npm
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - git
+          - jq
+          - mawk
+          - sed
+          - golang-1.27=1.27.5-r1
+          - golang-1.27-oci-config=1.27.5-r1
+          - nodejs-24=24.23.0-r0
+          - npm=11.21.3-r2
+        files:
+          - url: git+https://github.com/AdguardTeam/AdGuardHome.git#v1.0.2
+            checksum: f22b1d1a1418189d6d2b07742f25df6fc3c4b32b
+            path: /go/src/github.com/AdguardTeam/AdGuardHome
+            spdx:
+              name: adguard-home
+              version: 1.0.2
+              packages:
+                - name: adguard-home
+                  purl: pkg:golang/github.com/AdguardTeam/AdGuardHome@1.0.2
+                  license: GPL-3.0-only
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/sudodoki/toggle-selection/538dc4e9de40b8aee41f1e9066a4c5de3f4adc0a/LICENSE
+            checksum: sha256:771e50e27b24269923639e8e0cc650e7187ffeab5726f6a6f47d9ea83865089d
+            path: /go/src/npm-notices/toggle-selection-1.0.6/LICENSE
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: apply packaging patch
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/0001-packaging-disable-self-update.patch
+        - name: check packaging patch
+          runs: |
+            set -eux -o pipefail
+
+            grep -qF 'opts.disableUpdate = true' internal/home/home.go
+            grep -qF 'self-update is disabled in this build; update the package or image instead' internal/home/home.go
+
+            jq -r '.[].package' ${source.dir}/patch/npm-bumps.json > /tmp/npm-bumped.txt
+            test -s /tmp/npm-bumped.txt
+            while read -r name; do
+              printf '%s %s\n' "$name" "$(jq -r --arg p "node_modules/$name" '.packages[$p].version' client_v2/package-lock.json)"
+            done < /tmp/npm-bumped.txt > /tmp/npm-before.txt
+        - name: bump frontend npm dependencies
+          uses: npm/bump@v2
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/npm-bumps.json
+            lockfile-only: "true"
+            npm-root: /go/src/github.com/AdguardTeam/AdGuardHome/client_v2
+        - name: build frontend
+          work-dir: /go/src/github.com/AdguardTeam/AdGuardHome/client_v2
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            while read -r name; do
+              printf '%s %s\n' "$name" "$(jq -r --arg p "node_modules/$name" '.packages[$p].version' package-lock.json)"
+            done < /tmp/npm-bumped.txt > /tmp/npm-after.txt
+            jq -r '.[] | "\(.package) \(.version)"' ${source.dir}/patch/npm-bumps.json | diff - /tmp/npm-after.txt
+
+            npm ci --no-audit --no-fund
+
+            install -m 0644 ${source.dir}/patch/emitted-inventory.cjs emitted-inventory.cjs
+            BUILD_ENV=prod node emitted-inventory.cjs /tmp/frontend-inventory.txt /tmp/babel-helpers.txt
+
+            test -s ../build/static/index.html
+            test -s /tmp/frontend-inventory.txt
+            cut -f1 /tmp/frontend-inventory.txt > /tmp/frontend-packages.txt
+            jq -r '.[] | "\(.package)@\(.version)"' ${source.dir}/patch/npm-bumps.json > /tmp/npm-expected.txt
+            while read -r spec; do
+              grep -qxF "$spec" /tmp/frontend-packages.txt
+            done < /tmp/npm-expected.txt
+            if grep -E '^(js-yaml|argparse|seroval|seroval-plugins|valibot)@' /tmp/frontend-packages.txt; then
+              echo "a package treated as lockfile-only now ships in the bundle; see README.md" >&2
+              exit 1
+            fi
+            grep -qxE 'used|unused|unknown' /tmp/babel-helpers.txt
+            test -n "$(find ../build/static -name 'rubik-*.woff2')"
+        - name: stage frontend sbom tree
+          work-dir: /go/src/github.com/AdguardTeam/AdGuardHome/client_v2
+          runs: |
+            set -eux -o pipefail
+
+            cp /tmp/frontend-inventory.txt /tmp/frontend-sbom-inventory.txt
+            printf 'webpack@%s\tnode_modules/webpack\n' "$(jq -r '.version' node_modules/webpack/package.json)" >> /tmp/frontend-sbom-inventory.txt
+            if ! grep -qx unused /tmp/babel-helpers.txt; then
+              printf '@babel/helpers@%s\tnode_modules/@babel/helpers\n' "$(jq -r '.version' node_modules/@babel/helpers/package.json)" >> /tmp/frontend-sbom-inventory.txt
+            fi
+
+            install -d /tmp/frontend-sbom/node_modules
+            while IFS="$(printf '\t')" read -r spec dir; do
+              name=$(jq -r '.name' "$dir/package.json")
+              test "$spec" = "$name@$(jq -r '.version' "$dir/package.json")"
+              install -d "/tmp/frontend-sbom/node_modules/$name"
+              install -m 0644 "$dir/package.json" "/tmp/frontend-sbom/node_modules/$name/package.json"
+              find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) \
+                -exec install -m 0644 {} "/tmp/frontend-sbom/node_modules/$name/" \;
+            done < /tmp/frontend-sbom-inventory.txt
+
+            test "$(find /tmp/frontend-sbom/node_modules -name package.json | wc -l)" -eq "$(wc -l < /tmp/frontend-sbom-inventory.txt)"
+        - name: frontend sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: javascript-package-cataloger
+            prefix: adguard-home-frontend
+            source: /tmp/frontend-sbom
+        - name: stage frontend sbom
+          runs: |
+            set -eux -o pipefail
+
+            sbom=/opt/docker/sbom/adguard-home-frontend/.spdx.adguard-home-frontend.json
+            test -s "$sbom"
+            jq -r '.packages[] | select(any(.externalRefs[]?; (.referenceLocator // "") | startswith("pkg:npm/"))) | "\(.name)@\(.versionInfo)"' "$sbom" | sort -u > /tmp/frontend-sbom-packages.txt
+            cut -f1 /tmp/frontend-sbom-inventory.txt | sort -u | diff - /tmp/frontend-sbom-packages.txt
+
+            install -d "${target.dir}/opt/docker/sbom" "${target.dir}/opt/docker/sbom-dev"
+            cp -a /opt/docker/sbom/adguard-home-frontend "${target.dir}/opt/docker/sbom/"
+            cp -a /opt/docker/sbom/adguard-home-frontend "${target.dir}/opt/docker/sbom-dev/"
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps: []
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go test -short -count=1 ./internal/version/... ./internal/configmigrate/... ./internal/filtering/rulelist/...
+        - name: stamp module version
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/AdguardTeam/AdGuardHome
+            install -d /go/src/dhi-adguard-home-build
+            cd /go/src/dhi-adguard-home-build
+            go mod init dhi.build.adguardhome
+            go mod edit -go="$(awk '$1 == "go" { print $2 }' "$src/go.mod")"
+            go mod edit -require=github.com/AdguardTeam/AdGuardHome@v1.0.2
+            go mod edit -replace=github.com/AdguardTeam/AdGuardHome="$src"
+            awk '$1 == "godebug" && NF == 2 { print $2 }' "$src/go.mod" > /tmp/godebug.txt
+            grep -qx 'multipathtcp=0' /tmp/godebug.txt
+            while read -r setting; do
+              go mod edit -godebug="$setting"
+            done < /tmp/godebug.txt
+            cp "$src/go.sum" go.sum
+
+            git -C "$src" log -1 --format=%ct > /tmp/committime.txt
+            grep -qxE '[0-9]+' /tmp/committime.txt
+        - name: build
+          uses: go/build@v1
+          work-dir: /go/src/dhi-adguard-home-build
+          with:
+            extra-env: GOPROXY=off GOSUMDB=off GOFLAGS=-mod=mod
+            ldflags:
+              - -s -w
+              - -X github.com/AdguardTeam/AdGuardHome/internal/version.version=v1.0.2
+              - -X github.com/AdguardTeam/AdGuardHome/internal/version.channel=release
+              - -X github.com/AdguardTeam/AdGuardHome/internal/version.committime=$(cat /tmp/committime.txt)
+            output: ${target.dir}/opt/adguardhome/AdGuardHome
+            packages: github.com/AdguardTeam/AdGuardHome
+        - name: build dev
+          uses: go/build@v1
+          work-dir: /go/src/dhi-adguard-home-build
+          with:
+            extra-env: GOPROXY=off GOSUMDB=off GOFLAGS=-mod=mod
+            ldflags:
+              - -X github.com/AdguardTeam/AdGuardHome/internal/version.version=v1.0.2
+              - -X github.com/AdguardTeam/AdGuardHome/internal/version.channel=release
+              - -X github.com/AdguardTeam/AdGuardHome/internal/version.committime=$(cat /tmp/committime.txt)
+            output: ${target.dir}/opt/adguardhome/AdGuardHome-dev
+            packages: github.com/AdguardTeam/AdGuardHome
+            strip: false
+        - name: verify build info
+          work-dir: /go/src/dhi-adguard-home-build
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/opt/adguardhome/AdGuardHome
+            devbin=${target.dir}/opt/adguardhome/AdGuardHome-dev
+            test -x "$runtime"
+            test -x "$devbin"
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+
+            for info in /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt; do
+              awk -F '\t' '$2 == "mod" && $3 == "github.com/AdguardTeam/AdGuardHome" && $4 == "v1.0.2" { found = 1 } END { exit !found }' "$info"
+              grep -qF 'CGO_ENABLED=0' "$info"
+              grep -qE 'DefaultGODEBUG=.*multipathtcp=0' "$info"
+              grep -qF -- '-X github.com/AdguardTeam/AdGuardHome/internal/version.version=v1.0.2' "$info"
+              if grep -E 'GOFIPS140=|fips140=on' "$info"; then
+                echo "the build must not enable FIPS 140-3 mode" >&2
+                exit 1
+              fi
+            done
+            grep -qF -- '-trimpath=true' /tmp/runtime-buildinfo.txt
+            grep -E -- '-ldflags=' /tmp/runtime-buildinfo.txt | grep -qE -- '(^|[ "=])-s( |$)'
+            grep -E -- '-ldflags=' /tmp/runtime-buildinfo.txt | grep -qE -- '(^|[ "=])-w( |$)'
+            "$runtime" --version | grep -qxF 'AdGuard Home, version v1.0.2'
+            "$devbin" --version | grep -qxF 'AdGuard Home, version v1.0.2'
+            if go tool nm "$runtime" > /dev/null 2>&1; then
+              echo "the runtime build must be stripped like upstream's release" >&2
+              exit 1
+            fi
+            if grep -E -- '-ldflags=.*-(s|w)( |$)' /tmp/dev-buildinfo.txt; then
+              echo "the -dev build must keep its symbols and DWARF" >&2
+              exit 1
+            fi
+            go tool nm "$devbin" > /dev/null
+
+            binmods() {
+              go version -m "$1" | awk '
+                $1 == "dep" { n++; path[n] = $2; ver[n] = $3; next }
+                $1 == "=>" && n > 0 {
+                  if ($2 != path[n]) { print "path-changing replace: " path[n] " => " $2 > "/dev/stderr"; bad = 1 }
+                  ver[n] = $3
+                  next
+                }
+                END { for (i = 1; i <= n; i++) print path[i], ver[i]; exit bad }
+              ' | sort -u
+            }
+            binmods "$runtime" > /tmp/bin-mods.txt
+            binmods "$devbin" > /tmp/dev-mods.txt
+            test -s /tmp/bin-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dev-mods.txt
+
+            GOPROXY=off GOFLAGS=-mod=mod go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}}{{end}}{{end}}' github.com/AdguardTeam/AdGuardHome \
+              | awk 'NF && $1 != "github.com/AdguardTeam/AdGuardHome"' | sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+        - name: stage notices and docs
+          work-dir: /go/src/dhi-adguard-home-build
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/AdguardTeam/AdGuardHome
+            web=$src/client_v2
+            notices=/tmp/THIRD_PARTY_NOTICES.txt
+
+            section() {
+              printf '\n================================================================================\n'
+              printf '%s\n' "$1"
+              printf '================================================================================\n'
+            }
+            emit_dir() {
+              find "$2" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) \
+                | LC_ALL=C sort > /tmp/notice-files.txt
+              if [ ! -s /tmp/notice-files.txt ]; then
+                echo "no license text for $1 in $2" >&2
+                exit 1
+              fi
+              section "$1"
+              while read -r f; do
+                printf '\n--- %s ---\n\n' "$(basename "$f")"
+                cat "$f"
+              done < /tmp/notice-files.txt
+            }
+
+            test "$(go env GOVERSION)" = "go1.27.5"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+            test -s /go/src/go-license/PATENTS
+            test "$(sha256sum "$web/node_modules/toggle-selection/index.js" | cut -d' ' -f1)" = d1a1caf366f8ae5ed3cf4a87c42c46e73bb5536acbcbc5ca479c180d4d3e7756
+
+            {
+              printf 'Third-party notices for AdGuard Home v%s (/opt/adguardhome/AdGuardHome).\n' "1.0.2"
+              printf 'Each section reproduces the license and notice files of one component compiled\n'
+              printf 'or bundled into the binary: the Go standard library, every Go module in its\n'
+              printf 'build info, every npm package whose code reaches the embedded web interface,\n'
+              printf 'and the fonts that interface ships. AdGuard Home itself is licensed under\n'
+              printf 'GPL-3.0-only; see LICENSE.txt next to this file.\n'
+
+              section "Go standard library and runtime go1.27.5"
+              printf '\nIncludes the IANA Time Zone Database (embedded through time/tzdata), which is in the public domain.\n'
+              printf '\n--- LICENSE ---\n\n'
+              cat /go/src/go-license/LICENSE
+              printf '\n--- PATENTS ---\n\n'
+              cat /go/src/go-license/PATENTS
+
+              while read -r path version; do
+                dir=$(GOPROXY=off GOFLAGS=-mod=mod go mod download -json "$path@$version" | jq -r '.Dir')
+                test -d "$dir"
+                emit_dir "$path@$version" "$dir"
+              done < /tmp/bin-mods.txt
+
+              while IFS="$(printf '\t')" read -r spec dir; do
+                if [ "$spec" = toggle-selection@1.0.6 ]; then
+                  emit_dir "$spec" /go/src/npm-notices/toggle-selection-1.0.6
+                else
+                  emit_dir "$spec" "$web/$dir"
+                fi
+              done < /tmp/frontend-sbom-inventory.txt
+
+              section "Rubik fonts (rubik-*.woff2 in the embedded web interface)"
+              printf '\n'
+              cat ${source.dir}/patch/OFL-1.1.txt
+            } > "$notices"
+
+            printf '%s\n' "${SOURCE_DATE_EPOCH}" | grep -qxE '[0-9]+'
+            date=$(date -ud "@${SOURCE_DATE_EPOCH}" +%Y-%m-%d)
+            {
+              printf '# Modifications\n\n'
+              printf 'This build of AdGuard Home was modified by Docker Hardened Images on %s.\n\n' "$date"
+              printf 'It is built from https://github.com/AdguardTeam/AdGuardHome at tag v%s\n' "1.0.2"
+              printf '(commit %s) with these changes:\n\n' "f22b1d1a1418189d6d2b07742f25df6fc3c4b32b"
+              printf -- '- `patches/0001-packaging-disable-self-update.patch` (next to this file) turns off\n'
+              printf '  application self-update: every run behaves as if `--no-check-update` were given,\n'
+              printf '  and `--update` exits with an error instead of replacing the binary.\n'
+              printf -- '- `client_v2/package-lock.json` resolves these npm packages to newer versions inside\n'
+              printf '  the ranges `client_v2/package.json` already allows:\n'
+              paste -d' ' /tmp/npm-before.txt /tmp/npm-after.txt | awk '{ printf "  - %s %s -> %s\n", $1, $2, $4 }'
+              printf '\nCorresponding Source: the upstream tag above, the patch next to this file, and the\n'
+              printf 'build definition (including the npm version changes and the build steps) at\n'
+              printf 'https://github.com/docker-hardened-images/definitions-external/tree/main/package/main/adguard-home.\n'
+            } > /tmp/MODIFICATIONS.md
+
+            for name in adguard-home-1 adguard-home-1-dev; do
+              lic=${target.dir}/usr/share/licenses/$name
+              doc=${target.dir}/usr/share/doc/$name
+              install -d "$lic/patches" "$doc"
+              install -m 0644 "$src/LICENSE.txt" "$lic/LICENSE.txt"
+              install -m 0644 "$notices" "$lic/THIRD_PARTY_NOTICES.txt"
+              install -m 0644 /tmp/MODIFICATIONS.md "$lic/MODIFICATIONS.md"
+              install -m 0644 ${source.dir}/patch/0001-packaging-disable-self-update.patch "$lic/patches/0001-packaging-disable-self-update.patch"
+              install -m 0644 "$src/README.md" "$doc/README.md"
+              install -m 0644 "$src/CHANGELOG.md" "$doc/CHANGELOG.md"
+            done
+
+            grep -q 'GNU GENERAL PUBLIC LICENSE' "$src/LICENSE.txt"
+            grep -qF 'Copyright (c) 2017 sudodoki' "$notices"
+            grep -qF 'Copyright 2015 The Rubik Project Authors' "$notices"
+            grep -qF 'SIL OPEN FONT LICENSE Version 1.1' "$notices"
+            test "$(grep -c '^- ' /tmp/MODIFICATIONS.md)" -eq 2
+            test "$(grep -c '^  - ' /tmp/MODIFICATIONS.md)" -eq "$(wc -l < /tmp/npm-bumped.txt)"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!adguard-home-1-dev'
+              replaces:
+                - adguard-home-1-dev
+            commit: f22b1d1a1418189d6d2b07742f25df6fc3c4b32b
+            deb:
+              conflicts:
+                - adguard-home-1-dev
+              replaces:
+                - adguard-home-1-dev
+            depends:
+              - ca-certificates-bundle
+            description: AdGuard Home, a network-wide DNS server that blocks ads and trackers, with a web interface
+            files:
+              - opt/adguardhome/AdGuardHome
+              - usr/share/licenses/adguard-home-1
+              - usr/share/doc/adguard-home-1
+              - opt/docker/sbom/adguard-home-frontend
+            license: GPL-3.0-only
+            name: adguard-home-1
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!adguard-home-1'
+                  replaces:
+                    - adguard-home-1
+                deb:
+                  conflicts:
+                    - adguard-home-1
+                  replaces:
+                    - adguard-home-1
+                depends:
+                  - ca-certificates-bundle
+                description: AdGuard Home debug build with symbols and DWARF
+                files:
+                  - path: opt/adguardhome/AdGuardHome
+                    source: opt/adguardhome/AdGuardHome-dev
+                  - usr/share/licenses/adguard-home-1-dev
+                  - usr/share/doc/adguard-home-1-dev
+                  - path: opt/docker/sbom/adguard-home-frontend
+                    source: opt/docker/sbom-dev/adguard-home-frontend
+                name: adguard-home-1-dev
+            url: https://github.com/AdguardTeam/AdGuardHome
+            version: 1.0.2
+      paths:
+        - type: file
+          path: ${source.dir}/patch/0001-packaging-disable-self-update.patch
+          uid: 0
+          gid: 0
+          source: package/main/adguard-home/patch/0001-packaging-disable-self-update.patch
+        - type: file
+          path: ${source.dir}/patch/npm-bumps.json
+          uid: 0
+          gid: 0
+          source: package/main/adguard-home/patch/npm-bumps.json
+        - type: file
+          path: ${source.dir}/patch/emitted-inventory.cjs
+          uid: 0
+          gid: 0
+          source: package/main/adguard-home/patch/emitted-inventory.cjs
+        - type: file
+          path: ${source.dir}/patch/OFL-1.1.txt
+          uid: 0
+          gid: 0
+          source: package/main/adguard-home/patch/OFL-1.1.txt
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
