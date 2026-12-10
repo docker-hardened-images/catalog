@@ -71,6 +71,37 @@ contents:
                   raw: '{{ .Values.tag | default .Values.global.tag }}{{with (.Values.variant | default .Values.global.variant)}}-{{.}}{{end}}'
                   replaceWith: '{{ $dhiTag := .Values.tag | default .Values.global.tag }}{{ $dhiVariant := .Values.variant | default .Values.global.variant }}{{ $dhiTag }}{{ if and $dhiVariant (not (contains "@" (toString $dhiTag))) }}-{{ $dhiVariant }}{{ end }}'
             registry: dhi.io
+        - name: move image namespace to hub
+          runs: |
+            set -eu
+            exprs='._internal_defaults_do_not_set.image'
+            ns=
+            first=true
+            for expr in $exprs; do
+              img=$(yq "$expr" values.yaml)
+              case "$img" in
+                */*) img_ns=${img%/*} ;;
+                *) img_ns= ;;
+              esac
+              if $first; then
+                ns=$img_ns
+                first=false
+              elif [ "$img_ns" != "$ns" ]; then
+                echo "image repositories must share one namespace: $expr is $img, expected namespace '$ns'" >&2
+                exit 1
+              fi
+            done
+            if [ -n "$ns" ]; then
+              hub=$(yq '._internal_defaults_do_not_set.global.hub' values.yaml)
+              case "$hub" in
+                ""|null) echo "cannot move namespace $ns: ._internal_defaults_do_not_set.global.hub is empty" >&2; exit 1 ;;
+              esac
+              HUB="$hub/$ns" yq -i '._internal_defaults_do_not_set.global.hub = strenv(HUB)' values.yaml
+              for expr in $exprs; do
+                img=$(yq "$expr" values.yaml)
+                NAME=${img##*/} yq -i "$expr = strenv(NAME)" values.yaml
+              done
+            fi
         - name: verify image repository has no slash
           runs: |
             set -eu

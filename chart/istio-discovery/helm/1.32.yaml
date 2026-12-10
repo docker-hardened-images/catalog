@@ -82,6 +82,37 @@ contents:
                   raw: '{{- with (.Values.global.proxy.variant | default .Values.global.variant) }}'
                   replaceWith: '{{- with (and (not (contains "@" (toString .Values.global.tag))) (.Values.global.proxy.variant | default .Values.global.variant)) }}'
             registry: dhi.io
+        - name: move image namespace to hub
+          runs: |
+            set -eu
+            exprs='.image .global.proxy.image .global.proxy_init.image'
+            ns=
+            first=true
+            for expr in $exprs; do
+              img=$(yq "$expr" values.yaml)
+              case "$img" in
+                */*) img_ns=${img%/*} ;;
+                *) img_ns= ;;
+              esac
+              if $first; then
+                ns=$img_ns
+                first=false
+              elif [ "$img_ns" != "$ns" ]; then
+                echo "image repositories must share one namespace: $expr is $img, expected namespace '$ns'" >&2
+                exit 1
+              fi
+            done
+            if [ -n "$ns" ]; then
+              hub=$(yq '.global.hub' values.yaml)
+              case "$hub" in
+                ""|null) echo "cannot move namespace $ns: .global.hub is empty" >&2; exit 1 ;;
+              esac
+              HUB="$hub/$ns" yq -i '.global.hub = strenv(HUB)' values.yaml
+              for expr in $exprs; do
+                img=$(yq "$expr" values.yaml)
+                NAME=${img##*/} yq -i "$expr = strenv(NAME)" values.yaml
+              done
+            fi
         - name: verify image repositories have no slash
           runs: |
             set -eu
