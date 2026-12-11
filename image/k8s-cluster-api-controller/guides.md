@@ -37,6 +37,11 @@ Outside a cluster, the manager prints its usage or exits with an error (it canno
 
 ### Deploy Cluster API in Kubernetes
 
+The `:1` tag now tracks Cluster API 1.15, which supports Kubernetes 1.33 only for workload clusters. If your management
+cluster still runs Kubernetes 1.33, pin the core controller image to `dhi.io/k8s-cluster-api-controller:1.14` until you
+upgrade the management cluster. See the
+[upstream compatibility matrix](https://github.com/kubernetes-sigs/cluster-api/blob/v1.15.0/docs/book/src/reference/versions.md#supported-versions-matrix-by-provider-or-component).
+
 The recommended installation method is `clusterctl`, which installs the core provider together with your chosen
 bootstrap, control-plane, and infrastructure providers. To use this hardened image for the core provider, configure an
 [image override](https://cluster-api.sigs.k8s.io/clusterctl/configuration#image-overrides) in
