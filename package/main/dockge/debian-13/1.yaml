@@ -1,0 +1,514 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-dockge
+variant: runtime
+tags:
+  - 1.5.0
+  - 1.5.0-r0
+  - 1.5.0-debian13
+  - 1.5.0-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2023-11-11"
+vars:
+  COMMIT_SHA: bac498f97ffc33f7ffb2380bd68493de0719f4dd
+  DHI_TEST_DEB_EXPECTED_FILES: /usr/lib/dockge-1/backend/index.ts /usr/lib/dockge-1/frontend-dist/index.html /usr/lib/dockge-1/node_modules/.bin/tsx /usr/lib/dockge-1/node_modules/tsx/dist/cli.mjs /usr/lib/dockge-1/node_modules/@louislam/sqlite3/lib/binding /usr/lib/dockge-1/package.json /usr/lib/dockge-1/tsconfig.json /usr/lib/dockge-1/extra/reset-password.ts /opt/docker/sbom/dockge-1/.spdx.dockge-1.json
+  ESBUILD_COMMIT_SHA: 609683d892977362a0f99026cb74b96263d728a9
+  ESBUILD_VERSION: 0.28.2
+  GOLANG_VERSION: 1.26.12-1
+  JETBRAINS_MONO_VERSION: 5.2.5
+  NODEJS_VERSION: 22.23.5-1
+  NPM_VERSION: 11.21.3-3
+  PACKAGE_NAME: dockge-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.5"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.5.0
+  VERSION: 1.5.0
+  VUE_ROUTER_VERSION: 4.5.0
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: dockge-1
+      work-dir: ${source.dir}/dockge
+      shell: /bin/bash
+      environment:
+        GOTOOLCHAIN: local
+        PYTHON: /usr/bin/python3.13
+        npm_config_build_from_source: "true"
+        npm_config_nodedir: /usr
+        npm_config_sqlite: /usr
+      caches:
+        - path: /root/.npm
+      contents:
+        packages:
+          - bash
+          - binutils
+          - ca-certificates
+          - coreutils
+          - findutils
+          - g++
+          - git
+          - golang-1.26=1.26.12-1
+          - golang-1.26-oci-config=1.26.12-1
+          - grep
+          - libc6
+          - libsqlite3-dev
+          - libstdc++6
+          - make
+          - nodejs-22=22.23.5-1
+          - nodejs-22-dev=22.23.5-1
+          - npm=11.21.3-3
+          - pkgconf
+          - python-3.13
+          - sed
+        files:
+          - url: git+https://github.com/louislam/dockge.git#1.5.0
+            checksum: bac498f97ffc33f7ffb2380bd68493de0719f4dd
+            path: ${source.dir}/dockge
+            spdx:
+              name: dockge
+              version: 1.5.0
+              packages:
+                - name: dockge
+                  purl: pkg:dhi/dockge@1.5.0
+                  license: MIT
+            uid: 0
+            gid: 0
+          - url: git+https://github.com/evanw/esbuild.git#v0.28.2
+            checksum: 609683d892977362a0f99026cb74b96263d728a9
+            path: ${source.dir}/esbuild
+            spdx:
+              name: esbuild
+              version: 0.28.2
+              packages:
+                - name: esbuild
+                  purl: pkg:golang/github.com/evanw/esbuild@0.28.2
+                  license: MIT
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: assert node headers
+          runs: |
+            set -eux -o pipefail
+
+            test -f /usr/include/node/node_api.h
+            test -x /usr/bin/python3.13
+        - name: apply update-check patch
+          uses: patch@v1
+          work-dir: ${source.dir}/dockge
+          with:
+            options: -p1 --batch --forward
+            patches:
+              - ${source.dir}/patches/disable-update-check.patch
+        - name: apply vue-i18n $t patch
+          uses: patch@v1
+          work-dir: ${source.dir}/dockge
+          with:
+            options: -p1 --batch --forward
+            patches:
+              - ${source.dir}/patches/vue-i18n-tc-to-t.patch
+        - name: bump npm dependencies
+          uses: npm/bump@v2
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/npm-bump.json
+            npm-root: ${source.dir}/dockge
+            omit-dev: false
+        - name: install dependencies
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            npm ci --no-audit --no-fund
+        - name: build frontend
+          runs: |
+            set -eux -o pipefail
+
+            cat > frontend/vite.inventory.config.ts << 'WRAPPER'
+            import { mergeConfig, type Plugin } from "vite";
+            import { writeFileSync } from "fs";
+            import base from "./vite.config";
+
+            const recordModules: Plugin = {
+                name: "dhi-bundle-inventory",
+                generateBundle() {
+                    const modules = [...this.getModuleIds()].map((id) => ({
+                        id,
+                        included: this.getModuleInfo(id)?.isIncluded ?? null,
+                    }));
+                    writeFileSync(process.env.DHI_BUNDLE_INVENTORY as string, JSON.stringify(modules));
+                },
+            };
+
+            export default mergeConfig(base, { plugins: [recordModules] });
+            WRAPPER
+            DHI_BUNDLE_INVENTORY=/tmp/dockge-bundle-modules.json npm run build:frontend -- --config frontend/vite.inventory.config.ts
+            rm frontend/vite.inventory.config.ts
+            test -s /tmp/dockge-bundle-modules.json
+            test -f frontend-dist/index.html
+        - name: inventory frontend bundled libraries
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p "/opt/docker/sbom/dockge-1-frontend"
+            DOCKGE_VERSION="1.5.0" VUE_ROUTER_VERSION="4.5.0" JETBRAINS_MONO_VERSION="5.2.5" SBOM_OUT="/opt/docker/sbom/dockge-1-frontend/.spdx.dockge-1-frontend.json" node - << 'EOF'
+            const fs = require("fs");
+            const path = require("path");
+            const modules = JSON.parse(fs.readFileSync("/tmp/dockge-bundle-modules.json", "utf8"));
+            const marker = "/node_modules/";
+            const dirs = new Set();
+            for (const m of modules) {
+              if (m.included === false) {
+                continue;
+              }
+              const clean = m.id.replace(/^\0/, "").split("?")[0];
+              const at = clean.lastIndexOf(marker);
+              if (at < 0) {
+                continue;
+              }
+              const rest = clean.slice(at + marker.length).split("/");
+              const name = rest[0].startsWith("@") ? rest[0] + "/" + rest[1] : rest[0];
+              dirs.add(clean.slice(0, at + marker.length) + name);
+            }
+            if (dirs.size === 0) {
+              throw new Error("the bundle graph has no node_modules modules");
+            }
+            const libs = new Map();
+            for (const dir of dirs) {
+              const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+              if (!pkg.name || !pkg.version) {
+                throw new Error("no name and version in " + dir);
+              }
+              libs.set(pkg.name + "@" + pkg.version, pkg);
+            }
+            // vue-i18n's standalone browser build is the entry the bundle uses, and its only external is vue
+            // (rollup.config.mjs in the vue-i18n release). So @intlify/core-base, @intlify/message-compiler,
+            // @intlify/shared and @intlify/vue-i18n-core are inlined in that file, and the graph shows only
+            // vue-i18n. The four ship in lockstep with vue-i18n, so each is recorded at the vue-i18n release.
+            // The first three are installed next to vue-i18n and their versions are asserted. vue-i18n-core is
+            // not installed (vue-i18n does not depend on it), so the release version is the only source for it.
+            const vueDir = [...dirs].find((d) => d.endsWith("/node_modules/vue-i18n"));
+            if (!vueDir) {
+              throw new Error("vue-i18n is not in the bundle graph");
+            }
+            const release = JSON.parse(fs.readFileSync(path.join(vueDir, "package.json"), "utf8")).version;
+            for (const name of ["@intlify/core-base", "@intlify/message-compiler", "@intlify/shared"]) {
+              const file = [path.join(path.dirname(vueDir), name, "package.json"), path.join(vueDir, "node_modules", name, "package.json")].find((f) => fs.existsSync(f));
+              if (!file) {
+                throw new Error(name + " is not installed next to vue-i18n");
+              }
+              const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+              if (pkg.version !== release) {
+                throw new Error(name + " is " + pkg.version + ", vue-i18n is " + release);
+              }
+              libs.set(name + "@" + release, pkg);
+            }
+            libs.set("@intlify/vue-i18n-core@" + release, { name: "@intlify/vue-i18n-core", version: release });
+            for (const [name, want] of [["vue-router", process.env.VUE_ROUTER_VERSION], ["@fontsource/jetbrains-mono", process.env.JETBRAINS_MONO_VERSION]]) {
+              const found = [...libs.values()].filter((p) => p.name === name).map((p) => p.version);
+              if (found.length !== 1 || found[0] !== want) {
+                throw new Error(name + " is " + found.join(",") + " in the bundle graph, the build input is " + want);
+              }
+            }
+            const packages = [...libs.keys()].sort().map((key, i) => {
+              const pkg = libs.get(key);
+              return {
+                name: pkg.name,
+                SPDXID: "SPDXRef-dockge-frontend-" + (i + 1),
+                versionInfo: pkg.version,
+                downloadLocation: "NOASSERTION",
+                filesAnalyzed: false,
+                licenseConcluded: "NOASSERTION",
+                licenseDeclared: "NOASSERTION",
+                externalRefs: [
+                  {
+                    referenceCategory: "PACKAGE-MANAGER",
+                    referenceType: "purl",
+                    referenceLocator: "pkg:npm/" + pkg.name.replace(/^@/, "%40") + "@" + pkg.version,
+                  },
+                ],
+              };
+            });
+            const version = process.env.DOCKGE_VERSION;
+            const doc = {
+              spdxVersion: "SPDX-2.3",
+              dataLicense: "CC0-1.0",
+              SPDXID: "SPDXRef-DOCUMENT",
+              name: "SPDX document for dockge-frontend " + version,
+              documentNamespace: "https://dhi.io/spdx/dockge-frontend-" + version,
+              creationInfo: {
+                creators: ["Organization: Docker, Inc.", "Tool: dhi/build"],
+                created: "1970-01-01T00:00:00Z",
+              },
+              packages,
+            };
+            fs.writeFileSync(process.env.SBOM_OUT, JSON.stringify(doc, null, 2) + "\n");
+            console.log(packages.length + " libraries bundled into frontend-dist");
+            EOF
+            test -s "/opt/docker/sbom/dockge-1-frontend/.spdx.dockge-1-frontend.json"
+        - name: update go dependencies for esbuild
+          uses: go/bump@v3
+          work-dir: ${source.dir}/esbuild
+          with:
+            deps:
+              - golang.org/x/sys@v0.44.0
+            download: true
+        - uses: go/hermetic@v1
+          work-dir: ${source.dir}/esbuild
+        - name: prepare the esbuild output directory
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p ${source.dir}/esbuild-bin
+        - name: build esbuild from pinned source
+          uses: go/build@v1
+          work-dir: ${source.dir}/esbuild
+          with:
+            fips: false
+            ldflags:
+              - -s -w
+            output: ${source.dir}/esbuild-bin/esbuild
+            packages: ./cmd/esbuild
+        - name: install the rebuilt esbuild into the npm platform package
+          runs: |
+            set -eux -o pipefail
+
+            test "$(${source.dir}/esbuild-bin/esbuild --version)" = "0.28.2"
+            cd ${source.dir}/dockge
+            test "$(node -p "require('./node_modules/esbuild/package.json').version")" = "0.28.2"
+            pkg="$(node -p "require('path').dirname(require.resolve('@esbuild/linux-' + process.arch + '/package.json'))")"
+            install -m 0755 ${source.dir}/esbuild-bin/esbuild "$pkg/bin/esbuild"
+            test "$("$pkg/bin/esbuild" --version)" = "0.28.2"
+            install -m 0755 ${source.dir}/esbuild-bin/esbuild node_modules/esbuild/bin/esbuild
+            test "$(node_modules/esbuild/bin/esbuild --version)" = "0.28.2"
+            rebuilt="$(sha256sum ${source.dir}/esbuild-bin/esbuild | cut -d' ' -f1)"
+            test "$(sha256sum "$pkg/bin/esbuild" | cut -d' ' -f1)" = "$rebuilt"
+            test "$(sha256sum node_modules/esbuild/bin/esbuild | cut -d' ' -f1)" = "$rebuilt"
+            go version -m node_modules/esbuild/bin/esbuild | grep -qE '^[[:space:]]+dep[[:space:]]+golang\.org/x/sys[[:space:]]+v0\.44\.0[[:space:]]'
+        - name: build node-pty from source
+          runs: |
+            set -eux -o pipefail
+
+            node -e "if (require('./node_modules/node-gyp/package.json').version !== '11.5.0') throw new Error('node-gyp is not the locked 11.5.0')"
+            cd node_modules/@homebridge/node-pty-prebuilt-multiarch
+            node ../../node-gyp/bin/node-gyp.js rebuild
+            test -f build/Release/pty.node
+        - name: prune to production dependencies
+          runs: |
+            set -eux -o pipefail
+
+            npm prune --omit=dev
+
+            test -d node_modules/@homebridge/node-pty-prebuilt-multiarch/prebuilds
+            rm -r node_modules/@homebridge/node-pty-prebuilt-multiarch/prebuilds
+            test ! -e node_modules/@homebridge/node-pty-prebuilt-multiarch/prebuilds
+
+            rm node_modules/@louislam/sqlite3/deps/sqlite-autoconf-3410100.tar.gz
+
+            test "$(find node_modules -type d -name obj.target | wc -l)" -gt 0
+            find node_modules -depth -type d \( -name obj.target -o -name .deps \) -exec rm -rf {} +
+            find node_modules -path '*/build/*' -type f \
+              \( -name '*.o' -o -name '*.d' -o -name 'Makefile' -o -name '*.mk' \
+              -o -name 'binding.Makefile' -o -name 'config.gypi' \) -delete
+            test -n "$(find node_modules/@louislam/sqlite3/lib/binding -name node_sqlite3.node -path '*napi-v6-linux*' -print -quit)"
+            find node_modules -depth -type d -name 'build-tmp-napi-*' -exec rm -rf {} +
+
+            rm extra/healthcheck.go
+            test ! -e extra/healthcheck.go
+        - name: assert the update-check and vue-i18n patches applied
+          runs: |
+            set -eux -o pipefail
+
+            grep -q 'checkUpdate") !== true' backend/check-version.ts
+            grep -q 'this.settings.checkUpdate = false;' frontend/src/pages/Settings.vue
+            rc=0
+            grep -rq '\$tc(' frontend/src || rc=$?
+            test "$rc" -eq 1
+        - name: assert native addons link the HSP libraries
+          runs: |
+            set -eux -o pipefail
+
+            sqlite_node="$(find node_modules/@louislam/sqlite3 -name node_sqlite3.node -path '*napi-v6-linux*' -print -quit)"
+            test -n "$sqlite_node"
+            readelf -d "$sqlite_node" > /tmp/sqlite-dynamic.txt
+            grep -q 'NEEDED.*libsqlite3\.so\.0' /tmp/sqlite-dynamic.txt
+            test -f node_modules/@homebridge/node-pty-prebuilt-multiarch/build/Release/pty.node
+            node -e "require('@louislam/sqlite3'); require('@homebridge/node-pty-prebuilt-multiarch')"
+        - name: assert glob 14 for redbean-node and cacache
+          runs: |
+            set -eux -o pipefail
+
+            cd ${source.dir}/dockge
+            node -e "
+              const path = require('path');
+              const check = (from) => {
+                const dir = path.dirname(require.resolve(from + '/package.json'));
+                const v = require(require.resolve('glob/package.json', { paths: [dir] })).version;
+                if (v !== '14.0.6') throw new Error(from + ' resolves glob ' + v);
+                return v;
+              };
+              console.log('redbean-node glob', check('redbean-node'));
+              console.log('cacache glob', check('cacache'));
+            "
+            node -e "
+              const fs = require('fs');
+              const cacache = require('cacache');
+              (async () => {
+                const dir = fs.mkdtempSync('/tmp/cacache-smoke-');
+                await cacache.put(dir, 'smoke', Buffer.from('ok'));
+                const r = await cacache.verify(dir);
+                if (r.verifiedContent !== 1 || r.badContentCount !== 0) throw new Error(JSON.stringify(r));
+                if ((await cacache.get(dir, 'smoke')).data.toString() !== 'ok') throw new Error('get');
+                await cacache.rm.all(dir);
+              })().catch((e) => { console.error(e); process.exit(1); });
+            "
+        - name: sbom for npm packages
+          uses: sbom@v1
+          with:
+            extra-scanners: javascript-package-cataloger
+            prefix: dockge-1-npm
+            source: ${source.dir}/dockge/node_modules
+        - name: sbom for the bundled esbuild binary
+          uses: sbom@v1
+          with:
+            extra-scanners: go-module-binary-cataloger
+            prefix: dockge-1-esbuild
+            source: ${source.dir}/dockge/node_modules/@esbuild
+        - name: record the esbuild Go runtime version
+          runs: |
+            set -eux -o pipefail
+
+            esbuild_bin="$(cd ${source.dir}/dockge && node -p "require('path').dirname(require.resolve('@esbuild/linux-' + process.arch + '/package.json'))")/bin/esbuild"
+            test -x "$esbuild_bin"
+            strings "$esbuild_bin" | grep -xE 'go1\.[0-9]+(\.[0-9]+)?' | sort -u > /tmp/esbuild-go-runtime.txt
+            test -s /tmp/esbuild-go-runtime.txt
+            grep -qx 'go1.26.12' /tmp/esbuild-go-runtime.txt
+            cat /tmp/esbuild-go-runtime.txt
+            go version -m "$esbuild_bin" > /tmp/esbuild-buildinfo.txt
+            if [ "false" = "true" ]; then
+              grep -q 'GOFIPS140' /tmp/esbuild-buildinfo.txt
+              grep -aq 'crypto/internal/fips140/v' "$esbuild_bin"
+            else
+              ! grep -q 'GOFIPS140' /tmp/esbuild-buildinfo.txt
+            fi
+        - name: merge sboms
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/dockge/.spdx.dockge.json
+            test -s /opt/docker/sbom/esbuild/.spdx.esbuild.json
+            test -s /opt/docker/sbom/dockge-1-npm/.spdx.dockge-1-npm.json
+            test -s /opt/docker/sbom/dockge-1-esbuild/.spdx.dockge-1-esbuild.json
+            test -s /opt/docker/sbom/dockge-1-frontend/.spdx.dockge-1-frontend.json
+            mkdir -p "/opt/docker/sbom/dockge-1"
+            merged="$(mktemp)"
+            trap 'rm "$merged"' EXIT
+            jq -csS '
+              . as $all
+              | $all[0]
+              | .packages = ([ $all[] | (.packages // [])[] | select(.SPDXID != "SPDXRef-DocumentRoot") ]
+                  | group_by(.SPDXID)
+                  | map(if (map(tojson) | unique | length) != 1
+                        then error("conflicting SPDX records share " + .[0].SPDXID)
+                        else .[0] end))
+              | if ([ .packages[] | select(.downloadLocation == null) ] | length) != 0
+                then error("SPDX packages without downloadLocation") else . end
+              | (.packages | map(.SPDXID)) as $ids
+              | if ([ .relationships[]? | .spdxElementId, .relatedSpdxElement ]
+                    | map(select(. != "SPDXRef-DOCUMENT" and (. as $x | $ids | index($x) | not))) | length) != 0
+                then error("relationship targets a package that is not in the document") else . end
+              | del(.documentNamespace)
+            ' \
+              /opt/docker/sbom/dockge/.spdx.dockge.json \
+              /opt/docker/sbom/esbuild/.spdx.esbuild.json \
+              /opt/docker/sbom/dockge-1-npm/.spdx.dockge-1-npm.json \
+              /opt/docker/sbom/dockge-1-esbuild/.spdx.dockge-1-esbuild.json \
+              /opt/docker/sbom/dockge-1-frontend/.spdx.dockge-1-frontend.json \
+              > "$merged"
+            digest="$(sha256sum "$merged" | cut -d' ' -f1)"
+            jq -cS --arg namespace "https://dhi.docker.com/spdx/dockge-1.5.0-$digest" \
+              '.documentNamespace = $namespace' "$merged" \
+              > "/opt/docker/sbom/dockge-1/.spdx.dockge-1.json"
+            jq -r '.packages[]?.externalRefs[]? | select(.referenceType=="purl") | .referenceLocator' \
+              "/opt/docker/sbom/dockge-1/.spdx.dockge-1.json" > /tmp/dockge-purls.txt
+            grep -qx "pkg:dhi/dockge@1.5.0" /tmp/dockge-purls.txt
+            grep -qx "pkg:golang/github.com/evanw/esbuild@0.28.2" /tmp/dockge-purls.txt
+            grep -q '^pkg:npm/' /tmp/dockge-purls.txt
+            grep -q '^pkg:golang/' /tmp/dockge-purls.txt
+            grep -q '^pkg:npm/vue-router@' /tmp/dockge-purls.txt
+            grep -q '^pkg:npm/%40fontsource/jetbrains-mono@' /tmp/dockge-purls.txt
+            grep -qx 'pkg:npm/vue-i18n@11.4.27' /tmp/dockge-purls.txt
+            grep -qx 'pkg:npm/%40intlify/core-base@11.4.27' /tmp/dockge-purls.txt
+            grep -qx 'pkg:npm/%40intlify/message-compiler@11.4.27' /tmp/dockge-purls.txt
+            grep -qx 'pkg:npm/%40intlify/shared@11.4.27' /tmp/dockge-purls.txt
+            grep -qx 'pkg:npm/%40intlify/vue-i18n-core@11.4.27' /tmp/dockge-purls.txt
+        - name: stage payload
+          runs: |
+            set -eux -o pipefail
+
+            dest="${target.dir}/usr/lib/dockge-1"
+            mkdir -p "$dest"
+            cp -a backend common extra frontend-dist node_modules package.json tsconfig.json LICENSE "$dest/"
+
+            test -f "$dest/backend/index.ts"
+            test -f "$dest/frontend-dist/index.html"
+            test -x "$dest/node_modules/.bin/tsx"
+            test ! -e "$dest/extra/healthcheck.go"
+
+            mkdir -p "${target.dir}/opt/docker/sbom"
+            cp -a "/opt/docker/sbom/dockge-1" "${target.dir}/opt/docker/sbom/"
+            test -s "${target.dir}/opt/docker/sbom/dockge-1/.spdx.dockge-1.json"
+        - uses: dhi/build-pkg:0
+          with:
+            conflicts: dockge-1-fips
+            depends:
+              - nodejs-22
+              - libc6
+              - libsqlite3-0
+              - libstdc++6
+              - coreutils
+              - docker-ce-cli
+              - docker-compose-plugin
+            description: Self-hosted Docker Compose stack manager with a web UI
+            files:
+              - usr/lib/dockge-1
+              - opt/docker/sbom/dockge-1
+            formats:
+              - deb
+            license: MIT
+            name: dockge-1
+            rel: 0
+            url: https://github.com/louislam/dockge
+            version: 1.5.0
+      paths:
+        - type: file
+          path: ${source.dir}/patches/disable-update-check.patch
+          uid: 0
+          gid: 0
+          source: package/main/dockge/patch/disable-update-check.patch
+        - type: file
+          path: ${source.dir}/patches/vue-i18n-tc-to-t.patch
+          uid: 0
+          gid: 0
+          source: package/main/dockge/patch/vue-i18n-tc-to-t.patch
+        - type: file
+          path: ${source.dir}/patch/npm-bump.json
+          uid: 0
+          gid: 0
+          source: package/main/dockge/patch/npm-bump.json
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
