@@ -1,0 +1,283 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-kratos
+variant: runtime
+tags:
+  - 26.2.0-alpine3.24
+  - 26.2.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  BUNDLED_SQLITE_SOURCE_ID: 2025-02-18 13:38:58 873d4e274b4988d260ba8354a9718324a1c26187a4ab4c1cc0227c03d0f10e70
+  COMMIT_SHA: 9d7085948039ffb8960160d4979f71527b5cf4d5
+  GOLANG_MAJOR_MINOR_VERSION: "1.26"
+  GOLANG_VERSION: 1.26.12-r1
+  PACKAGE_NAME: kratos
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "26.2"
+  SEMVER_MAJOR_VERSION: "26"
+  SEMVER_VERSION: 26.2.0
+  VERSION: 26.2.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: kratos
+      work-dir: /go/src/github.com/ory/kratos
+      environment:
+        CGO_ENABLED: "1"
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - bash
+          - binutils
+          - build-base
+          - busybox
+          - ca-certificates-bundle
+          - sqlite-dev
+          - golang-1.26=1.26.12-r1
+          - golang-1.26-oci-config=1.26.12-r1
+        files:
+          - url: git+https://github.com/ory/kratos.git#v26.2.0
+            checksum: 9d7085948039ffb8960160d4979f71527b5cf4d5
+            path: /go/src/github.com/ory/kratos
+            spdx:
+              name: kratos
+              version: 26.2.0
+              packages:
+                - name: kratos
+                  purl: pkg:golang/github.com/ory/kratos@26.2.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: exclude the test helpers from production builds
+          uses: git/patch@v1
+          with:
+            patch: /go/src/patch/0001-exclude-test-helpers-from-production-builds.patch
+        - name: move ory/x josex and jwksx to go-jose v4
+          uses: git/patch@v1
+          with:
+            patch: /go/src/patch/0002-oryx-go-jose-v4.patch
+        - name: move the GitHub OIDC providers to go-github v56
+          uses: git/patch@v1
+          with:
+            patch: /go/src/patch/0003-github-oidc-go-github-v56.patch
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            add:
+              - github.com/google/go-github/v56@v56.0.0
+            deps:
+              - golang.org/x/sys@v0.44.0
+              - golang.org/x/mod@v0.40.0
+              - golang.org/x/text@v0.41.0
+              - golang.org/x/net@v0.62.0
+              - golang.org/x/crypto@v0.61.0
+              - google.golang.org/grpc@v1.83.2
+              - github.com/go-jose/go-jose/v4@v4.1.6
+              - github.com/jackc/pgx/v5@v5.9.2
+              - github.com/nyaruka/phonenumbers@v1.8.1
+              - go.mongodb.org/mongo-driver@v1.17.7
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel/trace@v1.47.0
+              - go.opentelemetry.io/otel/exporters/zipkin@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.47.0
+              - github.com/gorilla/websocket@v1.5.4-0.20240701034025-d67f41855da4
+              - github.com/slack-go/slack@v0.23.1
+            replaces:
+              - github.com/laher/mergefs=github.com/laher/mergefs@v0.1.2-0.20230223191438-d16611b2f4e7
+            tidy: true
+        - uses: go/hermetic@v1
+        - name: test
+          environment:
+            GODEBUG: ""
+          runs: |
+            set -eux -o pipefail
+
+            go test -short -count=1 -tags sqlite,libsqlite3 \
+              -skip '^TestIdentitySchemaValidation$/^case=must_fail_on_loading_unreachable_schemas$' \
+              ./hash/... ./driver/... ./courier/... ./persistence/sql/... ./identity/...
+            go test -short -count=1 -tags sqlite,libsqlite3 \
+              -skip '^(TestProviderGenericOIDC_AddAuthCodeURLOptions|TestProviderGoogle_Scope|TestProviderLinkedInV2_Discovery|TestProviderPrivateIP|TestSettingsStrategy|TestPostEndpointRedirect|TestStrategy)$' \
+              ./selfservice/strategy/oidc/...
+            go test -short -count=1 -tags sqlite,libsqlite3 \
+              -run '^TestProviderPrivateIP$' -skip '^TestProviderPrivateIP$/^case=[45]$' \
+              ./selfservice/strategy/oidc/
+        - name: build kratos
+          uses: go/build@v1
+          environment:
+            GOFLAGS: -buildvcs=false
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -s
+              - -X github.com/ory/kratos/driver/config.Version=v26.2.0
+              - -X github.com/ory/kratos/driver/config.Commit=9d7085948039ffb8960160d4979f71527b5cf4d5
+              - -X github.com/ory/kratos/driver/config.Date=$(date -u -d @${SOURCE_DATE_EPOCH} +%Y-%m-%dT%H:%M:%SZ)
+            output: ${target.dir}/usr/bin/kratos
+            packages: .
+            tags: sqlite,libsqlite3,kratos_no_testhelpers
+        - name: build kratos dev
+          uses: go/build@v1
+          environment:
+            GOFLAGS: -buildvcs=false
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -X github.com/ory/kratos/driver/config.Version=v26.2.0
+              - -X github.com/ory/kratos/driver/config.Commit=9d7085948039ffb8960160d4979f71527b5cf4d5
+              - -X github.com/ory/kratos/driver/config.Date=$(date -u -d @${SOURCE_DATE_EPOCH} +%Y-%m-%dT%H:%M:%SZ)
+            output: ${target.dir}/usr/bin/kratos-dev
+            packages: .
+            strip: false
+            tags: sqlite,libsqlite3,kratos_no_testhelpers
+        - name: check the binaries
+          environment:
+            FIPS: "false"
+          runs: |
+            set -eux -o pipefail
+
+            for bin in kratos kratos-dev; do
+              path="${target.dir}/usr/bin/${bin}"
+              test -x "$path"
+              readelf -d "$path" > "/tmp/${bin}.dynamic"
+              grep -qF 'Shared library: [libsqlite3.so.0]' "/tmp/${bin}.dynamic"
+              test "$(strings -a "$path" | grep -cF "2025-02-18 13:38:58 873d4e274b4988d260ba8354a9718324a1c26187a4ab4c1cc0227c03d0f10e70")" -eq 0
+              go version -m "$path" > "/tmp/${bin}.buildinfo"
+              grep -qF -- '-tags=sqlite,libsqlite3,kratos_no_testhelpers' "/tmp/${bin}.buildinfo"
+              test "$(grep -cE 'mailhog|mgo\.v2|docker/docker|ory/dockertest|moby/' "/tmp/${bin}.buildinfo")" -eq 0
+              test "$(grep -cE 'go-jose/go-jose/v3|github.com/ory/client-go|go-github/v38|crypto/openpgp' "/tmp/${bin}.buildinfo")" -eq 0
+              awk '$1=="=>" && $2=="./oryx" {found=1} END {exit !found}' "/tmp/${bin}.buildinfo"
+              if [ "$FIPS" = "true" ]; then
+                grep -qF 'GOFIPS140=v1.0.0-c2097c7c' "/tmp/${bin}.buildinfo"
+                grep -qF 'DefaultGODEBUG=fips140=on' "/tmp/${bin}.buildinfo"
+              fi
+            done
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            lic="${target.dir}/usr/share/licenses/kratos"
+            devlic="${target.dir}/usr/share/licenses/kratos-dev"
+
+            for f in LICENSE oryx/LICENSE oryx/reqlog/LICENSE; do
+              test -s "$f"
+              install -D -m 0644 "$f" "$lic/$f"
+            done
+
+            go version -m "${target.dir}/usr/bin/kratos" | awk '$1=="dep"{print $2, $3}' | sort -u > /tmp/bin-mods.txt
+            go list -deps -tags sqlite,libsqlite3,kratos_no_testhelpers \
+              -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{if .Replace}}{{.Replace.Dir}}{{else}}{{.Dir}}{{end}}{{end}}{{end}}' . \
+              | awk 'NF' | sort -u > /tmp/dep-mods-dirs.txt
+            awk '{print $1, $2}' /tmp/dep-mods-dirs.txt | sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+
+            grep -v '^github.com/ory/x ' /tmp/dep-mods-dirs.txt > /tmp/third-party.txt
+            test "$(wc -l < /tmp/third-party.txt)" -eq "$(($(wc -l < /tmp/bin-mods.txt) - 1))"
+            while read -r path version dir; do
+              test -d "$dir"
+              dest="$lic/third_party/$path"
+              install -d "$dest"
+              find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) \
+                ! -iname '*.go' -exec install -m 0644 {} "$dest/" \;
+              test "$(find "$dest" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \) | wc -l)" -ge 1
+              for notice in $(find "$dir" -maxdepth 1 -type f -iname 'NOTICE*' ! -iname '*.go'); do
+                cmp "$notice" "$dest/$(basename "$notice")"
+              done
+            done < /tmp/third-party.txt
+            test "$(find "$lic/third_party" -type f | xargs -n1 dirname | sort -u | wc -l)" -eq "$(wc -l < /tmp/third-party.txt)"
+
+            install -d "$(dirname "$devlic")"
+            cp -a "$lic" "$devlic"
+        - name: check the ory/x replace
+          runs: |
+            set -eux -o pipefail
+
+            grep -qxF "$(printf '\tgithub.com/ory/x => ./oryx')" go.mod
+            grep -qx 'module github.com/ory/x' oryx/go.mod
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0 AND MIT
+            name: kratos-oryx
+            purl: pkg:golang/github.com/ory/x@26.2.0
+            version: 26.2.0
+        - name: stage the sbom records
+          runs: |
+            set -eux -o pipefail
+
+            grep -qF '"pkg:golang/github.com/ory/kratos@26.2.0"' /opt/docker/sbom/kratos/.spdx.kratos.json
+            grep -qF '"pkg:golang/github.com/ory/x@26.2.0"' /opt/docker/sbom/kratos-oryx/.spdx.kratos-oryx.json
+            mkdir -p "${target.dir}/opt/docker/sbom" "${target.dir}/opt/docker/sbom-dev"
+            for record in kratos kratos-oryx; do
+              cp -a "/opt/docker/sbom/$record" "${target.dir}/opt/docker/sbom/"
+              cp -a "/opt/docker/sbom/$record" "${target.dir}/opt/docker/sbom-dev/"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            commit: 9d7085948039ffb8960160d4979f71527b5cf4d5
+            depends:
+              - musl
+              - sqlite-libs
+            description: Ory Kratos identity and user management server
+            files:
+              - usr/bin/kratos
+              - usr/share/licenses/kratos
+              - opt/docker/sbom/kratos/.spdx.kratos.json
+              - opt/docker/sbom/kratos-oryx/.spdx.kratos-oryx.json
+            formats:
+              - apk
+            license: Apache-2.0
+            name: kratos
+            rel: 0
+            subpackages:
+              - depends:
+                  - musl
+                  - sqlite-libs
+                description: Ory Kratos identity and user management server (unstripped binary)
+                files:
+                  - path: usr/bin/kratos
+                    source: usr/bin/kratos-dev
+                  - path: usr/share/licenses/kratos-dev
+                  - path: opt/docker/sbom/kratos/.spdx.kratos.json
+                    source: opt/docker/sbom-dev/kratos/.spdx.kratos.json
+                  - path: opt/docker/sbom/kratos-oryx/.spdx.kratos-oryx.json
+                    source: opt/docker/sbom-dev/kratos-oryx/.spdx.kratos-oryx.json
+                name: kratos-dev
+            url: https://github.com/ory/kratos
+            version: 26.2.0
+      paths:
+        - type: file
+          path: /go/src/patch/0001-exclude-test-helpers-from-production-builds.patch
+          uid: 0
+          gid: 0
+          source: package/main/kratos/patch/0001-exclude-test-helpers-from-production-builds.patch
+        - type: file
+          path: /go/src/patch/0002-oryx-go-jose-v4.patch
+          uid: 0
+          gid: 0
+          source: package/main/kratos/patch/0002-oryx-go-jose-v4.patch
+        - type: file
+          path: /go/src/patch/0003-github-oidc-go-github-v56.patch
+          uid: 0
+          gid: 0
+          source: package/main/kratos/patch/0003-github-oidc-go-github-v56.patch
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
