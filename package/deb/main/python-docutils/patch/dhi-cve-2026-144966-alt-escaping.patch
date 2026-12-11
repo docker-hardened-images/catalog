@@ -1,0 +1,84 @@
+Subject: CVE-2026-144966: HTML-escape the alt text used for video and object image fallbacks
+
+The HTML writers copied the image alt text unescaped into the fallback content of video and object (Flash) image elements, so an alt value such as an HTML script element was emitted as live markup and could run in a viewer's browser even with raw HTML disabled. The alt text is now passed through the writer's encode() method in those branches, as it already is for img attributes.
+
+Origin: backport, https://github.com/docutils/docutils/commit/cf44fc7bda43e6dc362d13edc373070a7d82afd5
+CVE: CVE-2026-144966
+Base-Tree: debian python-docutils 0.21.2+dfsg-2
+Adaptation: The escaping hunks in _html_base.py (video fallback link and flash object) and in html4css1/__init__.py (object branch) are applied as written. The upstream change that also remaps the .ogg and .ogv MIME types in html4css1 is not carried over because it is not security-relevant and changes unrelated output. The regression cases are added as new totest entries in the 0.21.2 test_html5_polyglot_parts.py and test_html4css1_parts.py modules, not as edits to upstream test_html5_polyglot.py and test_html4css1.py, which do not exist in this tree. The upstream HISTORY.rst hunk is not carried over.
+Verify: test test/test_writers/test_html5_polyglot_parts.py
+
+--- a/docutils/writers/_html_base.py
++++ b/docutils/writers/_html_base.py
+@@ -1202,12 +1202,12 @@
+                 node['classes'].remove('controls')
+                 atts['controls'] = 'controls'
+             element = (self.starttag(node, "video", suffix, src=uri, **atts)
+-                       + f'<a href="{node["uri"]}">{alt}</a>{suffix}'
+-                       + f'</video>{suffix}')
++                       + f'<a href="{node["uri"]}">{self.encode(alt)}'
++                       + f'</a>{suffix}</video>{suffix}')
+         elif mimetype == 'application/x-shockwave-flash':
+             atts['type'] = mimetype
+             element = (self.starttag(node, 'object', '', data=uri, **atts)
+-                       + f'{alt}</object>{suffix}')
++                       + f'{self.encode(alt)}</object>{suffix}')
+         elif element:  # embedded SVG, see above
+             element += suffix
+         else:
+--- a/docutils/writers/html4css1/__init__.py
++++ b/docutils/writers/html4css1/__init__.py
+@@ -607,8 +607,9 @@
+             atts['class'] = 'align-%s' % node['align']
+         if ext in self.object_image_types:
+             # do NOT use an empty tag: incorrect rendering in browsers
++            alttext = self.encode(node.get('alt', uri))
+             self.body.append(self.starttag(node, 'object', '', **atts)
+-                             + node.get('alt', uri) + '</object>' + suffix)
++                             + f'{alttext}</object>{suffix}')
+         else:
+             self.body.append(self.emptytag(node, 'img', suffix, **atts))
+ 
+--- a/test/test_writers/test_html5_polyglot_parts.py
++++ b/test/test_writers/test_html5_polyglot_parts.py
+@@ -788,6 +788,16 @@
+ """,
+ }],
+ ["""\
++.. image:: dummy.mp4
++   :alt: <script>alert(1)</script>
++""",
++{'fragment': """\
++<video src="dummy.mp4" title="&lt;script&gt;alert(1)&lt;/script&gt;">
++<a href="dummy.mp4">&lt;script&gt;alert(1)&lt;/script&gt;</a>
++</video>
++""",
++}],
++["""\
+ .. image:: https://dummy.png
+    :scale: 100%
+    :loading: embed
+--- a/test/test_writers/test_html4css1_parts.py
++++ b/test/test_writers/test_html4css1_parts.py
+@@ -409,6 +409,21 @@
+  }],
+ ])
+ 
++totest['object_alt_escaping'] = ({'stylesheet_path': '',
++                                   'embed_stylesheet': False,
++                                   'warning_stream': '',
++                                   }, [
++["""\
++.. image:: dummy.mp4
++   :alt: <script>alert(1)</script>
++""",
++{'fragment': """\
++<object data="dummy.mp4" type="video/mp4">&lt;script&gt;alert(1)&lt;/script&gt;</object>
++""",
++}],
++])
++
++
+ totest['root_prefix'] = ({'root_prefix': ROOT_PREFIX,
+                           'stylesheet_path': '',
+                           'embed_stylesheet': False}, [
