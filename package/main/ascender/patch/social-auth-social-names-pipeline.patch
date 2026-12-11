@@ -1,0 +1,220 @@
+Subject: Run social_names in the Ascender OAuth pipeline and test the GitHub, OAuth2 and SAML paths
+Origin: DHI-internal (DHI compatibility port for the social-auth-core 6.2.0 pin in requirements-security.txt)
+Description: social-auth-core 6.2.0 fills a missing first and last name from the full name in social_names, and Ascender's _SOCIAL_AUTH_PIPELINE_BASE does not run that step, so a GitHub profile that supplies only a full name leaves first_name and last_name empty. The step runs right after social_details in the OAuth pipeline only. The SAML pipeline does not run it: SAML takes names from the IdP's mapped attributes, and a name derived from an unmapped full name would be saved over the user's existing names by user_details. The new unit tests run the configured SOCIAL_AUTH_PIPELINE for such a profile, drive a GitHub OAuth2 callback through auth_complete with the configured social_django storage and pipeline, mocking only the token exchange and the profile fetch, and check that the callback state check consumes its nonce and that a replayed callback is refused. They also check that the SAML pipeline has no social_names step and that a SAML sign-in with both name mappings disabled keeps an existing user's names.
+Base-Tree: git https://github.com/ctrliq/ascender c06d0ed51fdc06bebc0e04bdc6f6b0675f353c46
+Verify: test awx/sso/tests/unit/test_social_names_pipeline.py
+Forwarded: no (upstream's v25.6.X lock stays at social-auth-core 5.1.0)
+Drop-When: upstream >= 25.7.0 (once its lock pins social-auth-core 6.x and its pipeline runs social_names)
+
+diff --git a/awx/settings/defaults.py b/awx/settings/defaults.py
+index b1fb37b..39c4169 100644
+--- a/awx/settings/defaults.py
++++ b/awx/settings/defaults.py
+@@ -634,7 +634,15 @@ _SOCIAL_AUTH_PIPELINE_BASE = (
+     'social_core.pipeline.user.user_details',
+     'awx.sso.social_base_pipeline.prevent_inactive_login',
+ )
+-SOCIAL_AUTH_PIPELINE = _SOCIAL_AUTH_PIPELINE_BASE + ('awx.sso.social_pipeline.update_user_org_team_mappings',)
++# social_names fills a missing first or last name from the full name, which GitHub OAuth needs. SAML is left
++# without it: its names come from the IdP's mapped attributes, and names derived from an unmapped full name
++# would be saved over the user's existing names by user_details.
++SOCIAL_AUTH_PIPELINE = (
++    'social_core.pipeline.social_auth.social_details',
++    'social_core.pipeline.social_auth.social_names',
++    *_SOCIAL_AUTH_PIPELINE_BASE[1:],
++    'awx.sso.social_pipeline.update_user_org_team_mappings',
++)
+ SOCIAL_AUTH_SAML_PIPELINE = _SOCIAL_AUTH_PIPELINE_BASE + ('awx.sso.saml_pipeline.populate_user', 'awx.sso.saml_pipeline.update_user_flags')
+ SAML_AUTO_CREATE_OBJECTS = True
+ 
+diff --git a/awx/sso/tests/unit/test_social_names_pipeline.py b/awx/sso/tests/unit/test_social_names_pipeline.py
+new file mode 100644
+index 0000000..8b3a6cc
+--- /dev/null
++++ b/awx/sso/tests/unit/test_social_names_pipeline.py
+@@ -0,0 +1,185 @@
++from unittest import mock
++from urllib.parse import parse_qs, urlparse
++
++import pytest
++
++from social_core.backends.github import GithubOAuth2
++from social_core.exceptions import AuthSessionError
++from social_core.pipeline.social_auth import social_details, social_names
++from social_core.pipeline.user import user_details
++from social_core.utils import module_member
++from social_django.strategy import DjangoStrategy
++
++DETAILS_STEP = 'social_core.pipeline.social_auth.social_details'
++NAMES_STEP = 'social_core.pipeline.social_auth.social_names'
++USER_DETAILS_STEP = 'social_core.pipeline.user.user_details'
++
++GITHUB_PROFILE = {'login': 'ada', 'id': 42, 'name': 'Ada Lovelace', 'email': 'ada@example.com'}
++GITHUB_TOKEN = {'access_token': 'gho_test_token', 'token_type': 'bearer'}
++
++
++@pytest.fixture
++def github_settings(settings):
++    settings.SOCIAL_AUTH_GITHUB_KEY = 'test-client-id'
++    settings.SOCIAL_AUTH_GITHUB_SECRET = 'test-client-secret'
++    # Django's authenticate() only tries the backends listed here; the GitHub login is enabled by its key.
++    settings.AUTHENTICATION_BACKENDS = ['social_core.backends.github.GithubOAuth2']
++    return settings
++
++
++def _github_backend(rf, path, session, data=None):
++    """Build a GitHub backend for a request, sharing one session dict across requests."""
++    from django.conf import settings
++
++    request = rf.get(path, data or {})
++    request.session = session
++    strategy = DjangoStrategy(module_member(settings.SOCIAL_AUTH_STORAGE), request)
++    return GithubOAuth2(strategy=strategy, redirect_uri='http://testserver/complete/github/')
++
++
++def _begin_github_login(rf, session):
++    """Run the begin stage through the configured storage and return the state it issued."""
++    begin = _github_backend(rf, '/sso/login/github/', session)
++    return parse_qs(urlparse(begin.auth_url()).query)['state'][0]
++
++
++def test_social_names_runs_right_after_social_details_in_oauth_pipeline():
++    from django.conf import settings
++
++    pipeline = list(settings.SOCIAL_AUTH_PIPELINE)
++    assert pipeline[pipeline.index(DETAILS_STEP) + 1] == NAMES_STEP
++
++
++def test_social_names_is_not_in_saml_pipeline():
++    from django.conf import settings
++
++    assert NAMES_STEP not in settings.SOCIAL_AUTH_SAML_PIPELINE
++
++
++@pytest.mark.django_db
++def test_saml_sign_in_with_mappings_disabled_keeps_existing_names(rf):
++    from django.conf import settings
++    from django.contrib.auth.models import User
++
++    from social_django.models import DjangoStorage
++
++    from awx.sso.backends import TowerSAMLIdentityProvider
++
++    user = User.objects.create(username='ada', first_name='Grace', last_name='Hopper')
++    # The IdP sends a full name, but the first and last name mappings are disabled (None).
++    idp = TowerSAMLIdentityProvider(
++        object(),
++        'test',
++        entity_id='https://idp.example.com/metadata',
++        url='https://idp.example.com/sso',
++        x509cert='notarealcert',
++        attr_full_name='full_name',
++        attr_first_name=None,
++        attr_last_name=None,
++    )
++    details = idp.get_user_details({'full_name': ['Ada Lovelace']})
++    assert details['fullname'] == 'Ada Lovelace'
++    assert details['first_name'] is None
++    assert details['last_name'] is None
++
++    # social_names with the library's default settings, as it would run for any backend.
++    backend = mock.Mock()
++    backend.setting.side_effect = lambda name, default=None: default
++    strategy = DjangoStrategy(DjangoStorage, request=None)
++    # Run the configured SAML pipeline, from the details above, up to user_details.
++    for step in settings.SOCIAL_AUTH_SAML_PIPELINE:
++        if step == NAMES_STEP:
++            details = social_names(backend, details)['details']
++        elif step == USER_DETAILS_STEP:
++            user_details(strategy, details, None, user=user)
++            break
++
++    user.refresh_from_db()
++    assert user.first_name == 'Grace'
++    assert user.last_name == 'Hopper'
++
++
++@pytest.mark.django_db
++def test_github_profile_with_only_full_name_populates_first_and_last_name(github_settings):
++    from django.conf import settings
++    from django.contrib.auth.models import User
++
++    from social_django.models import DjangoStorage
++
++    strategy = DjangoStrategy(DjangoStorage, request=None)
++    backend = GithubOAuth2(strategy=strategy, redirect_uri='http://testserver/complete/github/')
++    user = User.objects.create(username='ada')
++
++    # Run the configured SOCIAL_AUTH_PIPELINE, in its order, up to user_details.
++    details = {}
++    for step in settings.SOCIAL_AUTH_PIPELINE:
++        if step == DETAILS_STEP:
++            details = social_details(backend, details, GITHUB_PROFILE)['details']
++        elif step == NAMES_STEP:
++            details = social_names(backend, details)['details']
++        elif step == USER_DETAILS_STEP:
++            user_details(strategy, details, backend, user=user)
++            break
++
++    user.refresh_from_db()
++    assert user.first_name == 'Ada'
++    assert user.last_name == 'Lovelace'
++
++
++@pytest.mark.django_db
++def test_github_callback_completes_with_configured_storage_and_pipeline(github_settings, rf):
++    from django.contrib.auth.models import User
++
++    from social_django.models import DjangoStorage, UserSocialAuth
++
++    session = {}
++    state = _begin_github_login(rf, session)
++
++    # Only the two provider calls are replaced: the token exchange and the profile fetch.
++    # The state check, nonce consumption, the configured pipeline and storage all run.
++    callback_data = {'code': 'provider-code', 'state': state}
++    with (
++        mock.patch.object(GithubOAuth2, 'request_access_token', return_value=GITHUB_TOKEN) as exchange,
++        mock.patch.object(GithubOAuth2, 'user_data', return_value=GITHUB_PROFILE) as profile,
++    ):
++        callback = _github_backend(rf, '/sso/complete/github/', session, callback_data)
++        user = callback.auth_complete()
++
++    exchange.assert_called_once()
++    profile.assert_called_once()
++    assert isinstance(user, User)
++    assert user.username == 'ada'
++    assert user.first_name == 'Ada'
++    assert user.last_name == 'Lovelace'
++
++    association = UserSocialAuth.objects.get(provider='github', uid='42')
++    assert association.user_id == user.pk
++    assert DjangoStorage.nonce.get('social_core.oauth2.github', state) is None
++
++    # A second login with the same callback is refused, and no second user is created.
++    with (
++        mock.patch.object(GithubOAuth2, 'request_access_token', return_value=GITHUB_TOKEN),
++        mock.patch.object(GithubOAuth2, 'user_data', return_value=GITHUB_PROFILE),
++    ):
++        replay = _github_backend(rf, '/sso/complete/github/', session, callback_data)
++        with pytest.raises(AuthSessionError):
++            replay.auth_complete()
++    assert User.objects.filter(username='ada').count() == 1
++
++
++@pytest.mark.django_db
++def test_github_callback_state_check_consumes_nonce_with_configured_storage(github_settings, rf):
++    from social_django.models import DjangoStorage
++
++    session = {}
++    state = _begin_github_login(rf, session)
++
++    # A normal callback: the state from the session matches, and the nonce is claimed.
++    callback = _github_backend(rf, '/sso/complete/github/', session, {'code': 'abc', 'state': state})
++    assert callback.validate_state() == state
++    assert DjangoStorage.nonce.get('social_core.oauth2.github', state) is None
++
++    # The same callback cannot be replayed.
++    replay = _github_backend(rf, '/sso/complete/github/', session, {'code': 'abc', 'state': state})
++    with pytest.raises(AuthSessionError):
++        replay.validate_state()
