@@ -1,0 +1,36 @@
+#!/bin/sh
+# Legacy `vault` CLI name for the Helm injector (dev variant only).
+# Everything delegates unchanged to bao. The one exception is the injector's
+# shutdown self-revoke: `token revoke -self` (optionally with -address=...) run
+# with HOME=/ and no explicit token source. vault-k8s writes the sidecar token to
+# /home/vault/.vault-token, which bao does not find under HOME=/, so the launcher
+# points bao at that sink. Any other command, or a HOME with its own token file,
+# keeps ordinary bao token resolution. An existing /.vault-token counts even when
+# it is empty or a dangling symlink: bao then reads no token and fails, as it
+# does on its own.
+set -eu
+
+self_revoke() {
+  [ "${1:-}" = token ] && [ "${2:-}" = revoke ] || return 1
+  shift 2
+  self=0
+  for arg in "$@"; do
+    case "$arg" in
+      -self) self=1 ;;
+      -address=*) ;;
+      *) return 1 ;;
+    esac
+  done
+  [ "$self" = 1 ]
+}
+
+if self_revoke "$@" \
+  && [ "${HOME-}" = / ] \
+  && [ -z "${BAO_TOKEN:-}" ] && [ -z "${VAULT_TOKEN:-}" ] \
+  && [ -z "${BAO_TOKEN_PATH:-}" ] && [ -z "${VAULT_TOKEN_PATH:-}" ] \
+  && [ ! -e /.vault-token ] && [ ! -L /.vault-token ]; then
+  BAO_TOKEN_PATH=/home/vault/.vault-token
+  export BAO_TOKEN_PATH
+fi
+
+exec /usr/bin/bao "$@"
