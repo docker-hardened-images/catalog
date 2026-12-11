@@ -1,0 +1,1316 @@
+Subject: Port the WebAuthn server adapter to the webauthn-lib 5 API
+Origin: backport, https://github.com/phpmyadmin/phpmyadmin/commit/132d0462948b24aee61bff583af203a5e4be5dca
+Base-Tree: git https://github.com/phpmyadmin/phpmyadmin.git 962857e4f63d42e38f11ff4d63f5e722018add76
+Adaptation: Upstream commit 132d0462 changes the webauthn-lib 5 adapter in the 6.x tree (src/WebAuthn/WebauthnLibServer.php). This patch is written against the 5.2.3 PhpMyAdmin\WebAuthn namespace, uses sodium helpers in place of PhpMyAdmin\Crypto\Base64, keeps the 5.2.3 stored credential layout including otherUI, and probes Webauthn\PublicKeyCredential in the plugin. The stored record also carries an optional backupEligible key, so the value recorded at enrollment is compared on later assertions; a record stored without the key reads back as null and the check is skipped for it, as before. The companion test drops `@requires extension bcmath` because webauthn-lib 5.3.17 and web-auth/cose-lib 4.8.2 declare only ext-json and ext-openssl, and brick/math falls back to pure PHP without bcmath; its setUp guard still skips when the library is absent. The assertion verifier is configured for the seven algorithms in `ALGORITHMS` (webauthn-lib defaults to ES256 and RS256 only), and the assertion's `userHandle` is passed through so webauthn-lib's consistency check runs.
+Verify: cmd `patch -p1 --dry-run -i package/main/phpmyadmin/patch/webauthn-lib-5.patch` expect "checking file libraries/classes/WebAuthn/WebauthnLibServer.php"
+
+webauthn-lib 3.x releases up to v3.3.12 are all inside Packagist advisories, and the first fixed line is 5.3.13. The 5.x API replaces the Webauthn\Server ceremony methods that the adapter called. The companion test port replays real authenticator responses against credentials stored in the 5.2.3 layout.
+
+diff --git a/libraries/classes/Plugins/TwoFactor/WebAuthn.php b/libraries/classes/Plugins/TwoFactor/WebAuthn.php
+index 2cca7e0..952c620 100644
+--- a/libraries/classes/Plugins/TwoFactor/WebAuthn.php
++++ b/libraries/classes/Plugins/TwoFactor/WebAuthn.php
+@@ -12,7 +12,7 @@
+ use PhpMyAdmin\WebAuthn\WebauthnLibServer;
+ use SodiumException;
+ use Throwable;
+-use Webauthn\Server as WebauthnServer;
++use Webauthn\PublicKeyCredential;
+ use Webmozart\Assert\Assert;
+ 
+ use function __;
+@@ -61,7 +61,7 @@ public function __construct(TwoFactor $twofactor)
+ 
+     private function createServer(): Server
+     {
+-        return class_exists(WebauthnServer::class) ? new WebauthnLibServer($this->twofactor) : new CustomServer();
++        return class_exists(PublicKeyCredential::class) ? new WebauthnLibServer($this->twofactor) : new CustomServer();
+     }
+ 
+     public function setServer(Server $server): void
+diff --git a/libraries/classes/WebAuthn/WebauthnLibServer.php b/libraries/classes/WebAuthn/WebauthnLibServer.php
+index 410a7f2..c213aaa 100644
+--- a/libraries/classes/WebAuthn/WebauthnLibServer.php
++++ b/libraries/classes/WebAuthn/WebauthnLibServer.php
+@@ -4,274 +4,515 @@
+ 
+ namespace PhpMyAdmin\WebAuthn;
+ 
++use Cose\Algorithm\Algorithm;
++use Cose\Algorithm\Manager;
++use Cose\Algorithm\Signature\ECDSA\ES256;
++use Cose\Algorithm\Signature\ECDSA\ES512;
++use Cose\Algorithm\Signature\EdDSA\Ed25519;
++use Cose\Algorithm\Signature\RSA\PS256;
++use Cose\Algorithm\Signature\RSA\PS512;
++use Cose\Algorithm\Signature\RSA\RS256;
++use Cose\Algorithm\Signature\RSA\RS512;
+ use PhpMyAdmin\TwoFactor;
+ use Psr\Http\Message\ServerRequestInterface;
++use Symfony\Component\Uid\Uuid;
++use Webauthn\AttestationStatement\AttestationObjectLoader;
++use Webauthn\AttestationStatement\AttestationStatementSupportManager;
++use Webauthn\AttestationStatement\NoneAttestationStatementSupport;
++use Webauthn\AuthenticatorAssertionResponse;
++use Webauthn\AuthenticatorAssertionResponseValidator;
++use Webauthn\AuthenticatorAttestationResponse;
++use Webauthn\AuthenticatorAttestationResponseValidator;
++use Webauthn\AuthenticatorDataLoader;
+ use Webauthn\AuthenticatorSelectionCriteria;
++use Webauthn\CeremonyStep\CeremonyStepManagerFactory;
++use Webauthn\CollectedClientData;
++use Webauthn\CredentialRecord;
++use Webauthn\PublicKeyCredential;
+ use Webauthn\PublicKeyCredentialCreationOptions;
+ use Webauthn\PublicKeyCredentialDescriptor;
++use Webauthn\PublicKeyCredentialParameters;
+ use Webauthn\PublicKeyCredentialRequestOptions;
+ use Webauthn\PublicKeyCredentialRpEntity;
+-use Webauthn\PublicKeyCredentialSource;
+-use Webauthn\PublicKeyCredentialSourceRepository;
+ use Webauthn\PublicKeyCredentialUserEntity;
+-use Webauthn\Server as WebauthnServer;
+ use Webauthn\TrustPath\EmptyTrustPath;
+ use Webmozart\Assert\Assert;
+ 
++use function array_key_exists;
+ use function array_map;
+-use function base64_encode;
++use function hash_equals;
+ use function json_decode;
++use function mb_strlen;
++use function random_bytes;
++use function rtrim;
+ use function sodium_base642bin;
+ use function sodium_bin2base64;
++use function str_ends_with;
+ 
++use const JSON_THROW_ON_ERROR;
+ use const SODIUM_BASE64_VARIANT_ORIGINAL;
+ use const SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING;
+ 
++/**
++ * Web Authentication API server backed by web-auth/webauthn-lib 5.x.
++ *
++ * Wire formats match the server it replaces: challenges and user IDs are
++ * standard base64 of the raw bytes, stored credentials are keyed by standard
++ * base64 of the credential ID and hold unpadded base64url fields.
++ */
+ final class WebauthnLibServer implements Server
+ {
+-    /** @var TwoFactor */
+-    private $twofactor;
++    private const TIMEOUT = 60000;
++    private const CHALLENGE_SIZE = 32;
+ 
+-    public function __construct(TwoFactor $twofactor)
++    /** COSE algorithm identifiers, in order of preference */
++    private const ALGORITHMS = [-257, -259, -37, -39, -7, -36, -8];
++
++    public function __construct(private TwoFactor $twofactor)
+     {
+-        $this->twofactor = $twofactor;
+     }
+ 
++    /** @inheritDoc */
+     public function getCredentialCreationOptions(string $userName, string $userId, string $relyingPartyId): array
+     {
+-        $userEntity = new PublicKeyCredentialUserEntity($userName, $userId, $userName);
+-        $relyingPartyEntity = new PublicKeyCredentialRpEntity('phpMyAdmin (' . $relyingPartyId . ')', $relyingPartyId);
+-        $publicKeyCredentialSourceRepository = $this->createPublicKeyCredentialSourceRepository();
+-        $server = new WebauthnServer($relyingPartyEntity, $publicKeyCredentialSourceRepository);
+-        $publicKeyCredentialCreationOptions = $server->generatePublicKeyCredentialCreationOptions(
+-            $userEntity,
+-            PublicKeyCredentialCreationOptions::ATTESTATION_CONVEYANCE_PREFERENCE_NONE,
+-            [],
+-            AuthenticatorSelectionCriteria::createFromArray([
+-                'authenticatorAttachment' => 'cross-platform',
+-                'userVerification' => 'discouraged',
+-            ])
++        $publicKeyCredentialCreationOptions = $this->getPublicKeyCredentialCreationOptions(
++            $userName,
++            $userId,
++            $relyingPartyId,
++            random_bytes(self::CHALLENGE_SIZE),
+         );
+-        /** @psalm-var array{
+-         *   challenge: non-empty-string,
+-         *   rp: array{name: non-empty-string, id: non-empty-string},
+-         *   user: array{id: non-empty-string, name: non-empty-string, displayName: non-empty-string},
+-         *   pubKeyCredParams: list<array{alg: int, type: 'public-key'}>,
+-         *   authenticatorSelection: array<string, string>,
+-         *   timeout: positive-int,
+-         *   attestation: non-empty-string
+-         * } $creationOptions */
+-        $creationOptions = $publicKeyCredentialCreationOptions->jsonSerialize();
+-        $creationOptions['challenge'] = sodium_bin2base64(
+-            sodium_base642bin($creationOptions['challenge'], SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING),
+-            SODIUM_BASE64_VARIANT_ORIGINAL
++
++        $pubKeyCredParams = array_map(
++            static fn (PublicKeyCredentialParameters $param): array => ['type' => 'public-key', 'alg' => $param->alg],
++            $publicKeyCredentialCreationOptions->pubKeyCredParams,
+         );
+-        Assert::stringNotEmpty($creationOptions['challenge']);
++        $authenticatorSelection = $publicKeyCredentialCreationOptions->authenticatorSelection;
++        Assert::notNull($authenticatorSelection);
+ 
+-        return $creationOptions;
++        return [
++            'challenge' => sodium_bin2base64(
++                $publicKeyCredentialCreationOptions->challenge,
++                SODIUM_BASE64_VARIANT_ORIGINAL,
++            ),
++            'rp' => [
++                'name' => $publicKeyCredentialCreationOptions->rp->name,
++                'id' => $publicKeyCredentialCreationOptions->rp->id ?? '',
++            ],
++            'user' => [
++                'id' => sodium_bin2base64($publicKeyCredentialCreationOptions->user->id, SODIUM_BASE64_VARIANT_ORIGINAL),
++                'name' => $publicKeyCredentialCreationOptions->user->name,
++                'displayName' => $publicKeyCredentialCreationOptions->user->displayName,
++            ],
++            'pubKeyCredParams' => $pubKeyCredParams,
++            'authenticatorSelection' => [
++                'userVerification' => $authenticatorSelection->userVerification,
++                'authenticatorAttachment' => $authenticatorSelection->authenticatorAttachment ?? '',
++            ],
++            'timeout' => self::TIMEOUT,
++            'attestation' => $publicKeyCredentialCreationOptions->attestation,
++        ];
+     }
+ 
++    /** @inheritDoc */
+     public function getCredentialRequestOptions(
+         string $userName,
+         string $userId,
+         string $relyingPartyId,
+-        array $allowedCredentials
++        array $allowedCredentials,
+     ): array {
+-        $userEntity = new PublicKeyCredentialUserEntity($userName, $userId, $userName);
+-        $relyingPartyEntity = new PublicKeyCredentialRpEntity('phpMyAdmin (' . $relyingPartyId . ')', $relyingPartyId);
+-        $publicKeyCredentialSourceRepository = $this->createPublicKeyCredentialSourceRepository();
+-        $server = new WebauthnServer($relyingPartyEntity, $publicKeyCredentialSourceRepository);
+-        $credentialSources = $publicKeyCredentialSourceRepository->findAllForUserEntity($userEntity);
+-        $allowedCredentials = array_map(
+-            static function (PublicKeyCredentialSource $credential): PublicKeyCredentialDescriptor {
+-                return $credential->getPublicKeyCredentialDescriptor();
+-            },
+-            $credentialSources
+-        );
+-        $publicKeyCredentialRequestOptions = $server->generatePublicKeyCredentialRequestOptions(
+-            'discouraged',
+-            $allowedCredentials
++        $publicKeyCredentialRequestOptions = $this->getPublicKeyCredentialRequestOptions(
++            $userName,
++            $userId,
++            $relyingPartyId,
++            random_bytes(self::CHALLENGE_SIZE),
+         );
+-        /**
+-         * @psalm-var array{
+-         *   challenge: string,
+-         *   allowCredentials?: list<array{id: non-empty-string, type: non-empty-string}>
+-         * } $requestOptions
+-         */
+-        $requestOptions = $publicKeyCredentialRequestOptions->jsonSerialize();
+-        $requestOptions['challenge'] = sodium_bin2base64(
+-            sodium_base642bin($requestOptions['challenge'], SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING),
+-            SODIUM_BASE64_VARIANT_ORIGINAL
++
++        $allowCredentials = array_map(
++            static fn (PublicKeyCredentialDescriptor $credential): array => [
++                'type' => $credential->type,
++                'id' => sodium_bin2base64($credential->id, SODIUM_BASE64_VARIANT_ORIGINAL),
++            ],
++            $publicKeyCredentialRequestOptions->allowCredentials,
+         );
+-        if (isset($requestOptions['allowCredentials'])) {
+-            foreach ($requestOptions['allowCredentials'] as $key => $credential) {
+-                $requestOptions['allowCredentials'][$key]['id'] = sodium_bin2base64(
+-                    sodium_base642bin($credential['id'], SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING),
+-                    SODIUM_BASE64_VARIANT_ORIGINAL
+-                );
+-            }
+-        }
+ 
+-        return $requestOptions;
++        return [
++            'challenge' => sodium_bin2base64($publicKeyCredentialRequestOptions->challenge, SODIUM_BASE64_VARIANT_ORIGINAL),
++            'rpId' => $relyingPartyId,
++            'userVerification' => $publicKeyCredentialRequestOptions->userVerification ?? '',
++            'allowCredentials' => $allowCredentials,
++            'timeout' => self::TIMEOUT,
++        ];
+     }
+ 
++    /** @inheritDoc */
+     public function parseAndValidateAssertionResponse(
+         string $assertionResponseJson,
+         array $allowedCredentials,
+         string $challenge,
+-        ServerRequestInterface $request
++        ServerRequestInterface $request,
+     ): void {
+         Assert::string($this->twofactor->config['settings']['userHandle']);
+         $userHandle = sodium_base642bin(
+             $this->twofactor->config['settings']['userHandle'],
+-            SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING
++            SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING,
+         );
+-        $userEntity = new PublicKeyCredentialUserEntity(
++        $host = $request->getUri()->getHost();
++
++        $publicKeyCredentialRequestOptions = $this->getPublicKeyCredentialRequestOptions(
+             $this->twofactor->user,
+             $userHandle,
+-            $this->twofactor->user
++            $host,
++            sodium_base642bin($challenge, SODIUM_BASE64_VARIANT_ORIGINAL),
+         );
+-        $host = $request->getUri()->getHost();
+-        $relyingPartyEntity = new PublicKeyCredentialRpEntity('phpMyAdmin (' . $host . ')', $host);
+-        $publicKeyCredentialSourceRepository = $this->createPublicKeyCredentialSourceRepository();
+-        $server = new WebauthnServer($relyingPartyEntity, $publicKeyCredentialSourceRepository);
+-        $requestOptions = PublicKeyCredentialRequestOptions::createFromArray([
+-            'challenge' => $challenge,
+-            'allowCredentials' => $allowedCredentials,
+-            'rpId' => $host,
+-            'timeout' => 60000,
+-        ]);
+-        Assert::isInstanceOf($requestOptions, PublicKeyCredentialRequestOptions::class);
+-        $server->loadAndCheckAssertionResponse(
+-            $assertionResponseJson,
+-            $requestOptions,
+-            $userEntity,
+-            $request
++
++        $publicKeyCredential = $this->getPublicKeyCredential($assertionResponseJson);
++        $authenticatorResponse = $publicKeyCredential->response;
++        Assert::isInstanceOf(
++            $authenticatorResponse,
++            AuthenticatorAssertionResponse::class,
++            'Not an authenticator assertion response',
++        );
++
++        $credentialRecord = $this->findCredentialByCredentialId($publicKeyCredential->rawId);
++        Assert::notNull($credentialRecord);
++
++        $csmFactory = new CeremonyStepManagerFactory();
++        $csmFactory->setAlgorithmManager(self::getAssertionAlgorithmManager());
++        $authenticatorAssertionResponseValidator = AuthenticatorAssertionResponseValidator::create(
++            $csmFactory->requestCeremony(),
++        );
++
++        $credential = $authenticatorAssertionResponseValidator->check(
++            $credentialRecord,
++            $authenticatorResponse,
++            $publicKeyCredentialRequestOptions,
++            $host,
++            $userHandle,
+         );
++
++        $this->saveCredentialRecord($credential);
+     }
+ 
++    /** @inheritDoc */
+     public function parseAndValidateAttestationResponse(
+         string $attestationResponse,
+         string $credentialCreationOptions,
+-        ServerRequestInterface $request
++        ServerRequestInterface $request,
+     ): array {
+-        $creationOptions = json_decode($credentialCreationOptions, true);
++        $creationOptions = json_decode($credentialCreationOptions, true, flags: JSON_THROW_ON_ERROR);
+         Assert::isArray($creationOptions);
+         Assert::keyExists($creationOptions, 'challenge');
++        Assert::stringNotEmpty($creationOptions['challenge']);
+         Assert::keyExists($creationOptions, 'user');
+         Assert::isArray($creationOptions['user']);
+         Assert::keyExists($creationOptions['user'], 'id');
++        Assert::stringNotEmpty($creationOptions['user']['id']);
+         $host = $request->getUri()->getHost();
+-        $relyingPartyEntity = new PublicKeyCredentialRpEntity('phpMyAdmin (' . $host . ')', $host);
+-        $publicKeyCredentialSourceRepository = $this->createPublicKeyCredentialSourceRepository();
+-        $server = new WebauthnServer($relyingPartyEntity, $publicKeyCredentialSourceRepository);
+-        $creationOptionsArray = [
+-            'rp' => ['name' => 'phpMyAdmin (' . $host . ')', 'id' => $host],
+-            'pubKeyCredParams' => [
+-                ['alg' => -257, 'type' => 'public-key'], // RS256
+-                ['alg' => -259, 'type' => 'public-key'], // RS512
+-                ['alg' => -37, 'type' => 'public-key'], // PS256
+-                ['alg' => -39, 'type' => 'public-key'], // PS512
+-                ['alg' => -7, 'type' => 'public-key'], // ES256
+-                ['alg' => -36, 'type' => 'public-key'], // ES512
+-                ['alg' => -8, 'type' => 'public-key'], // EdDSA
+-            ],
+-            'challenge' => $creationOptions['challenge'],
+-            'attestation' => 'none',
+-            'user' => [
+-                'name' => $this->twofactor->user,
+-                'id' => $creationOptions['user']['id'],
+-                'displayName' => $this->twofactor->user,
+-            ],
+-            'authenticatorSelection' => [
+-                'authenticatorAttachment' => 'cross-platform',
+-                'userVerification' => 'discouraged',
+-            ],
+-            'timeout' => 60000,
+-        ];
+-        $credentialCreationOptions = PublicKeyCredentialCreationOptions::createFromArray($creationOptionsArray);
+-        Assert::isInstanceOf($credentialCreationOptions, PublicKeyCredentialCreationOptions::class);
+-        $publicKeyCredentialSource = $server->loadAndCheckAttestationResponse(
+-            $attestationResponse,
+-            $credentialCreationOptions,
+-            $request
++
++        $publicKeyCredentialCreationOptions = $this->getPublicKeyCredentialCreationOptions(
++            $this->twofactor->user,
++            sodium_base642bin($creationOptions['user']['id'], SODIUM_BASE64_VARIANT_ORIGINAL),
++            $host,
++            sodium_base642bin($creationOptions['challenge'], SODIUM_BASE64_VARIANT_ORIGINAL),
++        );
++
++        $publicKeyCredential = $this->getPublicKeyCredential($attestationResponse);
++        $authenticatorResponse = $publicKeyCredential->response;
++        Assert::isInstanceOf(
++            $authenticatorResponse,
++            AuthenticatorAttestationResponse::class,
++            'Not an authenticator attestation response',
+         );
+ 
+-        return $publicKeyCredentialSource->jsonSerialize();
++        $csmFactory = new CeremonyStepManagerFactory();
++        $authenticatorAttestationResponseValidator = AuthenticatorAttestationResponseValidator::create(
++            $csmFactory->creationCeremony(),
++        );
++
++        $credentialRecord = $authenticatorAttestationResponseValidator->check(
++            $authenticatorResponse,
++            $publicKeyCredentialCreationOptions,
++            $host,
++        );
++
++        return $this->normalizeCredentialRecord($credentialRecord);
+     }
+ 
+-    private function createPublicKeyCredentialSourceRepository(): PublicKeyCredentialSourceRepository
++    private function findCredentialByCredentialId(string $publicKeyCredentialId): CredentialRecord|null
+     {
+-        return new class ($this->twofactor) implements PublicKeyCredentialSourceRepository {
+-            /** @var TwoFactor */
+-            private $twoFactor;
++        $credentials = $this->readCredentialsFromConfig();
++        $credentialId = sodium_bin2base64($publicKeyCredentialId, SODIUM_BASE64_VARIANT_ORIGINAL);
++        if (isset($credentials[$credentialId])) {
++            return $this->getCredentialRecord($credentials[$credentialId]);
++        }
++
++        return null;
++    }
+ 
+-            public function __construct(TwoFactor $twoFactor)
+-            {
+-                $this->twoFactor = $twoFactor;
++    /** @return CredentialRecord[] */
++    private function findCredentialsForUserHandle(string $userHandle): array
++    {
++        $records = [];
++        foreach ($this->readCredentialsFromConfig() as $data) {
++            $record = $this->getCredentialRecord($data);
++            if ($record->userHandle !== $userHandle) {
++                continue;
+             }
+ 
+-            public function findOneByCredentialId(string $publicKeyCredentialId): ?PublicKeyCredentialSource
+-            {
+-                $data = $this->read();
+-                if (isset($data[base64_encode($publicKeyCredentialId)])) {
+-                    return PublicKeyCredentialSource::createFromArray($data[base64_encode($publicKeyCredentialId)]);
+-                }
++            $records[] = $record;
++        }
+ 
+-                return null;
+-            }
++        return $records;
++    }
+ 
+-            /**
+-             * @return PublicKeyCredentialSource[]
+-             */
+-            public function findAllForUserEntity(PublicKeyCredentialUserEntity $publicKeyCredentialUserEntity): array
+-            {
+-                $sources = [];
+-                foreach ($this->read() as $data) {
+-                    $source = PublicKeyCredentialSource::createFromArray($data);
+-                    if ($source->getUserHandle() !== $publicKeyCredentialUserEntity->getId()) {
+-                        continue;
+-                    }
+-
+-                    $sources[] = $source;
+-                }
+-
+-                return $sources;
+-            }
++    private function saveCredentialRecord(CredentialRecord $credentialRecord): void
++    {
++        $data = $this->readCredentialsFromConfig();
++        $id = sodium_bin2base64($credentialRecord->publicKeyCredentialId, SODIUM_BASE64_VARIANT_ORIGINAL);
++        $data[$id] = $this->normalizeCredentialRecord($credentialRecord);
++        $this->writeCredentialsToConfig($data);
++    }
+ 
+-            public function saveCredentialSource(PublicKeyCredentialSource $publicKeyCredentialSource): void
+-            {
+-                $data = $this->read();
+-                $id = $publicKeyCredentialSource->getPublicKeyCredentialId();
+-                $data[base64_encode($id)] = $publicKeyCredentialSource->jsonSerialize();
+-                $this->write($data);
++    /** @return mixed[][] */
++    private function readCredentialsFromConfig(): array
++    {
++        /** @psalm-var list<mixed[]> $credentials */
++        $credentials = $this->twofactor->config['settings']['credentials'];
++        foreach ($credentials as &$credential) {
++            if (str_ends_with($credential['userHandle'], '=')) {
++                $credential['userHandle'] = rtrim($credential['userHandle'], '=');
+             }
+ 
+-            /**
+-             * @return mixed[][]
+-             */
+-            private function read(): array
+-            {
+-                /** @psalm-var list<mixed[]> $credentials */
+-                $credentials = $this->twoFactor->config['settings']['credentials'];
+-                foreach ($credentials as &$credential) {
+-                    if (isset($credential['trustPath'])) {
+-                        continue;
+-                    }
+-
+-                    $credential['trustPath'] = ['type' => EmptyTrustPath::class];
+-                }
+-
+-                return $credentials;
++            if (isset($credential['trustPath'])) {
++                continue;
+             }
+ 
+-            /**
+-             * @param mixed[] $data
+-             */
+-            private function write(array $data): void
+-            {
+-                $this->twoFactor->config['settings']['credentials'] = $data;
++            $credential['trustPath'] = ['type' => EmptyTrustPath::class];
++        }
++
++        return $credentials;
++    }
++
++    /** @param mixed[] $data */
++    private function writeCredentialsToConfig(array $data): void
++    {
++        $this->twofactor->config['settings']['credentials'] = $data;
++    }
++
++    private function getPublicKeyCredentialCreationOptions(
++        string $userName,
++        string $userId,
++        string $relyingPartyId,
++        string $challenge,
++    ): PublicKeyCredentialCreationOptions {
++        $relyingPartyEntity = PublicKeyCredentialRpEntity::create(
++            'phpMyAdmin (' . $relyingPartyId . ')',
++            $relyingPartyId,
++        );
++        $userEntity = PublicKeyCredentialUserEntity::create($userName, $userId, $userName);
++
++        $publicKeyCredentialParameters = array_map(
++            static fn (int $alg): PublicKeyCredentialParameters => PublicKeyCredentialParameters::createPk($alg),
++            self::ALGORITHMS,
++        );
++
++        $authenticatorSelection = AuthenticatorSelectionCriteria::create(
++            AuthenticatorSelectionCriteria::AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM,
++            AuthenticatorSelectionCriteria::USER_VERIFICATION_REQUIREMENT_DISCOURAGED,
++        );
++
++        return PublicKeyCredentialCreationOptions::create(
++            $relyingPartyEntity,
++            $userEntity,
++            $challenge,
++            $publicKeyCredentialParameters,
++            $authenticatorSelection,
++            PublicKeyCredentialCreationOptions::ATTESTATION_CONVEYANCE_PREFERENCE_NONE,
++            timeout: self::TIMEOUT,
++        );
++    }
++
++    /**
++     * Verifies assertions with every algorithm in ALGORITHMS, not only the webauthn-lib defaults (ES256 and RS256).
++     * An unknown identifier throws, so the list above and this mapping cannot drift apart silently.
++     */
++    private static function getAssertionAlgorithmManager(): Manager
++    {
++        return Manager::create()->add(...array_map(
++            static fn (int $alg): Algorithm => match ($alg) {
++                -7 => ES256::create(),
++                -36 => ES512::create(),
++                -257 => RS256::create(),
++                -259 => RS512::create(),
++                -37 => PS256::create(),
++                -39 => PS512::create(),
++                -8 => Ed25519::create(),
++            },
++            self::ALGORITHMS,
++        ));
++    }
++
++    private function getPublicKeyCredentialRequestOptions(
++        string $userName,
++        string $userId,
++        string $relyingPartyId,
++        string $challenge,
++    ): PublicKeyCredentialRequestOptions {
++        $userEntity = PublicKeyCredentialUserEntity::create($userName, $userId, $userName);
++        $credentialRecords = $this->findCredentialsForUserHandle($userEntity->id);
++
++        $allowedPublicKeyCredentials = array_map(
++            static fn (CredentialRecord $credential): PublicKeyCredentialDescriptor => $credential->getPublicKeyCredentialDescriptor(),
++            $credentialRecords,
++        );
++
++        return PublicKeyCredentialRequestOptions::create(
++            $challenge,
++            $relyingPartyId,
++            $allowedPublicKeyCredentials,
++            PublicKeyCredentialRequestOptions::USER_VERIFICATION_REQUIREMENT_DISCOURAGED,
++            self::TIMEOUT,
++        );
++    }
++
++    private function getPublicKeyCredential(string $json): PublicKeyCredential
++    {
++        $data = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
++        Assert::isArray($data);
++
++        Assert::keyExists($data, 'id');
++        Assert::keyExists($data, 'rawId');
++        Assert::stringNotEmpty($data['id']);
++        Assert::stringNotEmpty($data['rawId']);
++        $id = sodium_base642bin($data['id'], SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING);
++        $rawId = sodium_base642bin($data['rawId'], SODIUM_BASE64_VARIANT_ORIGINAL);
++        Assert::true(hash_equals($id, $rawId));
++
++        $type = 'public-key';
++        Assert::keyExists($data, 'type');
++        Assert::same($data['type'], $type);
++
++        Assert::keyExists($data, 'response');
++        Assert::isArray($data['response']);
++        $response = $data['response'];
++
++        Assert::keyExists($response, 'clientDataJSON');
++        Assert::stringNotEmpty($response['clientDataJSON']);
++        $clientDataJSON = sodium_base642bin($response['clientDataJSON'], SODIUM_BASE64_VARIANT_ORIGINAL);
++        $clientData = json_decode($clientDataJSON, true, flags: JSON_THROW_ON_ERROR);
++        Assert::isArray($clientData);
++        $collectedClientData = CollectedClientData::create($clientDataJSON, $clientData);
++
++        if (array_key_exists('attestationObject', $response)) {
++            Assert::stringNotEmpty($response['attestationObject']);
++            $attestationStatementSupportManager = new AttestationStatementSupportManager();
++            $attestationStatementSupportManager->add(new NoneAttestationStatementSupport());
++            $attestationObjectLoader = AttestationObjectLoader::create($attestationStatementSupportManager);
++            $attestationObject = $attestationObjectLoader->load($response['attestationObject']);
++
++            return PublicKeyCredential::create(
++                $type,
++                $rawId,
++                AuthenticatorAttestationResponse::create($collectedClientData, $attestationObject),
++            );
++        }
++
++        if (array_key_exists('signature', $response)) {
++            Assert::stringNotEmpty($response['signature']);
++            $signature = sodium_base642bin($response['signature'], SODIUM_BASE64_VARIANT_ORIGINAL);
++
++            Assert::keyExists($response, 'authenticatorData');
++            Assert::stringNotEmpty($response['authenticatorData']);
++            $authDataLoader = AuthenticatorDataLoader::create();
++            $authenticatorData = $authDataLoader->load(
++                sodium_base642bin($response['authenticatorData'], SODIUM_BASE64_VARIANT_ORIGINAL),
++            );
++
++            // The browser sends an empty string when the authenticator returns no user handle.
++            $userHandle = null;
++            if (isset($response['userHandle']) && $response['userHandle'] !== '') {
++                Assert::string($response['userHandle']);
++                $userHandle = sodium_base642bin($response['userHandle'], SODIUM_BASE64_VARIANT_ORIGINAL);
+             }
+-        };
++
++            return PublicKeyCredential::create(
++                $type,
++                $rawId,
++                AuthenticatorAssertionResponse::create(
++                    $collectedClientData,
++                    $authenticatorData,
++                    $signature,
++                    $userHandle,
++                ),
++            );
++        }
++
++        throw new WebAuthnException('Unable to create the response object.');
++    }
++
++    /** @param array<mixed> $credential */
++    private function getCredentialRecord(array $credential): CredentialRecord
++    {
++        Assert::keyExists($credential, 'publicKeyCredentialId');
++        Assert::string($credential['publicKeyCredentialId']);
++        Assert::keyExists($credential, 'type');
++        Assert::string($credential['type']);
++        Assert::keyExists($credential, 'transports');
++        Assert::isArray($credential['transports']);
++        Assert::allString($credential['transports']);
++        Assert::keyExists($credential, 'attestationType');
++        Assert::string($credential['attestationType']);
++        Assert::keyExists($credential, 'aaguid');
++        Assert::string($credential['aaguid']);
++        Assert::true(mb_strlen($credential['aaguid'], '8bit') === 36);
++        Assert::keyExists($credential, 'credentialPublicKey');
++        Assert::string($credential['credentialPublicKey']);
++        Assert::keyExists($credential, 'userHandle');
++        Assert::string($credential['userHandle']);
++        Assert::keyExists($credential, 'counter');
++        Assert::integer($credential['counter']);
++        // Records stored before the flag was kept have no value; null means the flag is not checked
++        $backupEligible = null;
++        if (isset($credential['backupEligible'])) {
++            Assert::boolean($credential['backupEligible']);
++            $backupEligible = $credential['backupEligible'];
++        }
++
++        return CredentialRecord::create(
++            sodium_base642bin($credential['publicKeyCredentialId'], SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING),
++            $credential['type'],
++            $credential['transports'],
++            $credential['attestationType'],
++            EmptyTrustPath::create(),
++            Uuid::fromString($credential['aaguid']),
++            sodium_base642bin($credential['credentialPublicKey'], SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING),
++            sodium_base642bin($credential['userHandle'], SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING),
++            $credential['counter'],
++            backupEligible: $backupEligible,
++        );
++    }
++
++    /** @return array<string, mixed> */
++    private function normalizeCredentialRecord(CredentialRecord $credential): array
++    {
++        return [
++            'publicKeyCredentialId' => sodium_bin2base64(
++                $credential->publicKeyCredentialId,
++                SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING,
++            ),
++            'type' => $credential->type,
++            'transports' => $credential->transports,
++            'attestationType' => $credential->attestationType,
++            'trustPath' => ['type' => EmptyTrustPath::class],
++            'aaguid' => (string) $credential->aaguid,
++            'credentialPublicKey' => sodium_bin2base64(
++                $credential->credentialPublicKey,
++                SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING,
++            ),
++            'userHandle' => sodium_bin2base64($credential->userHandle, SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING),
++            'counter' => $credential->counter,
++            'backupEligible' => $credential->backupEligible,
++            'otherUI' => $credential->otherUI,
++        ];
+     }
+ }
+diff --git a/test/classes/WebAuthn/WebauthnLibServerTest.php b/test/classes/WebAuthn/WebauthnLibServerTest.php
+index ddd77a2..0cfe953 100644
+--- a/test/classes/WebAuthn/WebauthnLibServerTest.php
++++ b/test/classes/WebAuthn/WebauthnLibServerTest.php
+@@ -9,20 +9,49 @@
+ use PhpMyAdmin\WebAuthn\WebauthnLibServer;
+ use PHPUnit\Framework\TestCase;
+ use Psr\Http\Message\UriInterface;
+-use Webauthn\Server as WebauthnServer;
++use Webauthn\Exception\AuthenticatorResponseVerificationException;
++use Webauthn\Exception\InvalidUserHandleException;
++use Webauthn\PublicKeyCredential;
+ 
+ use function base64_encode;
++use function chr;
+ use function class_exists;
++use function hash;
++use function json_encode;
++use function openssl_pkey_get_details;
++use function openssl_pkey_new;
++use function openssl_sign;
++use function pack;
++use function random_bytes;
++use function rtrim;
++use function str_pad;
++use function str_repeat;
++use function str_replace;
++use function strlen;
++use function strtr;
++
++use const JSON_THROW_ON_ERROR;
++use const OPENSSL_ALGO_SHA256;
++use const OPENSSL_ALGO_SHA512;
++use const OPENSSL_KEYTYPE_EC;
++use const OPENSSL_KEYTYPE_RSA;
++use const STR_PAD_LEFT;
+ 
+ /**
+  * @covers \PhpMyAdmin\WebAuthn\WebauthnLibServer
+  */
+ final class WebauthnLibServerTest extends TestCase
+ {
++    private const ES256_CHALLENGE = 'G0JbLLndef3a0Iy3S2sSQA8uO4SO/ze6FZMAuPI6+xI=';
++
++    private const ES256_CREDENTIAL_KEY = 'eHouz/Zi7+BmByHjJ/tx9h4a1WZsK4IzUmgGjkhyOodPGAyUqUp/B9yUkflXY3yHWsNtsrgCXQ3HjAIFUeZB+w==';
++
++    private const ES256_CREDENTIAL_ID = 'eHouz_Zi7-BmByHjJ_tx9h4a1WZsK4IzUmgGjkhyOodPGAyUqUp_B9yUkflXY3yHWsNtsrgCXQ3HjAIFUeZB-w';
++
+     protected function setUp(): void
+     {
+         parent::setUp();
+-        if (class_exists(WebauthnServer::class)) {
++        if (class_exists(PublicKeyCredential::class)) {
+             return;
+         }
+ 
+@@ -90,54 +119,18 @@ public function testGetCredentialRequestOptions(): void
+ 
+     /**
+      * @see https://github.com/web-auth/webauthn-framework/blob/v3.3.12/tests/library/Functional/AssertionTest.php#L46
+-     *
+-     * @requires extension bcmath
+      */
+     public function testParseAndValidateAssertionResponse(): void
+     {
+-        $twoFactor = self::createStub(TwoFactor::class);
+-        $twoFactor->user = 'foo';
+-        $twoFactor->config = [
+-            'backend' => 'WebAuthn',
+-            'settings' => [
+-                'userHandle' => 'Zm9v',
+-                'credentials' => [
+-                    'eHouz/Zi7+BmByHjJ/tx9h4a1WZsK4IzUmgGjkhyOodPGAyUqUp/B9yUkflXY3yHWsNtsrgCXQ3HjAIFUeZB+w==' => [
+-                        // phpcs:ignore Generic.Files.LineLength.TooLong
+-                        'publicKeyCredentialId' => 'eHouz_Zi7-BmByHjJ_tx9h4a1WZsK4IzUmgGjkhyOodPGAyUqUp_B9yUkflXY3yHWsNtsrgCXQ3HjAIFUeZB-w',
+-                        'type' => 'public-key',
+-                        'transports' => [],
+-                        'attestationType' => 'none',
+-                        'aaguid' => '00000000-0000-0000-0000-000000000000',
+-                        // phpcs:ignore Generic.Files.LineLength.TooLong
+-                        'credentialPublicKey' => 'pQECAyYgASFYIJV56vRrFusoDf9hm3iDmllcxxXzzKyO9WruKw4kWx7zIlgg_nq63l8IMJcIdKDJcXRh9hoz0L-nVwP1Oxil3_oNQYs',
+-                        'userHandle' => 'Zm9v',
+-                        'counter' => 100,
+-                        'otherUI' => null,
+-                    ],
+-                ],
+-            ],
+-        ];
+-
++        $twoFactor = $this->createEs256TwoFactor();
+         $server = new WebauthnLibServer($twoFactor);
+ 
+-        $uriStub = self::createStub(UriInterface::class);
+-        $uriStub->method('getHost')->willReturn('localhost');
+-        $request = self::createStub(ServerRequest::class);
+-        $request->method('getUri')->willReturn($uriStub);
+-
+-        // phpcs:ignore Generic.Files.LineLength.TooLong
+-        $authenticatorResponse = '{"id":"eHouz_Zi7-BmByHjJ_tx9h4a1WZsK4IzUmgGjkhyOodPGAyUqUp_B9yUkflXY3yHWsNtsrgCXQ3HjAIFUeZB-w","type":"public-key","rawId":"eHouz/Zi7+BmByHjJ/tx9h4a1WZsK4IzUmgGjkhyOodPGAyUqUp/B9yUkflXY3yHWsNtsrgCXQ3HjAIFUeZB+w==","response":{"authenticatorData":"SZYN5YgOjGh0NBcPZHZgW4/krrmihjLHmVzzuoMdl2MBAAAAew==","clientDataJSON":"eyJjaGFsbGVuZ2UiOiJHMEpiTExuZGVmM2EwSXkzUzJzU1FBOHVPNFNPX3plNkZaTUF1UEk2LXhJIiwiY2xpZW50RXh0ZW5zaW9ucyI6e30sImhhc2hBbGdvcml0aG0iOiJTSEEtMjU2Iiwib3JpZ2luIjoiaHR0cHM6Ly9sb2NhbGhvc3Q6ODQ0MyIsInR5cGUiOiJ3ZWJhdXRobi5nZXQifQ==","signature":"MEUCIEY/vcNkbo/LdMTfLa24ZYLlMMVMRd8zXguHBvqud9AJAiEAwCwpZpvcMaqCrwv85w/8RGiZzE+gOM61ffxmgEDeyhM=","userHandle":null}}';
+-        $challenge = 'G0JbLLndef3a0Iy3S2sSQA8uO4SO/ze6FZMAuPI6+xI=';
+-
+-        $allowedCredentials = [
+-            [
+-                'type' => 'public-key',
+-                'id' => 'eHouz_Zi7-BmByHjJ_tx9h4a1WZsK4IzUmgGjkhyOodPGAyUqUp_B9yUkflXY3yHWsNtsrgCXQ3HjAIFUeZB-w',
+-            ],
+-        ];
+-
+-        $server->parseAndValidateAssertionResponse($authenticatorResponse, $allowedCredentials, $challenge, $request);
++        $server->parseAndValidateAssertionResponse(
++            self::es256AssertionResponse(),
++            self::es256AllowedCredentials(),
++            self::ES256_CHALLENGE,
++            $this->createRequest(),
++        );
+ 
+         /**
+          * @psalm-suppress TypeDoesNotContainType
+@@ -157,6 +150,7 @@ public function testParseAndValidateAssertionResponse(): void
+                     'credentialPublicKey' => 'pQECAyYgASFYIJV56vRrFusoDf9hm3iDmllcxxXzzKyO9WruKw4kWx7zIlgg_nq63l8IMJcIdKDJcXRh9hoz0L-nVwP1Oxil3_oNQYs',
+                     'userHandle' => 'Zm9v',
+                     'counter' => 123,
++                    'backupEligible' => false,
+                     'otherUI' => null,
+                 ],
+             ],
+@@ -164,6 +158,98 @@ public function testParseAndValidateAssertionResponse(): void
+         );
+     }
+ 
++    /**
++     * The browser sends an empty string for a missing user handle, so both forms of "absent" must pass.
++     * A handle that matches the stored one must also pass.
++     *
++     * @dataProvider userHandleProvider
++     */
++    public function testParseAndValidateAssertionResponseAcceptsUserHandle(string $userHandleJson): void
++    {
++        $twoFactor = $this->createEs256TwoFactor();
++        $server = new WebauthnLibServer($twoFactor);
++
++        $server->parseAndValidateAssertionResponse(
++            str_replace('"userHandle":null', '"userHandle":' . $userHandleJson, self::es256AssertionResponse()),
++            self::es256AllowedCredentials(),
++            self::ES256_CHALLENGE,
++            $this->createRequest(),
++        );
++
++        self::assertSame(123, $twoFactor->config['settings']['credentials'][self::ES256_CREDENTIAL_KEY]['counter']);
++    }
++
++    /** @return array<string, array{string}> */
++    public static function userHandleProvider(): array
++    {
++        return [
++            'absent (null)' => ['null'],
++            'absent (empty string sent by the browser)' => ['""'],
++            'matching the stored user handle' => ['"Zm9v"'],
++        ];
++    }
++
++    /**
++     * A response user handle that differs from the stored one must fail the consistency check.
++     * The signature covers only authenticatorData and clientDataJSON, so the signature itself still verifies.
++     */
++    public function testParseAndValidateAssertionResponseRejectsMismatchedUserHandle(): void
++    {
++        $twoFactor = $this->createEs256TwoFactor();
++        $server = new WebauthnLibServer($twoFactor);
++
++        // base64 of "bar", while the stored credential and the configured handle are "foo"
++        $response = str_replace('"userHandle":null', '"userHandle":"YmFy"', self::es256AssertionResponse());
++
++        self::expectException(InvalidUserHandleException::class);
++        $server->parseAndValidateAssertionResponse(
++            $response,
++            self::es256AllowedCredentials(),
++            self::ES256_CHALLENGE,
++            $this->createRequest(),
++        );
++    }
++
++    /**
++     * Credentials made with algorithms outside the webauthn-lib defaults (ES256 and RS256) must verify,
++     * because the assertion verifier is configured for every algorithm the adapter advertises.
++     *
++     * @dataProvider nonDefaultAlgorithmProvider
++     */
++    public function testParseAndValidateAssertionResponseWithNonDefaultAlgorithm(string $algorithm): void
++    {
++        $fixture = $this->createAssertionFixture($algorithm);
++
++        $twoFactor = self::createStub(TwoFactor::class);
++        $twoFactor->user = 'foo';
++        $twoFactor->config = [
++            'backend' => 'WebAuthn',
++            'settings' => [
++                'userHandle' => 'Zm9v',
++                'credentials' => [$fixture['key'] => $fixture['credential']],
++            ],
++        ];
++        $server = new WebauthnLibServer($twoFactor);
++
++        $server->parseAndValidateAssertionResponse(
++            $fixture['response'],
++            [['type' => 'public-key', 'id' => $fixture['id']]],
++            $fixture['challenge'],
++            $this->createRequest(),
++        );
++
++        self::assertSame(1, $twoFactor->config['settings']['credentials'][$fixture['key']]['counter']);
++    }
++
++    /** @return array<string, array{string}> */
++    public static function nonDefaultAlgorithmProvider(): array
++    {
++        return [
++            'ES512' => ['ES512'],
++            'RS512' => ['RS512'],
++        ];
++    }
++
+     /** @see https://github.com/web-auth/webauthn-framework/blob/v3.3.12/tests/library/Functional/NoneAttestationStatementTest.php#L45 */
+     public function testParseAndValidateAttestationResponse(): void
+     {
+@@ -171,10 +257,7 @@ public function testParseAndValidateAttestationResponse(): void
+         $twoFactor->user = '';
+         $twoFactor->config = ['backend' => 'WebAuthn', 'settings' => ['userHandle' => '', 'credentials' => []]];
+ 
+-        $uriStub = self::createStub(UriInterface::class);
+-        $uriStub->method('getHost')->willReturn('localhost');
+-        $request = self::createStub(ServerRequest::class);
+-        $request->method('getUri')->willReturn($uriStub);
++        $request = $this->createRequest();
+ 
+         // phpcs:ignore Generic.Files.LineLength.TooLong
+         $options = '{"rp":{"name":"My Application"},"pubKeyCredParams":[{"type":"public-key","alg":-7}],"challenge":"9WqgpRIYvGMCUYiFT20o1U7hSD193k11zu4tKP7wRcrE26zs1zc4LHyPinvPGS86wu6bDvpwbt8Xp2bQ3VBRSQ==","attestation":"none","user":{"name":"test@foo.com","id":"MJr5sD0WitVwZM0eoSO6kWhyseT67vc3oQdk\/k1VdZQ=","displayName":"Test PublicKeyCredentialUserEntity"},"authenticatorSelection":{"requireResidentKey":false,"userVerification":"preferred"}}';
+@@ -197,9 +280,342 @@ public function testParseAndValidateAttestationResponse(): void
+                 'credentialPublicKey' => 'pQECAyYgASFYIBw_HArIcANWNOBOxq3hH8lrHo9a17nQDxlqwybjDpHEIlggu3QUKIbALqsGuHfJI3LTKJSNmk0YCFb5oz1hjJidRMk',
+                 'userHandle' => 'MJr5sD0WitVwZM0eoSO6kWhyseT67vc3oQdk_k1VdZQ',
+                 'counter' => 0,
++                'backupEligible' => false,
+                 'otherUI' => null,
+             ],
+             $credential
+         );
+     }
++
++    /**
++     * An enrolled credential whose backup-eligible flag is set keeps that value in the stored record. After the record
++     * is reloaded, an assertion reporting the flag as unset must be rejected.
++     */
++    public function testBackupEligibilityRecordedAtEnrollmentIsCheckedAfterReload(): void
++    {
++        $twoFactor = self::createStub(TwoFactor::class);
++        $twoFactor->user = 'foo';
++        $twoFactor->config = ['backend' => 'WebAuthn', 'settings' => ['userHandle' => 'Zm9v', 'credentials' => []]];
++        $enrolled = $this->enrollCredential($twoFactor, true);
++        self::assertTrue($enrolled['record']['backupEligible']);
++
++        $assertion = $this->createAssertion($enrolled, false);
++
++        // A new server reads the stored record, as it does on a later sign-in
++        $server = new WebauthnLibServer($twoFactor);
++        self::expectException(AuthenticatorResponseVerificationException::class);
++        $server->parseAndValidateAssertionResponse(
++            $assertion['response'],
++            [['type' => 'public-key', 'id' => $enrolled['id']]],
++            $assertion['challenge'],
++            $this->createRequest(),
++        );
++    }
++
++    /** An assertion reporting the same backup-eligible flag as at enrollment is accepted after reload. */
++    public function testBackupEligibilityRecordedAtEnrollmentAcceptsMatchingAssertion(): void
++    {
++        $twoFactor = self::createStub(TwoFactor::class);
++        $twoFactor->user = 'foo';
++        $twoFactor->config = ['backend' => 'WebAuthn', 'settings' => ['userHandle' => 'Zm9v', 'credentials' => []]];
++        $enrolled = $this->enrollCredential($twoFactor, true);
++
++        $assertion = $this->createAssertion($enrolled, true);
++
++        $server = new WebauthnLibServer($twoFactor);
++        $server->parseAndValidateAssertionResponse(
++            $assertion['response'],
++            [['type' => 'public-key', 'id' => $enrolled['id']]],
++            $assertion['challenge'],
++            $this->createRequest(),
++        );
++
++        $stored = $twoFactor->config['settings']['credentials'][$enrolled['key']];
++        self::assertSame(2, $stored['counter']);
++        self::assertTrue($stored['backupEligible']);
++    }
++
++    /**
++     * A record stored before the flag was kept has no recorded value. It is not checked, and it takes the value of the
++     * first successful assertion.
++     */
++    public function testLegacyCredentialWithoutBackupEligibilityIsNotChecked(): void
++    {
++        $twoFactor = self::createStub(TwoFactor::class);
++        $twoFactor->user = 'foo';
++        $twoFactor->config = ['backend' => 'WebAuthn', 'settings' => ['userHandle' => 'Zm9v', 'credentials' => []]];
++        $enrolled = $this->enrollCredential($twoFactor, false);
++        unset($twoFactor->config['settings']['credentials'][$enrolled['key']]['backupEligible']);
++
++        $assertion = $this->createAssertion($enrolled, true);
++
++        $server = new WebauthnLibServer($twoFactor);
++        $server->parseAndValidateAssertionResponse(
++            $assertion['response'],
++            [['type' => 'public-key', 'id' => $enrolled['id']]],
++            $assertion['challenge'],
++            $this->createRequest(),
++        );
++
++        self::assertTrue($twoFactor->config['settings']['credentials'][$enrolled['key']]['backupEligible']);
++    }
++
++    /**
++     * Enrolls a fresh ES256 credential through the attestation ceremony and stores the returned record the way the
++     * Two Factor plugin does.
++     *
++     * @return array{id: string, key: string, privateKey: OpenSSLAsymmetricKey, record: array<string, mixed>}
++     */
++    private function enrollCredential(TwoFactor $twoFactor, bool $backupEligible): array
++    {
++        $credentialId = random_bytes(16);
++        $challenge = random_bytes(32);
++        $privateKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
++        $ec = openssl_pkey_get_details($privateKey)['ec'];
++        // COSE EC2 key: kty=2, alg=-7 (ES256), crv=1 (P-256), x, y
++        $coseKey = "\xa5" . self::cborInt(1) . self::cborInt(2)
++            . self::cborInt(3) . self::cborInt(-7)
++            . self::cborInt(-1) . self::cborInt(1)
++            . self::cborInt(-2) . self::cborBytes(str_pad($ec['x'], 32, "\0", STR_PAD_LEFT))
++            . self::cborInt(-3) . self::cborBytes(str_pad($ec['y'], 32, "\0", STR_PAD_LEFT));
++
++        // Flags: user present and attested credential data (0x41), plus backup eligible (0x08) when requested
++        $flags = chr(0x41 | ($backupEligible ? 0x08 : 0x00));
++        $authenticatorData = hash('sha256', 'localhost', true) . $flags . pack('N', 0)
++            . str_repeat("\0", 16)
++            . pack('n', strlen($credentialId)) . $credentialId . $coseKey;
++        // CBOR map {"fmt": "none", "attStmt": {}, "authData": ...}
++        $attestationObject = "\xa3" . "\x63fmt" . "\x64none" . "\x67attStmt" . "\xa0"
++            . "\x68authData" . self::cborBytes($authenticatorData);
++
++        $clientDataJSON = json_encode([
++            'type' => 'webauthn.create',
++            'challenge' => self::base64Url($challenge),
++            'origin' => 'https://localhost:8443',
++            'crossOrigin' => false,
++        ], JSON_THROW_ON_ERROR);
++        $credentialIdBase64Url = self::base64Url($credentialId);
++        $attestationResponse = json_encode([
++            'id' => $credentialIdBase64Url,
++            'type' => 'public-key',
++            'rawId' => base64_encode($credentialId),
++            'response' => [
++                'clientDataJSON' => base64_encode($clientDataJSON),
++                'attestationObject' => base64_encode($attestationObject),
++            ],
++        ], JSON_THROW_ON_ERROR);
++        $creationOptions = json_encode([
++            'challenge' => base64_encode($challenge),
++            'user' => ['id' => base64_encode('foo')],
++        ], JSON_THROW_ON_ERROR);
++
++        $server = new WebauthnLibServer($twoFactor);
++        $record = $server->parseAndValidateAttestationResponse(
++            $attestationResponse,
++            $creationOptions,
++            $this->createRequest(),
++        );
++
++        $key = base64_encode($credentialId);
++        $twoFactor->config['settings']['credentials'][$key] = $record;
++
++        return ['id' => $credentialIdBase64Url, 'key' => $key, 'privateKey' => $privateKey, 'record' => $record];
++    }
++
++    /**
++     * Creates an ES256 assertion for an enrolled credential, with the backup-eligible flag set or unset.
++     *
++     * @param array{id: string, key: string, privateKey: OpenSSLAsymmetricKey, record: array<string, mixed>} $enrolled
++     *
++     * @return array{response: string, challenge: string}
++     */
++    private function createAssertion(array $enrolled, bool $backupEligible): array
++    {
++        $challenge = random_bytes(32);
++        $flags = chr(0x01 | ($backupEligible ? 0x08 : 0x00));
++        $authenticatorData = hash('sha256', 'localhost', true) . $flags . pack('N', 2);
++        $clientDataJSON = json_encode([
++            'type' => 'webauthn.get',
++            'challenge' => self::base64Url($challenge),
++            'origin' => 'https://localhost:8443',
++            'crossOrigin' => false,
++        ], JSON_THROW_ON_ERROR);
++        openssl_sign(
++            $authenticatorData . hash('sha256', $clientDataJSON, true),
++            $signature,
++            $enrolled['privateKey'],
++            OPENSSL_ALGO_SHA256,
++        );
++
++        return [
++            'challenge' => base64_encode($challenge),
++            'response' => json_encode([
++                'id' => $enrolled['id'],
++                'type' => 'public-key',
++                'rawId' => $enrolled['key'],
++                'response' => [
++                    'authenticatorData' => base64_encode($authenticatorData),
++                    'clientDataJSON' => base64_encode($clientDataJSON),
++                    'signature' => base64_encode($signature),
++                    'userHandle' => base64_encode('foo'),
++                ],
++            ], JSON_THROW_ON_ERROR),
++        ];
++    }
++
++    private function createEs256TwoFactor(): TwoFactor
++    {
++        $twoFactor = self::createStub(TwoFactor::class);
++        $twoFactor->user = 'foo';
++        $twoFactor->config = [
++            'backend' => 'WebAuthn',
++            'settings' => [
++                'userHandle' => 'Zm9v',
++                'credentials' => [
++                    self::ES256_CREDENTIAL_KEY => [
++                        'publicKeyCredentialId' => self::ES256_CREDENTIAL_ID,
++                        'type' => 'public-key',
++                        'transports' => [],
++                        'attestationType' => 'none',
++                        'aaguid' => '00000000-0000-0000-0000-000000000000',
++                        // phpcs:ignore Generic.Files.LineLength.TooLong
++                        'credentialPublicKey' => 'pQECAyYgASFYIJV56vRrFusoDf9hm3iDmllcxxXzzKyO9WruKw4kWx7zIlgg_nq63l8IMJcIdKDJcXRh9hoz0L-nVwP1Oxil3_oNQYs',
++                        'userHandle' => 'Zm9v',
++                        'counter' => 100,
++                        'otherUI' => null,
++                    ],
++                ],
++            ],
++        ];
++
++        return $twoFactor;
++    }
++
++    /** @return list<array{type: string, id: string}> */
++    private static function es256AllowedCredentials(): array
++    {
++        return [['type' => 'public-key', 'id' => self::ES256_CREDENTIAL_ID]];
++    }
++
++    private function createRequest(): ServerRequest
++    {
++        $uriStub = self::createStub(UriInterface::class);
++        $uriStub->method('getHost')->willReturn('localhost');
++        $request = self::createStub(ServerRequest::class);
++        $request->method('getUri')->willReturn($uriStub);
++
++        return $request;
++    }
++
++    private static function es256AssertionResponse(): string
++    {
++        // phpcs:ignore Generic.Files.LineLength.TooLong
++        return '{"id":"eHouz_Zi7-BmByHjJ_tx9h4a1WZsK4IzUmgGjkhyOodPGAyUqUp_B9yUkflXY3yHWsNtsrgCXQ3HjAIFUeZB-w","type":"public-key","rawId":"eHouz/Zi7+BmByHjJ/tx9h4a1WZsK4IzUmgGjkhyOodPGAyUqUp/B9yUkflXY3yHWsNtsrgCXQ3HjAIFUeZB+w==","response":{"authenticatorData":"SZYN5YgOjGh0NBcPZHZgW4/krrmihjLHmVzzuoMdl2MBAAAAew==","clientDataJSON":"eyJjaGFsbGVuZ2UiOiJHMEpiTExuZGVmM2EwSXkzUzJzU1FBOHVPNFNPX3plNkZaTUF1UEk2LXhJIiwiY2xpZW50RXh0ZW5zaW9ucyI6e30sImhhc2hBbGdvcml0aG0iOiJTSEEtMjU2Iiwib3JpZ2luIjoiaHR0cHM6Ly9sb2NhbGhvc3Q6ODQ0MyIsInR5cGUiOiJ3ZWJhdXRobi5nZXQifQ==","signature":"MEUCIEY/vcNkbo/LdMTfLa24ZYLlMMVMRd8zXguHBvqud9AJAiEAwCwpZpvcMaqCrwv85w/8RGiZzE+gOM61ffxmgEDeyhM=","userHandle":null}}';
++    }
++
++    /**
++     * Creates a stored credential for a fresh key pair, and an assertion signed with that key.
++     *
++     * @return array{key: string, credential: array<string, mixed>, id: string, challenge: string, response: string}
++     */
++    private function createAssertionFixture(string $algorithm): array
++    {
++        $credentialId = random_bytes(16);
++        $challenge = random_bytes(32);
++
++        if ($algorithm === 'ES512') {
++            $privateKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp521r1']);
++            $ec = openssl_pkey_get_details($privateKey)['ec'];
++            // COSE EC2 key: kty=2, alg=-36 (ES512), crv=3 (P-521), x, y
++            $coseKey = "\xa5" . self::cborInt(1) . self::cborInt(2)
++                . self::cborInt(3) . self::cborInt(-36)
++                . self::cborInt(-1) . self::cborInt(3)
++                . self::cborInt(-2) . self::cborBytes(str_pad($ec['x'], 66, "\0", STR_PAD_LEFT))
++                . self::cborInt(-3) . self::cborBytes(str_pad($ec['y'], 66, "\0", STR_PAD_LEFT));
++        } else {
++            $privateKey = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048]);
++            $rsa = openssl_pkey_get_details($privateKey)['rsa'];
++            // COSE RSA key: kty=3, alg=-259 (RS512), n, e
++            $coseKey = "\xa4" . self::cborInt(1) . self::cborInt(3)
++                . self::cborInt(3) . self::cborInt(-259)
++                . self::cborInt(-1) . self::cborBytes($rsa['n'])
++                . self::cborInt(-2) . self::cborBytes($rsa['e']);
++        }
++
++        // rpIdHash of "localhost", flags (UP), signCount 1
++        $authenticatorData = hash('sha256', 'localhost', true) . "\x01" . pack('N', 1);
++        $clientDataJSON = json_encode([
++            'type' => 'webauthn.get',
++            'challenge' => self::base64Url($challenge),
++            'origin' => 'https://localhost:8443',
++            'crossOrigin' => false,
++        ], JSON_THROW_ON_ERROR);
++        openssl_sign(
++            $authenticatorData . hash('sha256', $clientDataJSON, true),
++            $signature,
++            $privateKey,
++            OPENSSL_ALGO_SHA512,
++        );
++
++        $credentialIdBase64Url = self::base64Url($credentialId);
++
++        return [
++            'key' => base64_encode($credentialId),
++            'credential' => [
++                'publicKeyCredentialId' => $credentialIdBase64Url,
++                'type' => 'public-key',
++                'transports' => [],
++                'attestationType' => 'none',
++                'aaguid' => '00000000-0000-0000-0000-000000000000',
++                'credentialPublicKey' => self::base64Url($coseKey),
++                'userHandle' => 'Zm9v',
++                'counter' => 0,
++                'otherUI' => null,
++            ],
++            'id' => $credentialIdBase64Url,
++            'challenge' => base64_encode($challenge),
++            'response' => json_encode([
++                'id' => $credentialIdBase64Url,
++                'type' => 'public-key',
++                'rawId' => base64_encode($credentialId),
++                'response' => [
++                    'authenticatorData' => base64_encode($authenticatorData),
++                    'clientDataJSON' => base64_encode($clientDataJSON),
++                    'signature' => base64_encode($signature),
++                    'userHandle' => base64_encode('foo'),
++                ],
++            ], JSON_THROW_ON_ERROR),
++        ];
++    }
++
++    private static function base64Url(string $data): string
++    {
++        return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
++    }
++
++    /** CBOR encoding of an integer, for the small values used in the COSE keys above */
++    private static function cborInt(int $value): string
++    {
++        if ($value >= 0) {
++            return chr($value);
++        }
++
++        $negative = -1 - $value;
++        if ($negative < 24) {
++            return chr(0x20 | $negative);
++        }
++
++        return $negative < 256 ? "\x38" . chr($negative) : "\x39" . pack('n', $negative);
++    }
++
++    /** CBOR encoding of a byte string */
++    private static function cborBytes(string $data): string
++    {
++        $length = strlen($data);
++        if ($length < 24) {
++            return chr(0x40 | $length) . $data;
++        }
++
++        return ($length < 256 ? "\x58" . chr($length) : "\x59" . pack('n', $length)) . $data;
++    }
+ }
