@@ -1,0 +1,664 @@
+Subject: Backport the RPM archive and spec handling fixes from Rocky 10.3
+
+Description: Apply the RHSA-2026:99595 RPM fixes and the archive-helper changes required by the vendor patch series. Keep the upstream release and its existing library ABI.
+Origin: vendor, https://downloads.rockylinux.org/pub/rocky/10.3/BaseOS/source/tree/Packages/r/rpm-4.19.1.1-29.el10_3.src.rpm sha256:b256e32e411efb349fe8b810e02b9dfb16c3abbb03617da7300b73476f66d31e
+Base-Tree: tarball https://ftp.osuosl.org/pub/rpm/releases/rpm-4.19.x/rpm-4.19.1.1.tar.bz2 sha256:874091b80efe66f9de8e3242ae2337162e2d7131e3aa4ac99ac22155e9c521e5
+CVE: CVE-2026-78367
+CVE: CVE-2026-84233
+CVE: CVE-2026-84837
+CVE: CVE-2026-84838
+Advisory: RHSA-2026:99595
+Adaptation: Flatten the source changes listed in the vendor spec from rpm-4.19.x-add-autosetup-C.patch and the four CVE groups through the rpopen follow-up. Adjust only the CMake hunk context for the absence of the vendor rpmdump target.
+Drop-When: never: remove after switching to an RPM source or a published HSP RPM verified to include all four fixes
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7808115..ab7dbac 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -205,6 +205,7 @@ pkg_check_modules(ZSTD IMPORTED_TARGET libzstd>=1.3.8)
+ pkg_check_modules(LIBELF IMPORTED_TARGET libelf)
+ pkg_check_modules(LIBDW IMPORTED_TARGET libdw)
+ pkg_check_modules(LIBLZMA IMPORTED_TARGET liblzma>=5.2.0)
++pkg_check_modules(LIBARCHIVE REQUIRED IMPORTED_TARGET libarchive)
+ 
+ # Lua module does not ship an IMPORTED target, define our own
+ add_library(LUA::LUA INTERFACE IMPORTED)
+@@ -265,10 +266,6 @@ if (WITH_SELINUX)
+ 	pkg_check_modules(SELINUX REQUIRED IMPORTED_TARGET libselinux)
+ endif()
+ 
+-if (WITH_ARCHIVE)
+-	pkg_check_modules(LIBARCHIVE REQUIRED IMPORTED_TARGET libarchive)
+-endif()
+-
+ if (WITH_FSVERITY)
+ 	pkg_check_modules(FSVERITY REQUIRED IMPORTED_TARGET libfsverity)
+ endif()
+diff --git a/build/parsePrep.c b/build/parsePrep.c
+index 07d9a69..022a5be 100644
+--- a/build/parsePrep.c
++++ b/build/parsePrep.c
+@@ -124,7 +124,7 @@ exit:
+  * @param quietly	should -vv be omitted from tar?
+  * @return		expanded %setup macro (NULL on error)
+  */
+-static char *doUntar(rpmSpec spec, uint32_t c, int quietly)
++static char *doUntar(rpmSpec spec, uint32_t c, int quietly, int autoPath)
+ {
+     char *buf = NULL;
+     struct Source *sp;
+@@ -135,7 +135,9 @@ static char *doUntar(rpmSpec spec, uint32_t c, int quietly)
+     }
+ 
+     buf = rpmExpand("%{__rpmuncompress} -x ",
+-		    quietly ? "" : "-v ","%{shescape:", sp->path, "}", NULL);
++		    quietly ? "" : "-v ",
++		    autoPath ? "-C %{buildsubdir} " : "",
++		    "%{shescape:", sp->path, "}", NULL);
+     rstrcat(&buf,
+ 	"\nSTATUS=$?\n"
+ 	"if [ $STATUS -ne 0 ]; then\n"
+@@ -165,12 +167,13 @@ static int doSetupMacro(rpmSpec spec, const char *line)
+     rpmRC rc = RPMRC_FAIL;
+     uint32_t num;
+     int leaveDirs = 0, skipDefaultAction = 0;
+-    int createDir = 0, quietly = 0;
++    int createDir = 0, quietly = 0, autoPath = 0;
+     char * dirName = NULL;
+     struct poptOption optionsTable[] = {
+ 	    { NULL, 'a', POPT_ARG_STRING, NULL, 'a',	NULL, NULL},
+ 	    { NULL, 'b', POPT_ARG_STRING, NULL, 'b',	NULL, NULL},
+ 	    { NULL, 'c', 0, &createDir, 0,		NULL, NULL},
++	    { NULL, 'C', 0, &autoPath, 0,		NULL, NULL},
+ 	    { NULL, 'D', 0, &leaveDirs, 0,		NULL, NULL},
+ 	    { NULL, 'n', POPT_ARG_STRING, &dirName, 0,	NULL, NULL},
+ 	    { NULL, 'T', 0, &skipDefaultAction, 0,	NULL, NULL},
+@@ -202,7 +205,7 @@ static int doSetupMacro(rpmSpec spec, const char *line)
+ 	    goto exit;
+ 	}
+ 
+-	{   char *chptr = doUntar(spec, num, quietly);
++	{   char *chptr = doUntar(spec, num, quietly, 0);
+ 	    if (chptr == NULL)
+ 		goto exit;
+ 
+@@ -259,7 +262,7 @@ static int doSetupMacro(rpmSpec spec, const char *line)
+ 
+     /* do the default action */
+    if (!skipDefaultAction) {
+-	char *chptr = doUntar(spec, 0, quietly);
++	char *chptr = doUntar(spec, 0, quietly, autoPath);
+ 	if (!chptr)
+ 	    goto exit;
+ 	appendBuf(spec, chptr, 1);
+diff --git a/build/parseSpec.c b/build/parseSpec.c
+index 3929c0a..a846301 100644
+--- a/build/parseSpec.c
++++ b/build/parseSpec.c
+@@ -1096,7 +1096,7 @@ static rpmSpec parseSpec(const char *specFile, rpmSpecFlags flags,
+     /* Set up a new Spec structure with no packages. */
+     spec = newSpec();
+ 
+-    spec->specFile = rpmGetPath(specFile, NULL);
++    spec->specFile = rpmCleanPath(xstrdup(specFile));
+     pushOFI(spec, spec->specFile);
+     /* If buildRoot not specified, use default %{buildroot} */
+     if (buildRoot) {
+diff --git a/docs/manual/spec.md b/docs/manual/spec.md
+index 0980998..3ace79e 100644
+--- a/docs/manual/spec.md
++++ b/docs/manual/spec.md
+@@ -489,6 +489,9 @@ can just create the directory. It accepts a number of options:
+ -a N        unpack source N after changing to the build directory
+ -b N        unpack source N before changing to the build directory
+ -c          create the build directory (and change to it) before unpacking
++-C          Create the build directory and ensure the archive contents
++            are unpacked there, stripping the top level directory in the archive
++            if it exists
+ -D          do not delete the build directory prior to unpacking (used
+             when more than one source is to be unpacked with `-a` or `-b`)
+ -n DIR      set the name of build directory (default is `%{name}-%{version}`)
+diff --git a/macros.in b/macros.in
+index b49ffaa..c4f8c3e 100644
+--- a/macros.in
++++ b/macros.in
+@@ -1316,8 +1316,8 @@ end
+ #           	usage of git repository and per-patch commits.
+ # -N		Disable automatic patch application
+ # -p<num>	Use -p<num> for patch application	
+-%autosetup(a:b:cDn:TvNS:p:)\
+-%setup %{-a} %{-b} %{-c} %{-D} %{-n} %{-T} %{!-v:-q}\
++%autosetup(a:b:cCDn:TvNS:p:)\
++%setup %{-a} %{-b} %{-c} %{-C} %{-D} %{-n} %{-T} %{!-v:-q}\
+ %{-S:%global __scm %{-S*}}\
+ %{expand:%__scm_setup_%{__scm} %{!-v:-q}}\
+ %{!-N:%autopatch %{-v} %{-p:-p%{-p*}}}
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index f4fbefe..979f130 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -11,13 +11,14 @@ add_executable(rpmspec rpmspec.c cliutils)
+ add_executable(rpmdeps rpmdeps.c)
+ add_executable(rpmgraph rpmgraph.c)
+ add_executable(rpmlua rpmlua.c)
+-add_executable(rpmuncompress rpmuncompress.c)
++add_executable(rpmuncompress rpmuncompress.c cliutils)
+ 
+ target_link_libraries(rpmsign PRIVATE librpmsign)
+ target_link_libraries(rpmlua PRIVATE LUA::LUA)
+ target_link_libraries(rpmbuild PRIVATE librpmbuild)
+ target_link_libraries(rpmspec PRIVATE librpmbuild)
+ target_link_libraries(rpmdeps PRIVATE librpmbuild)
++target_link_libraries(rpmuncompress PRIVATE PkgConfig::LIBARCHIVE)
+ 
+ if (HAVE_STRCHRNUL)
+ 	add_executable(rpmsort rpmsort.c)
+diff --git a/tools/cliutils.c b/tools/cliutils.c
+index dc630bc..c16f49f 100644
+--- a/tools/cliutils.c
++++ b/tools/cliutils.c
+@@ -11,6 +11,7 @@
+ #include "debug.h"
+ 
+ static pid_t pipeChild = 0;
++static pid_t rpopenChild = 0;
+ 
+ RPM_GNUC_NORETURN
+ void argerror(const char * desc)
+@@ -83,3 +84,67 @@ int finishPipe(void)
+     }
+     return rc;
+ }
++
++FILE* rpopen(const char *cmd, const char *arg, ...)
++{
++    FILE *fp = NULL;
++    int pipefd[2];
++    ARGV_t argv = NULL;
++    va_list ap;
++
++    if (pipe(pipefd) < 0)
++	return NULL;
++
++    if ((fp = fdopen(pipefd[0], "r")) == NULL) {
++	close(pipefd[0]);
++	close(pipefd[1]);
++	return NULL;
++    }
++
++    argvAdd(&argv, "/bin/sh");
++    argvAdd(&argv, "-c");
++    argvAdd(&argv, "--");
++    argvAdd(&argv, cmd);    /* User command */
++    argvAdd(&argv, "sh");   /* Shell name ($0) */
++
++    /* User positional parameters ($1, $2, ...) */
++    va_start(ap, arg);
++    for (const char *s = arg; s != NULL; s = va_arg(ap, const char *))
++	argvAdd(&argv, s);
++    va_end(ap);
++
++    if ((rpopenChild = fork()) == 0) {
++	dup2(pipefd[1], STDOUT_FILENO);
++	close(pipefd[1]);
++	close(pipefd[0]);
++	execv(argv[0], argv);
++	_exit(127);
++    } else if (rpopenChild == -1) {
++	fclose(fp);
++	fp = NULL;
++    }
++
++    close(pipefd[1]);
++    argvFree(argv);
++
++    return fp;
++}
++
++int rpclose(FILE *fp)
++{
++    int status = -1;
++    pid_t reaped;
++
++    if (rpopenChild <= 0)
++	return -1;
++
++    fclose(fp);
++    do {
++	reaped = waitpid(rpopenChild, &status, 0);
++    } while (reaped == -1 && errno == EINTR);
++
++    if (reaped == -1)
++	return -1;
++
++    return status;
++}
+diff --git a/tools/cliutils.h b/tools/cliutils.h
+index b5deee1..600ccfa 100644
+--- a/tools/cliutils.h
++++ b/tools/cliutils.h
+@@ -22,4 +22,12 @@ int initPipe(void);
+ 
+ int finishPipe(void);
+ 
++/*
++ * A safe, read-only variant of popen(3) that passes untrusted input (args) as
++ * positional arguments to sh(1) where the command (cmd) can read them via $1,
++ * $2, and so on.
++ */
++FILE *rpopen(const char *cmd, const char *arg, ...) RPM_GNUC_NULL_TERMINATED;
++int rpclose(FILE *fp);
++
+ #endif /* _CLIUTIL_H */
+diff --git a/tools/rpmbuild.c b/tools/rpmbuild.c
+index 16fba77..5074d61 100644
+--- a/tools/rpmbuild.c
++++ b/tools/rpmbuild.c
+@@ -366,6 +366,8 @@ static int isSpecFile(const char * specfile)
+ static char * getTarSpec(const char *arg)
+ {
+     char *specFile = NULL;
++    char *specDir = NULL;
++    char *specBase = NULL;
+     char *specFinal = NULL;
+     const char **spec;
+     char tarbuf[BUFSIZ];
+@@ -382,11 +384,11 @@ static char * getTarSpec(const char *arg)
+ 	char *cmd;
+ 	int specfiles = 0;
+ 
+-	cmd = rpmExpand("%{uncompress: ", arg, "} | ",
++	cmd = rpmExpand("%{uncompress: \"$1\" } | ",
+ 			"%{__tar} xOvof - --wildcards ", *spec,
+ 			" 2>&1 > ", specFile, NULL);
+ 
+-	if (!(fp = popen(cmd, "r"))) {
++	if (!(fp = rpopen(cmd, arg, NULL))) {
+ 	    rpmlog(RPMLOG_ERR, _("Failed to open tar pipe: %m\n"));
+ 	} else {
+ 	    char *fok;
+@@ -399,7 +401,7 @@ static char * getTarSpec(const char *arg)
+ 		}
+ 		specfiles++;
+ 	    }
+-	    pclose(fp);
++	    rpclose(fp);
+ 	    gotspec = (specfiles == 1) && isSpecFile(specFile);
+ 	    if (specfiles > 1) {
+ 		rpmlog(RPMLOG_ERR, _("Found more than one spec file in %s\n"), arg);
+@@ -415,9 +417,11 @@ static char * getTarSpec(const char *arg)
+     if (!gotspec) {
+     	rpmlog(RPMLOG_ERR, _("Failed to read spec file from %s\n"), arg);
+     } else {
++	specDir = rpmExpand("%{_specdir}", NULL);
++	specBase = basename(tarbuf);
+ 	/* remove trailing \n */
+-	tarbuf[strlen(tarbuf)-1] = '\0';
+-	specFinal = rpmExpand("%{_specdir}/%{basename:", tarbuf, "}", NULL);
++	specBase[strlen(specBase)-1] = '\0';
++	rasprintf(&specFinal, "%s/%s", specDir, specBase);
+ 	if (rename(specFile, specFinal)) {
+ 	    rpmlog(RPMLOG_ERR, _("Failed to rename %s to %s: %m\n"),
+ 		    specFile, specFinal);
+@@ -428,6 +432,7 @@ static char * getTarSpec(const char *arg)
+ 
+ exit:
+     free(specFile);
++    free(specDir);
+     Fclose(fd);
+     return specFinal;
+ }
+diff --git a/tools/rpmuncompress.c b/tools/rpmuncompress.c
+index e13cc6a..46fb7c9 100644
+--- a/tools/rpmuncompress.c
++++ b/tools/rpmuncompress.c
+@@ -6,14 +6,19 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
++#include <archive.h>
++#include <archive_entry.h>
++
+ #include <rpm/rpmcli.h>
+ #include <rpm/rpmstring.h>
+ 
++#include "cliutils.h"
+ #include "debug.h"
+ 
+ static int verbose = 0;
+ static int extract = 0;
+ static int dryrun = 0;
++static char *dstpath = NULL;
+ 
+ static struct poptOption optionsTable[] = {
+     { "extract", 'x', POPT_ARG_VAL, &extract, 1,
+@@ -22,40 +27,46 @@ static struct poptOption optionsTable[] = {
+ 	N_("provide more detailed output"), NULL },
+     { "dry-run", 'n', POPT_ARG_VAL, &dryrun, 1,
+ 	N_("only print what would be done"), NULL },
++    { "path", 'C', POPT_ARG_STRING, &dstpath, 0,
++	N_("extract into a specific path"), NULL },
+ 
+     POPT_AUTOALIAS
+     POPT_AUTOHELP
+     POPT_TABLEEND
+ };
+ 
+-struct archiveType_s {
++typedef const struct archiveType_s {
+     int compressed;
+     int extractable;
+     const char *cmd;
+     const char *unpack;
+     const char *quiet;
+-} archiveTypes[] = {
+-    { COMPRESSED_NOT,	0,	"%{__cat}" ,	"",		"" },
+-    { COMPRESSED_OTHER,	0,	"%{__gzip}",	"-dc",		""  },
+-    { COMPRESSED_BZIP2,	0,	"%{__bzip2}",	"-dc",		"" },
+-    { COMPRESSED_ZIP,	1,	"%{__unzip}",	"",		"-qq" },
+-    { COMPRESSED_LZMA,	0,	"%{__xz}",	"-dc",		"" },
+-    { COMPRESSED_XZ,	0,	"%{__xz}",	"-dc",		"" },
+-    { COMPRESSED_LZIP,	0,	"%{__lzip}",	"-dc",		"" },
+-    { COMPRESSED_LRZIP,	0,	"%{__lrzip}",	"-dqo-",	"" },
+-    { COMPRESSED_7ZIP,	1,	"%{__7zip}",	"x",		"" },
+-    { COMPRESSED_ZSTD,	0,	"%{__zstd}",	"-dc",		"" },
+-    { COMPRESSED_GEM,	1,	"%{__gem}",	"unpack",	"" },
+-    { -1,		0,	NULL,		NULL,		NULL },
++    const char *dest;
++    int setTZ;
++} archiveType;
++
++static archiveType const archiveTypes[] = {
++    { COMPRESSED_NOT,	0,	"%{__cat}" ,	"",		"", "", 0 },
++    { COMPRESSED_OTHER,	0,	"%{__gzip}",	"-dc",		"", "", 0 },
++    { COMPRESSED_BZIP2,	0,	"%{__bzip2}",	"-dc",		"", "", 0 },
++    { COMPRESSED_ZIP,	1,	"%{__unzip}",	"-u",		"-qq", "-d", 1 },
++    { COMPRESSED_LZMA,	0,	"%{__xz}",	"-dc",		"", "", 0 },
++    { COMPRESSED_XZ,	0,	"%{__xz}",	"-dc",		"", "", 0 },
++    { COMPRESSED_LZIP,	0,	"%{__lzip}",	"-dc",		"", "", 0 },
++    { COMPRESSED_LRZIP,	0,	"%{__lrzip}",	"-dqo-",	"", "", 0 },
++    { COMPRESSED_7ZIP,	1,	"%{__7zip}",	"x -y",		"-bso0 -bsp0", "-o", 0 },
++    { COMPRESSED_ZSTD,	0,	"%{__zstd}",	"-dc",		"", "", 0 },
++    { COMPRESSED_GEM,	1,	"%{__gem}",	"unpack",	"", "--target=", 0 },
++    { -1,		0,	NULL,		NULL,		NULL, 0 },
+ };
+ 
+-static const struct archiveType_s *getArchiver(const char *fn)
++static archiveType *getArchiver(const char *fn)
+ {
+-    const struct archiveType_s *archiver = NULL;
++    archiveType *archiver = NULL;
+     rpmCompressedMagic compressed = COMPRESSED_NOT;
+ 
+     if (rpmFileIsCompressed(fn, &compressed) == 0) {
+-	for (const struct archiveType_s *at = archiveTypes; at->cmd; at++) {
++	for (archiveType *at = archiveTypes; at->cmd; at++) {
+ 	    if (compressed == at->compressed) {
+ 		archiver = at;
+ 		break;
+@@ -66,72 +77,182 @@ static const struct archiveType_s *getArchiver(const char *fn)
+     return archiver;
+ }
+ 
+-static char *doUncompress(const char *fn)
++static char *doUncompress(archiveType *at, const char *arg)
+ {
+     char *cmd = NULL;
+-    const struct archiveType_s *at = getArchiver(fn);
+     if (at) {
+-	cmd = rpmExpand(at->cmd, " ", at->unpack, NULL);
++	cmd = rpmExpand(at->setTZ ? "TZ=UTC " : "",
++			at->cmd, " ", at->unpack, NULL);
+ 	/* path must not be expanded */
+-	cmd = rstrscat(&cmd, " ", fn, NULL);
++	cmd = rstrscat(&cmd, " ", arg, NULL);
+     }
+     return cmd;
+ }
+ 
+-static char *doUntar(const char *fn)
++/**
++ * Detect if an archive has a single top level entry, and it's a directory.
++ *
++ * @param path	path of the archive
++ * @return	1 if the archive has a single top level, directory entry,
++ * 		0 otherwise,
++ * 		-1 on archive error
++ */
++static int singleRoot(const char *path)
++{
++	struct archive *a;
++	struct archive_entry *entry;
++	int r, ret = -1, rootLen;
++	const char *p = NULL;
++	const char *sep = NULL;
++	char *rootName = NULL;
++
++	a = archive_read_new();
++	archive_read_support_filter_all(a);
++	archive_read_support_format_all(a);
++	r = archive_read_open_filename(a, path, 10240);
++	if (r != ARCHIVE_OK) {
++	    goto afree;
++	}
++	if (archive_read_next_header(a, &entry) != ARCHIVE_OK) {
++	    goto afree;
++	}
++
++	/* Extract the lead directory from the first entry */
++	p = archive_entry_pathname(entry);
++	sep = strchr(p, '/');
++	if (sep) {
++	    rootName = xstrdup(p);
++	    rootLen = sep - p + 1;
++	} else if (archive_entry_filetype(entry) == AE_IFDIR) {
++	    rootName = rstrscat(NULL, p, "/", NULL);
++	    rootLen = strlen(rootName);
++	} else {
++	    /* No directories in the pathname */
++	    ret = 0;
++	    goto afree;
++	}
++
++	/* Do all entries in the archive start with the same lead directory? */
++	while (archive_read_next_header(a, &entry) == ARCHIVE_OK) {
++	    p = archive_entry_pathname(entry);
++	    if (strncmp(rootName, p, rootLen)) {
++		ret = 0;
++		goto afree;
++	    }
++	}
++
++	ret = 1;
++
++afree:
++	free(rootName);
++	r = archive_read_free(a);
++	if (r != ARCHIVE_OK)
++	    ret = -1;
++
++	return ret;
++}
++
++static char *doUntar(archiveType *at, int sr, const char *bn, const char *fn)
+ {
+-    const struct archiveType_s *at = NULL;
+     char *buf = NULL;
+     char *tar = NULL;
+     const char *taropts = verbose ? "-xvvof" : "-xof";
++    char *mkdir = NULL;
++    char *stripcd = NULL;
++    int needtar = 0;
+ 
+-    if ((at = getArchiver(fn)) == NULL)
++    if (at == NULL)
+ 	goto exit;
+ 
++    needtar = (at->extractable == 0);
++
++    if (dstpath) {
++	/* if the archive has multiple entries, just extract it into the
++	 * specified destination path, otherwise also strip the first path
++	 * entry
++	 */
++	if (needtar) {
++	    rasprintf(&mkdir, "mkdir -p '%s' ; ", dstpath);
++	    rasprintf(&stripcd, " -C '%s' %s", dstpath, sr ? "--strip-components=1" : "");
++	} else {
++	    if (sr) {
++		rasprintf(&mkdir, "mkdir -p '%s' ; tmp=`mktemp -d -p'%s'` ; ",
++			  dstpath, dstpath);
++		char * moveup;
++		/* Extract into temp directory to avoid collisions */
++		/* then move files in top dir two levels up */
++		rasprintf(
++		    &moveup,
++		    " && "
++		    "(shopt -s dotglob; mv \"$tmp\"/*/* '%s') && "
++		    "rmdir \"$tmp\"/* \"$tmp\" ", dstpath);
++		rasprintf(&stripcd, "%s\"$tmp\" %s", at->dest, moveup);
++		free(moveup);
++	    } else {
++		rasprintf(&mkdir, "mkdir -p '%s' ; ", dstpath);
++		rasprintf(&stripcd, "%s'%s'", at->dest, dstpath);
++	    }
++	}
++    } else {
++	mkdir = xstrdup("");
++	stripcd = xstrdup("");
++    }
+     tar = rpmGetPath("%{__tar}", NULL);
+     if (at->compressed != COMPRESSED_NOT) {
+ 	char *zipper = NULL;
+-	int needtar = (at->extractable == 0);
+ 
+-	zipper = rpmExpand(at->cmd, " ", at->unpack, " ",
++	zipper = rpmExpand(at->setTZ ? "TZ=UTC " : "",
++			   at->cmd, " ", at->unpack, " ",
+ 			   verbose ? "" : at->quiet, NULL);
+ 	if (needtar) {
+-	    rasprintf(&buf, "%s '%s' | %s %s -", zipper, fn, tar, taropts);
++	    rasprintf(&buf, "%s %s %s | %s %s - %s", mkdir, zipper, fn, tar, taropts, stripcd);
+ 	} else if (at->compressed == COMPRESSED_GEM) {
+-	    char *tmp = xstrdup(fn);
+-	    const char *bn = basename(tmp);
+-	    size_t nvlen = strlen(bn) - 3;
+ 	    char *gem = rpmGetPath("%{__gem}", NULL);
+-	    char *gemspec = NULL;
+-	    char gemnameversion[nvlen];
+-
+-	    rstrlcpy(gemnameversion, bn, nvlen);
+-	    gemspec = rpmGetPath("", gemnameversion, ".gemspec", NULL);
+ 
+-	    rasprintf(&buf, "%s '%s' && %s spec '%s' --ruby > '%s'",
+-			zipper, fn, gem, fn, gemspec);
++	    rasprintf(&buf, "%s %s && %s spec %s --ruby > %s.gemspec",
++			zipper, fn, gem, fn, bn);
+ 
+-	    free(gemspec);
+ 	    free(gem);
+-	    free(tmp);
+ 	} else {
+-	    rasprintf(&buf, "%s '%s'", zipper, fn);
++	    rasprintf(&buf, "%s%s %s %s", mkdir, zipper, fn, stripcd);
+ 	}
+ 	free(zipper);
+     } else {
+-	rasprintf(&buf, "%s %s '%s'", tar, taropts, fn);
++	rasprintf(&buf, "%s %s %s %s %s", mkdir, tar, taropts, fn, stripcd);
+     }
+ 
+ exit:
+     free(tar);
++    free(mkdir);
++    free(stripcd);
+     return buf;
+ }
+ 
++/* Return the basename of the given filename, stripped of its suffix. */
++static char *getStem(const char *fn)
++{
++    char *tmp = xstrdup(fn);
++    const char *bn = basename(tmp);
++    size_t stemlen = strlen(bn) - 3;
++    char *stem = xmalloc(stemlen);
++
++    rstrlcpy(stem, bn, stemlen);
++    free(tmp);
++
++    return stem;
++}
++
+ int main(int argc, char *argv[])
+ {
+     int ec = EXIT_FAILURE;
+     poptContext optCon = NULL;
+     const char *arg = NULL;
++    const char *bnarg = "\"$1\"";
++    const char *fnarg = "\"$2\"";
++    char *bn = NULL;
++    char *cmd = NULL;
++    archiveType *at = NULL;
++    int sr = 0;
+ 
+     optCon = rpmcliInit(argc, argv, optionsTable);
+ 
+@@ -140,31 +261,52 @@ int main(int argc, char *argv[])
+ 	goto exit;
+     }
+ 
+-    char *cmd = extract ? doUntar(arg) : doUncompress(arg);
++    at = getArchiver(arg);
++    bn = getStem(arg);
++    if (extract) {
++	if (dstpath)
++	    sr = singleRoot(arg);
++	cmd = doUntar(at, sr, bnarg, fnarg);
++    } else {
++	cmd = doUncompress(at, fnarg);
++    }
++
+     if (cmd) {
+ 	FILE *inp = NULL;
+ 
+-	if (verbose || dryrun)
+-	    fprintf(stderr, "%s\n", cmd);
++	if (verbose || dryrun) {
++	    char *drybn = NULL;
++	    char *dryfn = NULL;
++	    char *drycmd = NULL;
++	    rasprintf(&drybn, "'%s'", bn);
++	    rasprintf(&dryfn, "'%s'", arg);
++	    drycmd = extract ? doUntar(at, sr, drybn, dryfn) :
++			       doUncompress(at, dryfn);
++	    fprintf(stderr, "%s\n", drycmd);
++	    free(drycmd);
++	    free(dryfn);
++	    free(drybn);
++	}
+ 
+ 	if (dryrun) {
+ 	    ec = EXIT_SUCCESS;
+ 	    goto exit;
+ 	}
+ 
+-	inp = popen(cmd, "r");
++	inp = rpopen(cmd, bn, arg, NULL);
+ 	if (inp) {
+ 	    int status, c;
+ 	    while ((c = fgetc(inp)) != EOF)
+ 		fputc(c, stdout);
+-	    status = pclose(inp);
++	    status = rpclose(inp);
+ 	    if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+ 		ec = EXIT_SUCCESS;
+ 	}
+-	free(cmd);
+     }
+ 
+ exit:
++    free(bn);
++    free(cmd);
+     rpmcliFini(optCon);
+     return ec;
+ }

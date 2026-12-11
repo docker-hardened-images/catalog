@@ -1,0 +1,216 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-sbt
+variant: runtime
+tags:
+  - 1.13.2-apk-alpine3.24
+  - 1.13.2-r0-apk-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2017-08-11"
+vars:
+  REL: "0"
+  RPM_ALTERNATE: sbt-2-rpm
+  RPM_MAJOR_MINOR_VERSION: "4.19"
+  RPM_PACKAGE_NAME: sbt-1-rpm
+  RPM_SBOM_VERSION: 4.19.1.1+dhi1
+  RPM_TARBALL_SHA256: 874091b80efe66f9de8e3242ae2337162e2d7131e3aa4ac99ac22155e9c521e5
+  RPM_VERSION: 4.19.1.1
+  SEMVER_MAJOR_MINOR_VERSION: "1.13"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.13.2
+  VERSION: 1.13.2
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: sbt-1-rpm
+      work-dir: ${source.dir}
+      shell: bash
+      contents:
+        packages:
+          - acl-dev
+          - bash
+          - binutils-dev
+          - build-base
+          - bzip2-dev
+          - cmake
+          - coreutils
+          - elfutils-dev
+          - file-dev
+          - findutils
+          - gawk
+          - gettext-dev
+          - grep
+          - libarchive-dev
+          - libcap-dev
+          - lua5.4-dev
+          - make
+          - openssl-dev
+          - pkgconf
+          - popt-dev
+          - readline-dev
+          - scanelf
+          - sed
+          - sqlite-dev
+          - tar
+          - xz-dev
+          - zlib-dev
+          - zstd-dev
+        files:
+          - url: https://ftp.osuosl.org/pub/rpm/releases/rpm-4.19.x/rpm-4.19.1.1.tar.bz2
+            checksum: sha256:874091b80efe66f9de8e3242ae2337162e2d7131e3aa4ac99ac22155e9c521e5
+            path: ${source.dir}/rpm-4.19.1.1.tar.bz2
+            spdx:
+              name: rpm
+              version: 4.19.1.1+dhi1
+              packages:
+                - name: rpm
+                  purl: pkg:dhi/rpm@4.19.1.1+dhi1
+                  license: GPL-2.0-or-later AND LGPL-2.0-or-later
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: extract
+          runs: |
+            set -eux -o pipefail
+
+            tar -xjf "rpm-4.19.1.1.tar.bz2"
+            test -f "rpm-4.19.1.1/CMakeLists.txt"
+            sed -i -e '/_db_backend/ s/@DB_BACKEND@/sqlite/g' "rpm-4.19.1.1/macros.in"
+            grep -q '^%_db_backend[[:space:]]*sqlite$' "rpm-4.19.1.1/macros.in"
+        - name: backport rpm archive and spec handling fixes
+          uses: patch@v1
+          work-dir: ${source.dir}/rpm-4.19.1.1
+          with:
+            options: --batch --forward -p1 -F0
+            patch: ${source.dir}/rpm-security.patch
+        - name: build
+          work-dir: ${source.dir}/rpm-4.19.1.1
+          runs: |
+            set -eux -o pipefail
+
+            if grep -q GLOB_BRACE /usr/include/glob.h; then
+              exit 1
+            fi
+            cmake -B _build -G "Unix Makefiles" \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DCMAKE_INSTALL_LIBDIR=lib \
+              -DCMAKE_BUILD_TYPE=MinSizeRel \
+              -DCMAKE_C_FLAGS="-DGLOB_BRACE=0" \
+              -DENABLE_PYTHON=OFF \
+              -DENABLE_SQLITE=ON \
+              -DENABLE_BDB_RO=OFF \
+              -DENABLE_NLS=OFF \
+              -DENABLE_PLUGINS=OFF \
+              -DENABLE_TESTSUITE=OFF \
+              -DLUA_LIBRARIES="$(pkg-config --variable=libdir lua5.4)/liblua.so" \
+              -DLUA_INCLUDE_DIR="$(pkg-config --variable=includedir lua5.4)" \
+              -DWITH_ARCHIVE=ON \
+              -DWITH_INTERNAL_OPENPGP=ON \
+              -DWITH_OPENSSL=ON \
+              -DWITH_AUDIT=OFF \
+              -DWITH_SELINUX=OFF \
+              -DWITH_DOCS=OFF
+            cmake --build _build -j"$(nproc)"
+            DESTDIR=/tmp/rpm-root cmake --install _build
+        - name: install
+          runs: |
+            set -eux -o pipefail
+
+            root=/tmp/rpm-root
+            install -d "${target.dir}/usr/bin" "${target.dir}/usr/lib" "${target.dir}/usr/share/licenses/sbt-1-rpm"
+            cp -a "${root}"/usr/bin/. "${target.dir}/usr/bin/"
+            cp -a "${root}"/usr/lib/librpm*.so.* "${target.dir}/usr/lib/"
+            cp -a "${root}/usr/lib/rpm" "${target.dir}/usr/lib/rpm"
+            install -m 0644 "rpm-4.19.1.1/COPYING" "${target.dir}/usr/share/licenses/sbt-1-rpm/COPYING"
+
+            test "$(cd "${target.dir}/usr/bin" && ls | LC_ALL=C sort | tr '\n' ' ')" = \
+              "gendiff rpm rpm2archive rpm2cpio rpmbuild rpmdb rpmgraph rpmkeys rpmlua rpmquery rpmsign rpmsort rpmspec rpmverify "
+            for lib in librpm librpmbuild librpmio librpmsign; do
+              test -f "${target.dir}/usr/lib/${lib}.so.10"
+            done
+            grep -q '^%_db_backend[[:space:]]*sqlite$' "${target.dir}/usr/lib/rpm/macros"
+
+            LD_LIBRARY_PATH="${target.dir}/usr/lib" "${target.dir}/usr/bin/rpm" --version | grep -qx "RPM version 4.19.1.1"
+            LD_LIBRARY_PATH="${target.dir}/usr/lib" "${target.dir}/usr/bin/rpmbuild" --version | grep -qx "RPM version 4.19.1.1"
+
+            scanelf -RBnq -F '%n#F' "${target.dir}/usr/bin" "${target.dir}/usr/lib" | tr ',' '\n' | grep -v '^librpm' | LC_ALL=C sort -u | tee /tmp/needed.txt
+            test -s /tmp/needed.txt
+        - name: rpm sbom
+          runs: |
+            set -eux -o pipefail
+
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/rpm "${target.dir}/opt/docker/sbom/sbt-1-rpm"
+            grep -rqE 'pkg:dhi/rpm@4.19.1.1([+]|%2[Bb])dhi1' "${target.dir}/opt/docker/sbom/sbt-1-rpm"
+        - name: rpm apk
+          uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - acl-libs
+                - bash
+                - binutils
+                - busybox
+                - coreutils
+                - file
+                - findutils
+                - grep
+                - libarchive
+                - libbz2
+                - libcap2
+                - libcrypto3
+                - libdw
+                - libelf
+                - libgomp
+                - libmagic
+                - lua5.4-libs
+                - perl
+                - popt
+                - readline
+                - sqlite-libs
+                - tar
+                - xz-libs
+                - zlib
+                - zstd-libs
+                - '!rpm'
+                - '!sbt-2-rpm'
+            description: RPM 4.19.1.1 with rpmbuild, for sbt-native-packager's Rpm packaging
+            files:
+              - usr/bin
+              - usr/lib
+              - usr/share/licenses/sbt-1-rpm
+              - opt/docker/sbom/sbt-1-rpm
+            formats:
+              - apk
+            license: GPL-2.0-or-later AND LGPL-2.0-or-later
+            name: sbt-1-rpm
+            rel: 0
+            url: https://rpm.org/
+            version: 1.13.2
+      paths:
+        - type: file
+          path: ${source.dir}/rpm-security.patch
+          uid: 0
+          gid: 0
+          source: package/main/sbt/alpine-3.24/rpm-4.19.1.1-rhsa-2026-99595.patch
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
+annotations:
+  org.opencontainers.image.description: RPM and rpmbuild for sbt-native-packager, built from source for Alpine
+  org.opencontainers.image.licenses: GPL-2.0-or-later AND LGPL-2.0-or-later

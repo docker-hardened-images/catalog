@@ -1,0 +1,447 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-sbt
+variant: runtime
+tags:
+  - 1.13.2
+  - 1.13.2-r0
+  - 1.13.2-debian13
+  - 1.13.2-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2017-08-11"
+vars:
+  BUNDLED_CONTENT_MANIFEST_SHA256: 27acf582e1595a0e64139692075c5673c22822564a8f4aa18fea35b1c9a7baa7
+  COURSIER_VERSION: 2.1.25
+  JANSI_VERSION: 2.4.1
+  LAUNCHER_VERSION: 1.7.1
+  PACKAGE_ALTERNATE: sbt-2
+  PACKAGE_NAME: sbt-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.13"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.13.2
+  TARBALL_ASC_SHA256: e14c51ec462b723a1a5aba4958b808e7892f3d7d072fd74a5c34b51824b8a2b8
+  TARBALL_SHA256: 074d603e6ffded274e59d90e717de785c6912538b477e84f2443124eecb65025
+  VERSION: 1.13.2
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: sbt
+      work-dir: ${source.dir}
+      contents:
+        packages:
+          - bash
+          - coreutils
+          - findutils
+          - grep
+          - gzip
+          - sed
+          - tar
+          - unzip
+        files:
+          - url: https://github.com/sbt/sbt/releases/download/v1.13.2/sbt-1.13.2.tgz
+            checksum: sha256:074d603e6ffded274e59d90e717de785c6912538b477e84f2443124eecb65025
+            path: ${source.dir}/sbt-1.13.2.tgz
+            spdx:
+              name: sbt
+              version: 1.13.2
+              packages:
+                - name: sbt
+                  purl: pkg:github/sbt/sbt@v1.13.2
+                  license: Apache-2.0 AND BSD-3-Clause AND MIT AND MPL-2.0
+            uid: 0
+            gid: 0
+          - url: https://github.com/sbt/sbt/releases/download/v1.13.2/sbt-1.13.2.tgz.asc
+            checksum: sha256:e14c51ec462b723a1a5aba4958b808e7892f3d7d072fd74a5c34b51824b8a2b8
+            path: ${source.dir}/sbt-1.13.2.tgz.asc
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: verify sbt-1.13.2.tgz
+          uses: gpg/verify@v1
+          with:
+            file: ${source.dir}/sbt-1.13.2.tgz
+            keys: ${source.dir}/keyring.asc
+            signature: ${source.dir}/sbt-1.13.2.tgz.asc
+        - name: extract
+          runs: |
+            set -eux -o pipefail
+
+            tar -xzf "sbt-1.13.2.tgz"
+            test -f sbt/bin/sbt
+            test -f sbt/bin/sbt-launch.jar
+        - name: keep the launcher off the sbtn download
+          uses: patch@v1
+          work-dir: ${source.dir}/sbt
+          with:
+            options: -p1 -F0
+            patch: ${source.dir}/patch/sbtn-jvm-client-fallback.patch
+        - name: check runClient no longer downloads sbtn
+          runs: |
+            set -eux -o pipefail
+
+            body="$(sed -n '/^runClient() {$/,/^}$/p' sbt/bin/sbt)"
+            test -n "${body}"
+            printf '%s\n' "${body}" | grep -qxF '    [[ -f "$sbtn_command" ]] || {'
+            if printf '%s\n' "${body}" | grep -q acquire_sbtn; then
+              exit 1
+            fi
+        - name: check bundled launcher content
+          runs: |
+            set -eux -o pipefail
+
+            jar=sbt/bin/sbt-launch.jar
+            unzip -p "${jar}" META-INF/MANIFEST.MF | tr -d '\r' | grep -qx "Implementation-Version: 1.7.1"
+            unzip -p "${jar}" 'xsbt/boot/BuildInfo$.class' | grep -aqF "1.7.1"
+            unzip -p "${jar}" 'xsbt/boot/BuildInfo$.class' | grep -aqF "2.1.25"
+            unzip -p "${jar}" xsbt/boot/internal/shaded/org/fusesource/jansi/jansi.properties | grep -qx "version=2.4.1"
+            unzip -p "${jar}" sbt/sbt.boot.properties | grep -qF "sbt.version-read(sbt.version)[1.13.2]}"
+
+            unzip -Z1 "${jar}" | grep -v '/$' | grep -vxF sbt/sbt.boot.properties | LC_ALL=C sort > bundled-names.txt
+            test -s bundled-names.txt
+            if grep -q '[][*?]' bundled-names.txt; then
+              exit 1
+            fi
+            set +x
+            while IFS= read -r entry; do
+              digest="$(unzip -p -- "${jar}" "${entry}" | sha256sum)"
+              printf '%s  %s\n' "${digest%% *}" "${entry}"
+            done < bundled-names.txt > bundled-manifest.txt
+            set -x
+            test "$(wc -l < bundled-manifest.txt)" -eq "$(wc -l < bundled-names.txt)"
+            cat bundled-manifest.txt
+            echo "27acf582e1595a0e64139692075c5673c22822564a8f4aa18fea35b1c9a7baa7  bundled-manifest.txt" | sha256sum -c -
+        - name: install
+          runs: |
+            set -eux -o pipefail
+
+            home="${target.dir}/usr/share/sbt"
+            licenses="${target.dir}/usr/share/licenses/sbt"
+
+            install -d "${home}/bin" "${home}/conf" "${target.dir}/usr/bin" "${licenses}"
+            install -m 0755 sbt/bin/sbt "${home}/bin/sbt"
+            install -m 0644 sbt/bin/sbt-launch.jar "${home}/bin/sbt-launch.jar"
+            install -m 0644 sbt/conf/sbtopts "${home}/conf/sbtopts"
+            install -m 0644 -t "${home}" sbt/LICENSE sbt/NOTICE
+            install -m 0644 -t "${licenses}" sbt/LICENSE sbt/NOTICE licenses/*
+            ln -s ../share/sbt/bin/sbt "${target.dir}/usr/bin/sbt"
+
+            test "$(sha256sum < sbt/bin/sbt-launch.jar)" = "$(sha256sum < "${home}/bin/sbt-launch.jar")"
+            test "$(cd "${home}" && find . -type f | LC_ALL=C sort | tr '\n' ' ')" = "./LICENSE ./NOTICE ./bin/sbt ./bin/sbt-launch.jar ./conf/sbtopts "
+        - name: patched sbt sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-dhi
+            purl: pkg:dhi/sbt@1.13.2
+            version: 1.13.2
+        - name: sbt-launch sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-launch
+            purl: pkg:maven/org.scala-sbt/sbt-launch@1.13.2
+            version: 1.13.2
+        - name: sbt launcher sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-launcher
+            purl: pkg:maven/org.scala-sbt/launcher@1.7.1
+            version: 1.7.1
+        - name: coursier sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-coursier
+            purl: pkg:maven/io.get-coursier/coursier_2.13@2.1.25
+            version: 2.1.25
+        - name: coursier-core sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-coursier-core
+            purl: pkg:maven/io.get-coursier/coursier-core_2.13@2.1.25
+            version: 2.1.25
+        - name: coursier-cache sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-coursier-cache
+            purl: pkg:maven/io.get-coursier/coursier-cache_2.13@2.1.25
+            version: 2.1.25
+        - name: coursier-util sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-coursier-util
+            purl: pkg:maven/io.get-coursier/coursier-util_2.13@2.1.25
+            version: 2.1.25
+        - name: coursier-paths sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-coursier-paths
+            purl: pkg:maven/io.get-coursier/coursier-paths@2.1.25
+            version: 2.1.25
+        - name: coursier versions sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-coursier-versions
+            purl: pkg:maven/io.get-coursier/versions_2.13@0.6.1
+            version: 0.6.1
+        - name: windows-jni-utils sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-windows-jni-utils
+            purl: pkg:maven/io.get-coursier.jniutils/windows-jni-utils@0.4.0
+            version: 0.4.0
+        - name: concurrent-reference-hash-map sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-concurrent-reference-hash-map
+            purl: pkg:maven/io.github.alexarchambault/concurrent-reference-hash-map@1.1.0
+            version: 1.1.0
+        - name: jsoniter-scala-core sbom
+          uses: spdx@v1
+          with:
+            license: MIT
+            name: sbt-jsoniter-scala-core
+            purl: pkg:maven/com.github.plokhotnyuk.jsoniter-scala/jsoniter-scala-core_2.13@2.13.5
+            version: 2.13.5
+        - name: fastparse sbom
+          uses: spdx@v1
+          with:
+            license: MIT
+            name: sbt-fastparse
+            purl: pkg:maven/com.lihaoyi/fastparse_2.13@3.1.1
+            version: 3.1.1
+        - name: sourcecode sbom
+          uses: spdx@v1
+          with:
+            license: MIT
+            name: sbt-sourcecode
+            purl: pkg:maven/com.lihaoyi/sourcecode_2.13@0.4.0
+            version: 0.4.0
+        - name: jsoup sbom
+          uses: spdx@v1
+          with:
+            license: MIT
+            name: sbt-jsoup
+            purl: pkg:maven/org.jsoup/jsoup@1.23.2
+            version: 1.23.2
+        - name: directories sbom
+          uses: spdx@v1
+          with:
+            license: MPL-2.0
+            name: sbt-directories
+            purl: pkg:maven/io.get-coursier.util/directories@0.1.4
+            version: 0.1.4
+        - name: directories-jni sbom
+          uses: spdx@v1
+          with:
+            license: MPL-2.0
+            name: sbt-directories-jni
+            purl: pkg:maven/io.get-coursier.util/directories-jni@0.1.4
+            version: 0.1.4
+        - name: scala-cli config sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-scala-cli-config
+            purl: pkg:maven/org.virtuslab.scala-cli/config_3@1.17.0
+            version: 1.17.0
+        - name: scala-cli specification-level sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-scala-cli-specification-level
+            purl: pkg:maven/org.virtuslab.scala-cli/specification-level_3@1.17.0
+            version: 1.17.0
+        - name: scala3-library sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-scala3-library
+            purl: pkg:maven/org.scala-lang/scala3-library_3@3.3.8
+            version: 3.3.8
+        - name: scala-library sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-scala-library
+            purl: pkg:maven/org.scala-lang/scala-library@2.13.18
+            version: 2.13.18
+        - name: scala-xml sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-scala-xml
+            purl: pkg:maven/org.scala-lang.modules/scala-xml_2.13@2.5.0
+            version: 2.5.0
+        - name: scala-collection-compat sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-scala-collection-compat
+            purl: pkg:maven/org.scala-lang.modules/scala-collection-compat_2.13@2.14.0
+            version: 2.14.0
+        - name: jansi sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: sbt-jansi
+            purl: pkg:maven/org.fusesource.jansi/jansi@2.4.1
+            version: 2.4.1
+        - name: stage sboms
+          runs: |
+            set -eux -o pipefail
+
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/sbt /opt/docker/sbom/sbt-* "${target.dir}/opt/docker/sbom/"
+            test "$(find "${target.dir}/opt/docker/sbom" -name '.spdx.*.json' | wc -l)" -eq 25
+            grep -rqF 'pkg:github/sbt/sbt@v1.13.2' "${target.dir}/opt/docker/sbom/sbt"
+            grep -rqF 'pkg:dhi/sbt@1.13.2' "${target.dir}/opt/docker/sbom/sbt-dhi"
+            grep -rqF 'pkg:maven/org.scala-sbt/sbt-launch@1.13.2' "${target.dir}/opt/docker/sbom/sbt-launch"
+        - name: sbt deb
+          uses: dhi/build-pkg:0
+          with:
+            conflicts: sbt-2
+            deb:
+              depends:
+                - bash
+                - coreutils
+                - grep
+                - sed
+                - eclipse-temurin-21-jdk | eclipse-temurin-25-jdk | eclipse-temurin-17-jdk
+            description: Interactive build tool for Scala and Java projects
+            files:
+              - usr/bin/sbt
+              - usr/share/sbt
+              - usr/share/licenses/sbt
+              - opt/docker/sbom
+            formats:
+              - deb
+            license: Apache-2.0 AND BSD-3-Clause AND MIT AND MPL-2.0
+            name: sbt-1
+            rel: 0
+            replaces: sbt-2
+            url: https://www.scala-sbt.org/
+            version: 1.13.2
+        - name: sbt apk for Temurin 17
+          if: '#{ target.arch == "unknown" ? nil : target.arch == "amd64" }'
+          uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - bash
+                - busybox
+                - eclipse-temurin-17-jdk
+                - '!sbt-1-jdk21'
+                - '!sbt-1-jdk25'
+                - '!sbt-2-jdk17'
+                - '!sbt-2-jdk21'
+                - '!sbt-2-jdk25'
+            description: Interactive build tool for Scala and Java projects, on Eclipse Temurin 17
+            files:
+              - usr/bin/sbt
+              - usr/share/sbt
+              - usr/share/licenses/sbt
+              - opt/docker/sbom
+            formats:
+              - apk
+            license: Apache-2.0 AND BSD-3-Clause AND MIT AND MPL-2.0
+            name: sbt-1-jdk17
+            rel: 0
+            url: https://www.scala-sbt.org/
+            version: 1.13.2
+        - name: sbt apk for Temurin 21
+          uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - bash
+                - busybox
+                - eclipse-temurin-21-jdk
+                - '!sbt-1-jdk17'
+                - '!sbt-1-jdk25'
+                - '!sbt-2-jdk17'
+                - '!sbt-2-jdk21'
+                - '!sbt-2-jdk25'
+            description: Interactive build tool for Scala and Java projects, on Eclipse Temurin 21
+            files:
+              - usr/bin/sbt
+              - usr/share/sbt
+              - usr/share/licenses/sbt
+              - opt/docker/sbom
+            formats:
+              - apk
+            license: Apache-2.0 AND BSD-3-Clause AND MIT AND MPL-2.0
+            name: sbt-1-jdk21
+            rel: 0
+            url: https://www.scala-sbt.org/
+            version: 1.13.2
+        - name: sbt apk for Temurin 25
+          uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - bash
+                - busybox
+                - eclipse-temurin-25-jdk
+                - '!sbt-1-jdk17'
+                - '!sbt-1-jdk21'
+                - '!sbt-2-jdk17'
+                - '!sbt-2-jdk21'
+                - '!sbt-2-jdk25'
+            description: Interactive build tool for Scala and Java projects, on Eclipse Temurin 25
+            files:
+              - usr/bin/sbt
+              - usr/share/sbt
+              - usr/share/licenses/sbt
+              - opt/docker/sbom
+            formats:
+              - apk
+            license: Apache-2.0 AND BSD-3-Clause AND MIT AND MPL-2.0
+            name: sbt-1-jdk25
+            rel: 0
+            url: https://www.scala-sbt.org/
+            version: 1.13.2
+      paths:
+        - type: file
+          path: ${source.dir}/keyring.asc
+          uid: 0
+          gid: 0
+          source: package/main/sbt/keyring.asc
+        - type: file
+          path: ${source.dir}/patch/sbtn-jvm-client-fallback.patch
+          uid: 0
+          gid: 0
+          source: package/main/sbt/patch/sbtn-jvm-client-fallback.patch
+        - type: directory
+          path: ${source.dir}/licenses
+          uid: 0
+          gid: 0
+          source: package/main/sbt/licenses
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
+annotations:
+  org.opencontainers.image.description: sbt build tool launcher package for Scala and Java projects
+  org.opencontainers.image.licenses: Apache-2.0 AND BSD-3-Clause AND MIT AND MPL-2.0
