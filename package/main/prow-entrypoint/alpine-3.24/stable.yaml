@@ -1,0 +1,396 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-prow-entrypoint
+variant: runtime
+tags:
+  - 2026.12.06-alpine3.24
+  - 2026.12.06-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 27c2bdc0e0c6266214669c7655654b9d2250636d
+  GIT_TAG: v20261206-27c2bdc0e
+  GO_LICENSE_SHA256: 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  GO_PATENTS_SHA256: 96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+  GO_PSEUDO_VERSION: v0.0.0-20261206001719-27c2bdc0e0c6
+  GO_UPSTREAM_VERSION: 1.27.5
+  GOLANG_VERSION: 1.27.5-r2
+  PACKAGE_NAME: prow-entrypoint
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "2026.12"
+  SEMVER_MAJOR_VERSION: "2026"
+  SEMVER_VERSION: 2026.12.06
+  VERSION: 2026.12.06
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: prow-entrypoint
+      work-dir: /go/src/sigs.k8s.io/prow
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - mawk
+          - golang-1.27=1.27.5-r2
+          - golang-1.27-oci-config=1.27.5-r2
+        files:
+          - url: git+https://github.com/kubernetes-sigs/prow.git#27c2bdc0e0c6266214669c7655654b9d2250636d
+            checksum: 27c2bdc0e0c6266214669c7655654b9d2250636d
+            path: /go/src/sigs.k8s.io/prow
+            spdx:
+              name: prow-entrypoint
+              version: v0.0.0-20261206001719-27c2bdc0e0c6
+              packages:
+                - name: prow
+                  purl: pkg:golang/sigs.k8s.io/prow@v0.0.0-20261206001719-27c2bdc0e0c6
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps: []
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go test ./cmd/entrypoint/... ./pkg/entrypoint/... ./pkg/pod-utils/wrapper/... ./pkg/pod-utils/options/... \
+              ./pkg/secretutil ./pkg/version ./pkg/logrusutil
+        - name: build entrypoint
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s -w
+              - -X sigs.k8s.io/prow/pkg/version.Version=v20261206-27c2bdc0e
+              - -X sigs.k8s.io/prow/pkg/version.Name=entrypoint
+            output: ${target.dir}/usr/bin/entrypoint
+            packages: ./cmd/entrypoint
+        - name: build entrypoint dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X sigs.k8s.io/prow/pkg/version.Version=v20261206-27c2bdc0e
+              - -X sigs.k8s.io/prow/pkg/version.Name=entrypoint
+            output: ${target.dir}/usr/bin/entrypoint-dev
+            packages: ./cmd/entrypoint
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/entrypoint
+            devbin=${target.dir}/usr/bin/entrypoint-dev
+            test -x "$runtime"
+            test -x "$devbin"
+            test "$(go env GOTOOLCHAIN)" = local
+            test "$(go env GOVERSION)" = "go1.27.5"
+
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+
+            build_setting() {
+              awk -v s="$2" '$1=="build" && $2==s {found=1} END {exit !found}' "$1"
+            }
+            ldflag_words() {
+              awk '$1=="build" && index($2, "-ldflags=")==1 {sub(/^[^=]*=/, ""); print}' "$1" | tr ' "' '\n\n' | awk 'NF'
+            }
+
+            build_setting /tmp/runtime-buildinfo.txt -trimpath=true
+            ldflag_words /tmp/runtime-buildinfo.txt | grep -qx -- -s
+            ldflag_words /tmp/runtime-buildinfo.txt | grep -qx -- -w
+            grep -aqF 'v20261206-27c2bdc0e' "$runtime"
+            if go tool nm "$runtime" > /dev/null 2>&1; then
+              echo "the runtime build must be stripped" >&2
+              exit 1
+            fi
+
+            if grep -F -- '-trimpath' /tmp/dev-buildinfo.txt; then
+              echo "the dev build must not use -trimpath" >&2
+              exit 1
+            fi
+            if ldflag_words /tmp/dev-buildinfo.txt | grep -x -e -s -e -w; then
+              echo "the dev build must keep its symbols" >&2
+              exit 1
+            fi
+            go tool nm "$devbin" | awk '$3=="main.main" {found=1} END {exit !found}'
+
+            for f in /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt; do
+              head -n 1 "$f" | grep -qF ": go1.27.5"
+              build_setting "$f" CGO_ENABLED=0
+              ldflag_words "$f" | grep -qx -- 'sigs.k8s.io/prow/pkg/version.Version=v20261206-27c2bdc0e'
+              ldflag_words "$f" | grep -qx -- 'sigs.k8s.io/prow/pkg/version.Name=entrypoint'
+              if [ "false" = "true" ]; then
+                awk '$1=="build" && $2 ~ /^GOFIPS140=v1\.0\.0(-[0-9a-f]+)?$/ {found=1} END {exit !found}' "$f"
+              elif grep 'GOFIPS140=' "$f"; then
+                echo "GOFIPS140 must only be set on the FIPS build" >&2
+                exit 1
+              fi
+            done
+
+            awk '$1=="dep"{print $2, $3}' /tmp/runtime-buildinfo.txt | sort > /tmp/runtime-mods.txt
+            awk '$1=="dep"{print $2, $3}' /tmp/dev-buildinfo.txt | sort > /tmp/dev-mods.txt
+            test -s /tmp/runtime-mods.txt
+            diff /tmp/runtime-mods.txt /tmp/dev-mods.txt
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/sigs.k8s.io/prow
+            runtime=${target.dir}/usr/bin/entrypoint
+            lic=${target.dir}/usr/share/licenses/prow-entrypoint
+            devlic=${target.dir}/usr/share/licenses/prow-entrypoint-dev
+            goroot=$(go env GOROOT)
+
+            notice_files() {
+              find "$1" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \
+                -o -iname 'NOTICE*' -o -iname 'PATENTS*' -o -iname 'AUTHORS*' \)
+            }
+            root_license() {
+              find "$1" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \) | sort | head -n 1
+            }
+            family() {
+              if grep -q 'Mozilla Public License' "$1"; then
+                echo MPL-2.0
+              elif grep -q 'Apache License' "$1"; then
+                echo Apache-2.0
+              elif grep -q 'Permission is hereby granted, free of charge' "$1"; then
+                echo MIT
+              elif grep -q 'Permission to use, copy, modify, and/or distribute' "$1"; then
+                echo ISC
+              elif grep -q 'Redistribution and use' "$1" && grep -q 'Neither the name' "$1"; then
+                echo BSD-3-Clause
+              elif grep -q 'Redistribution and use' "$1"; then
+                echo BSD-2-Clause
+              else
+                echo other
+              fi
+            }
+            grant_blocks() {
+              awk '
+                /^[ \t]*\/\// { line = $0; sub(/^[ \t]*\/\/ ?/, "", line); block = block line "\n"; if (line ~ /[Cc]opyright/) hit = 1; next }
+                { if (hit) printf "%s\n", block; block = ""; hit = 0 }
+                END { if (hit) printf "%s\n", block }
+              ' "$1"
+            }
+            squeeze() {
+              tr -s ' \t' '  ' | sed -e 's/^ //' -e 's/ $//'
+            }
+
+            test -s "$src/LICENSE"
+            grep -q 'Apache License' "$src/LICENSE"
+            test "$(go env GOVERSION)" = "go1.27.5"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+            grep -q 'Additional IP Rights Grant (Patents)' /go/src/go-license/PATENTS
+
+            go version -m "$runtime" | awk '$1=="dep"{print $2, $3}' | sort -u > /tmp/bin-mods.txt
+            CGO_ENABLED=0 go list -deps \
+              -f '{{if .Module}}{{if not .Module.Main}}{{.Dir}} {{.Module.Path}} {{.Module.Version}} {{.Module.Dir}}{{end}}{{end}}' \
+              ./cmd/entrypoint | awk 'NF' | sort -u > /tmp/dep-pkgs.txt
+            awk '{print $2, $3}' /tmp/dep-pkgs.txt | sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+            awk '{print $2, $3, $4}' /tmp/dep-pkgs.txt | sort -u > /tmp/dep-mod-dirs.txt
+            test "$(wc -l < /tmp/dep-mod-dirs.txt)" -eq "$(wc -l < /tmp/bin-mods.txt)"
+
+            install -d "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 /go/src/go-license/LICENSE /go/src/go-license/PATENTS "$lic/third_party/go/"
+
+            CGO_ENABLED=0 go list -deps -f '{{if .Standard}}{{.ImportPath}}{{end}}' ./cmd/entrypoint \
+              | awk -F/ '$1=="vendor" && $2=="golang.org" && $3=="x" {print $4}' | sort -u > /tmp/std-vendor.txt
+            test -s /tmp/std-vendor.txt
+            while read -r mod; do
+              dest="$lic/third_party/go/vendor/golang.org/x/$mod"
+              install -d "$dest"
+              install -m 0644 "$goroot/src/vendor/golang.org/x/$mod/LICENSE" "$goroot/src/vendor/golang.org/x/$mod/PATENTS" "$dest/"
+            done < /tmp/std-vendor.txt
+
+            while read -r path version mdir; do
+              test -d "$mdir"
+              if [ -z "$(root_license "$mdir")" ]; then
+                echo "no root license for $path $version in $mdir" >&2
+                exit 1
+              fi
+            done < /tmp/dep-mod-dirs.txt
+
+            : > /tmp/notices.txt
+            while read -r dir path version mdir; do
+              case "$dir" in
+                "$mdir" | "$mdir"/*) ;;
+                *)
+                  echo "$dir is outside module root $mdir" >&2
+                  exit 1
+                  ;;
+              esac
+              d=$dir
+              while :; do
+                notice_files "$d" | awk -v p="$path" -v v="$version" -v m="$mdir" '{print p, v, m, substr($0, length(m) + 2)}' >> /tmp/notices.txt
+                [ "$d" = "$mdir" ] && break
+                d=$(dirname "$d")
+              done
+            done < /tmp/dep-pkgs.txt
+
+            CGO_ENABLED=0 go list -deps \
+              -f '{{if .Module}}{{if not .Module.Main}}{{$d := .Dir}}{{$m := .Module}}{{range .GoFiles}}{{$m.Path}} {{$m.Version}} {{$m.Dir}} {{$d}}/{{.}}{{"\n"}}{{end}}{{end}}{{end}}' \
+              ./cmd/entrypoint | awk 'NF' | sort -u > /tmp/linked-files.txt
+            test -s /tmp/linked-files.txt
+            : > /tmp/grants.txt
+            while read -r path version mdir file; do
+              grant_blocks "$file" > /tmp/blocks.txt
+              [ -s /tmp/blocks.txt ] || continue
+              root=$(root_license "$mdir")
+              rootfam=$(family "$root")
+              filefam=
+              if grep -q 'SPDX-License-Identifier:' /tmp/blocks.txt; then
+                filefam=$(sed -n 's/.*SPDX-License-Identifier:[[:space:]]*\([^[:space:]]*\).*/\1/p' /tmp/blocks.txt | head -n 1)
+              elif grep -qE 'Permission is hereby granted|Redistribution and use|Permission to use, copy, modify|Mozilla Public|Apache License' /tmp/blocks.txt; then
+                filefam=$(family /tmp/blocks.txt)
+              fi
+              [ -n "$filefam" ] || continue
+              foreign=
+              if [ "$filefam" != "$rootfam" ]; then
+                foreign=1
+              elif [ "$filefam" != Apache-2.0 ]; then
+                squeeze < "$root" > /tmp/root-squeezed.txt
+                while IFS= read -r c; do
+                  if ! grep -qiF -- "$(printf '%s\n' "$c" | squeeze)" /tmp/root-squeezed.txt; then
+                    foreign=1
+                  fi
+                done < <(grep -i 'copyright' /tmp/blocks.txt)
+              fi
+              [ -n "$foreign" ] || continue
+              rel=${file#"$mdir"/}
+              dest="$lic/third_party/$path@$version/$rel.NOTICE"
+              install -d "$(dirname "$dest")"
+              {
+                printf 'Notice carried in %s of %s@%s, which is compiled into entrypoint.\n\n' "$rel" "$path" "$version"
+                cat /tmp/blocks.txt
+              } > "$dest"
+              chmod 0644 "$dest"
+              echo "$path $version $mdir $rel.NOTICE" >> /tmp/grants.txt
+            done < /tmp/linked-files.txt
+
+            for want in \
+              github.com/prometheus/client_golang@*/prometheus/internal/almost_equal.go.NOTICE \
+              github.com/sirupsen/logrus@*/alt_exit.go.NOTICE \
+              google.golang.org/protobuf@*/types/known/timestamppb/timestamp.pb.go.NOTICE; do
+              found=$(find "$lic/third_party" -path "$lic/third_party/$want" -type f)
+              test -n "$found"
+              test -s "$found"
+            done
+
+            sort -u /tmp/notices.txt /tmp/grants.txt > /tmp/notices-sorted.txt
+
+            while read -r path version mdir rel; do
+              case "$rel" in
+                *.go.NOTICE) continue ;;
+              esac
+              dest="$lic/third_party/$path@$version/$(dirname "$rel")"
+              install -d "$dest"
+              install -m 0644 "$mdir/$rel" "$dest/"
+            done < /tmp/notices-sorted.txt
+
+            modules=$lic/third_party/MODULES.txt
+            : > "$modules"
+            while read -r path version mdir; do
+              fam=$(family "$(root_license "$mdir")")
+              if [ "$fam" = MPL-2.0 ]; then
+                echo "$path $version is MPL-2.0; record where its Source Code Form is obtained" >&2
+                exit 1
+              fi
+              files=$(awk -v p="$path" -v v="$version" '$1==p && $2==v {print $4}' /tmp/notices-sorted.txt | paste -sd, -)
+              test -n "$files"
+              printf '%s\t%s\t%s\t%s\n' "$path" "$version" "$fam" "$files" >> "$modules"
+            done < /tmp/dep-mod-dirs.txt
+
+            test "$(wc -l < "$modules")" -eq "$(wc -l < /tmp/bin-mods.txt)"
+            while read -r path version; do
+              test -d "$lic/third_party/$path@$version"
+            done < /tmp/bin-mods.txt
+
+            cp -a "$lic" "$devlic"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            spdx=/opt/docker/sbom/prow-entrypoint/.spdx.prow-entrypoint.json
+            test -s "$spdx"
+            grep -qF '"pkg:golang/sigs.k8s.io/prow@v0.0.0-20261206001719-27c2bdc0e0c6"' "$spdx"
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/prow-entrypoint "${target.dir}/opt/docker/sbom/"
+            cp -a "${target.dir}/opt/docker/sbom/prow-entrypoint" "${target.dir}/opt/docker/sbom/prow-entrypoint-dev"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!prow-entrypoint-fips'
+                - '!prow-entrypoint-dev'
+                - '!prow-entrypoint-fips-dev'
+            commit: 27c2bdc0e0c6266214669c7655654b9d2250636d
+            conflicts:
+              - prow-entrypoint-fips
+              - prow-entrypoint-dev
+              - prow-entrypoint-fips-dev
+            description: entrypoint is the Prow pod utility that wraps a job's test process and records its log and exit code
+            files:
+              - usr/bin/entrypoint
+              - usr/share/licenses/prow-entrypoint
+              - opt/docker/sbom/prow-entrypoint
+            license: Apache-2.0
+            name: prow-entrypoint
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!prow-entrypoint'
+                    - '!prow-entrypoint-fips'
+                    - '!prow-entrypoint-fips-dev'
+                conflicts:
+                  - prow-entrypoint
+                  - prow-entrypoint-fips
+                  - prow-entrypoint-fips-dev
+                description: entrypoint debug build with symbols, the Prow pod utility that wraps a job's test process
+                files:
+                  - path: usr/bin/entrypoint
+                    source: usr/bin/entrypoint-dev
+                  - path: usr/share/licenses/prow-entrypoint
+                    source: usr/share/licenses/prow-entrypoint-dev
+                  - path: opt/docker/sbom/prow-entrypoint
+                    source: opt/docker/sbom/prow-entrypoint-dev
+                name: prow-entrypoint-dev
+            url: https://github.com/kubernetes-sigs/prow
+            version: 2026.12.06
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
