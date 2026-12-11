@@ -1,0 +1,317 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-k8s-pvc-tagger
+variant: runtime
+tags:
+  - 1.3.3-alpine3.24
+  - 1.3.3-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: e1e3dba11e4ffbdfe2d8b7d222f63b3be7d50bde
+  GO_LICENSE_CHECKSUM: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  GOLANG_SEMVER: 1.27.5
+  GOLANG_VERSION: 1.27.5-r1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.3"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.3.3
+  VERSION: 1.3.3
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: k8s-pvc-tagger
+      work-dir: /go/src/github.com/mtougeron/k8s-pvc-tagger
+      contents:
+        packages:
+          - busybox
+          - bash
+          - binutils
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - mawk
+          - sed
+          - golang-1.27=1.27.5-r1
+          - golang-1.27-oci-config=1.27.5-r1
+        files:
+          - url: git+https://github.com/mtougeron/k8s-pvc-tagger.git#v1.3.3
+            checksum: e1e3dba11e4ffbdfe2d8b7d222f63b3be7d50bde
+            path: /go/src/github.com/mtougeron/k8s-pvc-tagger
+            spdx:
+              name: k8s-pvc-tagger
+              version: 1.3.3
+              packages:
+                - name: k8s-pvc-tagger
+                  purl: pkg:golang/github.com/mtougeron/k8s-pvc-tagger@1.3.3
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.62.0
+              - golang.org/x/crypto@v0.59.0
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/trace@v1.47.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: upstream unit tests
+          runs: |
+            set -eux -o pipefail
+
+            GOTOOLCHAIN=local CGO_ENABLED=0 go test -count=1 .
+        - name: stamp module version
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/mtougeron/k8s-pvc-tagger
+            test -f "$src/go.mod"
+            test -f "$src/go.sum"
+            go_line=$(awk '$1=="go"{print $2; exit}' "$src/go.mod")
+            test -n "$go_line"
+
+            mkdir -p /go/src/dhi-k8s-pvc-tagger-build
+            cd /go/src/dhi-k8s-pvc-tagger-build
+            go mod init dhi.build.k8spvctagger
+            go mod edit -go="$go_line"
+            go mod edit -require=github.com/mtougeron/k8s-pvc-tagger@v1.3.3
+            go mod edit -replace=github.com/mtougeron/k8s-pvc-tagger="$src"
+            cp "$src/go.sum" go.sum
+            grep -q 'github.com/mtougeron/k8s-pvc-tagger v1.3.3' go.mod
+        - name: build
+          uses: go/build@v1
+          work-dir: /go/src/dhi-k8s-pvc-tagger-build
+          with:
+            cgo_enabled: 0
+            extra-env: GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS=-mod=mod
+            fips: false
+            ldflags:
+              - -X main.buildVersion=v1.3.3
+              - -X main.buildTime=${SOURCE_DATE_EPOCH}
+            output: ${target.dir}/usr/bin/k8s-pvc-tagger
+            packages: github.com/mtougeron/k8s-pvc-tagger
+        - name: build dev
+          uses: go/build@v1
+          work-dir: /go/src/dhi-k8s-pvc-tagger-build
+          with:
+            cgo_enabled: 0
+            extra-env: GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS=-mod=mod
+            fips: false
+            ldflags:
+              - -X main.buildVersion=v1.3.3
+              - -X main.buildTime=${SOURCE_DATE_EPOCH}
+            output: ${target.dir}/usr/bin/k8s-pvc-tagger-dev
+            packages: github.com/mtougeron/k8s-pvc-tagger
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/k8s-pvc-tagger
+            devbin=${target.dir}/usr/bin/k8s-pvc-tagger-dev
+            test -x "$runtime"
+            test -x "$devbin"
+
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+            cat /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt
+
+            for info in /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt; do
+              awk -v v="v1.3.3" '$1=="mod" && $2=="github.com/mtougeron/k8s-pvc-tagger" && $3==v {found=1} END {exit !found}' "$info"
+              awk '$1=="build" && $2=="CGO_ENABLED=0" {found=1} END {exit !found}' "$info"
+            done
+
+            awk '$1=="build" && $2=="-trimpath=true" {found=1} END {exit !found}' /tmp/runtime-buildinfo.txt
+            grep -qxF "$(printf '\tbuild\t-ldflags="-w -X main.buildVersion=v%s -X main.buildTime=%s"' '1.3.3' "$SOURCE_DATE_EPOCH")" /tmp/runtime-buildinfo.txt
+            if readelf -S "$runtime" | grep -F '.debug_'; then
+              echo "runtime binary must carry no DWARF sections" >&2
+              exit 1
+            fi
+
+            grep -qxF "$(printf '\tbuild\t-ldflags="-X main.buildVersion=v%s -X main.buildTime=%s"' '1.3.3' "$SOURCE_DATE_EPOCH")" /tmp/dev-buildinfo.txt
+            if grep -F -- '-trimpath=true' /tmp/dev-buildinfo.txt; then
+              echo "dev binary must not be built with -trimpath" >&2
+              exit 1
+            fi
+            readelf -S "$devbin" | grep -F '.debug_info'
+            go tool nm "$devbin" | awk '$NF=="main.main" {found=1} END {exit !found}'
+
+            for bin in "$runtime" "$devbin"; do
+              DEBUG=true "$bin" --help > /tmp/help.txt 2>&1
+              grep -F 'Application Version: v1.3.3' /tmp/help.txt
+              grep -F "Application Build Time: ${SOURCE_DATE_EPOCH}" /tmp/help.txt
+              grep -F -- '-lease-lock-name' /tmp/help.txt
+            done
+
+            gomod=/go/src/github.com/mtougeron/k8s-pvc-tagger/go.mod
+            for path in golang.org/x/net golang.org/x/crypto go.opentelemetry.io/otel go.opentelemetry.io/otel/trace; do
+              version=$(awk -v p="$path" '($1=="require" && $2==p) {print $3} ($1==p) {print $2}' "$gomod")
+              test "$(printf '%s\n' "$version" | grep -c .)" -eq 1
+              awk -v p="$path" -v v="$version" '$1=="dep" && $2==p && $3==v {found=1} END {exit !found}' /tmp/runtime-buildinfo.txt
+            done
+
+            awk '$1=="dep"{print $2, $3}' /tmp/runtime-buildinfo.txt | sort > /tmp/runtime-mods.txt
+            awk '$1=="dep"{print $2, $3}' /tmp/dev-buildinfo.txt | sort > /tmp/dev-mods.txt
+            diff /tmp/runtime-mods.txt /tmp/dev-mods.txt
+
+            for info in /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt; do
+              if [ "false" = "true" ]; then
+                awk '$1=="build" && $2 ~ /^GOFIPS140=v1\.0\.0/ {found=1} END {exit !found}' "$info"
+                awk '$1=="build" && $2 ~ /^DefaultGODEBUG=/ && $2 ~ /fips140=on/ {found=1} END {exit !found}' "$info"
+              else
+                if grep -F 'GOFIPS140' "$info"; then
+                  echo "non-FIPS binary must not record GOFIPS140" >&2
+                  exit 1
+                fi
+                if awk '$1=="build" && $2 ~ /^DefaultGODEBUG=/ && $2 ~ /fips140/ {found=1} END {exit !found}' "$info"; then
+                  echo "non-FIPS binary must not default fips140" >&2
+                  exit 1
+                fi
+              fi
+            done
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/mtougeron/k8s-pvc-tagger
+            wrap=/go/src/dhi-k8s-pvc-tagger-build
+            product=github.com/mtougeron/k8s-pvc-tagger
+            runtime=${target.dir}/usr/bin/k8s-pvc-tagger
+            lic=${target.dir}/usr/share/licenses/k8s-pvc-tagger
+            devlic=${target.dir}/dev/usr/share/licenses/k8s-pvc-tagger
+
+            test -s "$src/LICENSE"
+            grep -q 'Apache License' "$src/LICENSE"
+            test "$(go env GOVERSION)" = "go1.27.5"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+
+            export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOFLAGS=-mod=mod CGO_ENABLED=0
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+            fi
+
+            go version -m "$runtime" | awk -v p="$product" '$1=="dep" && $2!=p {print $2, $3}' | sort -u > /tmp/bin-mods.txt
+            test -s /tmp/bin-mods.txt
+            (cd "$wrap" && go list -deps -f '{{with .Module}}{{.Path}} {{.Version}} {{.Dir}}{{end}}' "$product") \
+              | awk -v p="$product" 'NF && $1!=p' | sort -u > /tmp/dep-mods-dirs.txt
+            awk '{print $1, $2}' /tmp/dep-mods-dirs.txt | sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+
+            install -d "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 /go/src/go-license/LICENSE "$lic/third_party/go/LICENSE"
+
+            modules=0
+            while read -r path version dir; do
+              test -n "$dir"
+              test -d "$dir"
+              dest="$lic/third_party/$path"
+              install -d "$dest"
+              find "$dir" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) > /tmp/notices.txt
+              if [ ! -s /tmp/notices.txt ]; then
+                echo "no license files for $path $version" >&2
+                exit 1
+              fi
+              while read -r f; do
+                install -m 0644 "$f" "$dest/"
+              done < /tmp/notices.txt
+              modules=$((modules + 1))
+            done < /tmp/dep-mods-dirs.txt
+            test "$modules" -eq "$(wc -l < /tmp/bin-mods.txt)"
+
+            (cd "$wrap" && go list -deps -f '{{with .Module}}{{.Path}} {{.Dir}} {{$.Dir}}{{end}}' "$product") \
+              | awk -v p="$product" 'NF && $1!=p && $2!=$3' | sort -u > /tmp/nested-dirs.txt
+            while read -r path mdir pdir; do
+              rel=${pdir#"$mdir"/}
+              test "$rel" != "$pdir"
+              find "$pdir" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) > /tmp/notices.txt
+              while read -r f; do
+                install -d "$lic/third_party/$path/$rel"
+                install -m 0644 "$f" "$lic/third_party/$path/$rel/"
+              done < /tmp/notices.txt
+            done < /tmp/nested-dirs.txt
+
+            while read -r path version; do
+              test -n "$(find "$lic/third_party/$path" -maxdepth 1 -type f -print -quit)"
+            done < /tmp/bin-mods.txt
+            grep -q 'ISC License' "$lic/third_party/github.com/davecgh/go-spew/LICENSE"
+            grep -q 'MIT License' "$lic/third_party/github.com/json-iterator/go/LICENSE"
+            grep -q 'Amazon.com' "$lic/third_party/github.com/aws/aws-sdk-go/NOTICE.txt"
+            test -s "$lic/third_party/github.com/aws/aws-sdk-go/internal/sync/singleflight/LICENSE"
+            test -s "$lic/third_party/go.yaml.in/yaml/v2/LICENSE.libyaml"
+            test -s "$lic/third_party/go.yaml.in/yaml/v2/NOTICE"
+            test -s "$lic/third_party/google.golang.org/api/internal/third_party/uritemplates/LICENSE"
+            test -s "$lic/third_party/k8s.io/kube-openapi/pkg/internal/third_party/go-json-experiment/json/LICENSE"
+            test -s "$lic/third_party/k8s.io/kube-openapi/pkg/validation/spec/LICENSE"
+
+            install -d "$(dirname "$devlic")"
+            cp -a "$lic" "$devlic"
+            diff -r "$lic" "$devlic"
+        - name: record module sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: k8s-pvc-tagger
+            purl: pkg:golang/github.com/mtougeron/k8s-pvc-tagger@1.3.3
+            version: 1.3.3
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/k8s-pvc-tagger/.spdx.k8s-pvc-tagger.json
+            install -d "${target.dir}/opt/docker/sbom" "${target.dir}/dev/opt/docker/sbom"
+            cp -a /opt/docker/sbom/k8s-pvc-tagger "${target.dir}/opt/docker/sbom/"
+            cp -a /opt/docker/sbom/k8s-pvc-tagger "${target.dir}/dev/opt/docker/sbom/"
+            test -s "${target.dir}/opt/docker/sbom/k8s-pvc-tagger/.spdx.k8s-pvc-tagger.json"
+            test -s "${target.dir}/dev/opt/docker/sbom/k8s-pvc-tagger/.spdx.k8s-pvc-tagger.json"
+        - uses: dhi/build-pkg:0
+          with:
+            commit: e1e3dba11e4ffbdfe2d8b7d222f63b3be7d50bde
+            depends:
+              - ca-certificates-bundle
+            description: Kubernetes controller that tags cloud volumes from PersistentVolumeClaim annotations
+            files:
+              - usr/bin/k8s-pvc-tagger
+              - usr/share/licenses/k8s-pvc-tagger
+              - opt/docker/sbom/k8s-pvc-tagger
+            license: Apache-2.0
+            name: k8s-pvc-tagger-1
+            rel: 0
+            subpackages:
+              - depends:
+                  - ca-certificates-bundle
+                description: k8s-pvc-tagger debug build with DWARF and untrimmed source paths
+                files:
+                  - path: usr/bin/k8s-pvc-tagger
+                    source: usr/bin/k8s-pvc-tagger-dev
+                  - path: usr/share/licenses/k8s-pvc-tagger
+                    source: dev/usr/share/licenses/k8s-pvc-tagger
+                  - path: opt/docker/sbom/k8s-pvc-tagger
+                    source: dev/opt/docker/sbom/k8s-pvc-tagger
+                name: k8s-pvc-tagger-1-dev
+            url: https://github.com/mtougeron/k8s-pvc-tagger
+            version: 1.3.3
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
