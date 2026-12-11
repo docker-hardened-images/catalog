@@ -1,0 +1,585 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-prow-sidecar
+variant: runtime
+tags:
+  - 2026.12.06-alpine3.24
+  - 2026.12.06-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 27c2bdc0e0c6266214669c7655654b9d2250636d
+  GIT_TAG: v20261206-27c2bdc0e
+  GO_LICENSE_SHA256: 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  GO_PATENTS_SHA256: 96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+  GO_PSEUDO_VERSION: v0.0.0-20261206001719-27c2bdc0e0c6
+  GO_UPSTREAM_VERSION: 1.27.5
+  GOLANG_VERSION: 1.27.5-r2
+  MPL_MODULES: github.com/hashicorp/go-cleanhttp github.com/hashicorp/go-retryablehttp
+  PACKAGE_LICENSE: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT AND MPL-2.0
+  PACKAGE_NAME: prow-sidecar
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "2026.12"
+  SEMVER_MAJOR_VERSION: "2026"
+  SEMVER_VERSION: 2026.12.06
+  VERSION: 2026.12.06
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: prow-sidecar
+      work-dir: /go/src/sigs.k8s.io/prow
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - mawk
+          - git
+          - openssh-keygen
+          - tar
+          - golang-1.27=1.27.5-r2
+          - golang-1.27-oci-config=1.27.5-r2
+        files:
+          - url: git+https://github.com/kubernetes-sigs/prow.git#27c2bdc0e0c6266214669c7655654b9d2250636d
+            checksum: 27c2bdc0e0c6266214669c7655654b9d2250636d
+            path: /go/src/sigs.k8s.io/prow
+            spdx:
+              name: prow-sidecar
+              version: v0.0.0-20261206001719-27c2bdc0e0c6
+              packages:
+                - name: prow
+                  purl: pkg:golang/sigs.k8s.io/prow@v0.0.0-20261206001719-27c2bdc0e0c6
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: block uploads on configured redaction failure
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/fail-closed-redaction.patch
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps: []
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go list -deps -f '{{if .Module}}{{if .Module.Main}}{{.ImportPath}}{{end}}{{end}}' ./cmd/sidecar > /tmp/main-pkgs.txt
+            grep -qx sigs.k8s.io/prow/pkg/sidecar /tmp/main-pkgs.txt
+            grep -qx sigs.k8s.io/prow/pkg/gcsupload /tmp/main-pkgs.txt
+            install -d -m 1777 /var/tmp
+            CGO_ENABLED=0 go test $(cat /tmp/main-pkgs.txt)
+        - name: build sidecar
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s -w
+              - -X sigs.k8s.io/prow/pkg/version.Version=v20261206-27c2bdc0e
+              - -X sigs.k8s.io/prow/pkg/version.Name=sidecar
+            output: ${target.dir}/usr/bin/sidecar
+            packages: ./cmd/sidecar
+        - name: build sidecar dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X sigs.k8s.io/prow/pkg/version.Version=v20261206-27c2bdc0e
+              - -X sigs.k8s.io/prow/pkg/version.Name=sidecar
+            output: ${target.dir}/usr/bin/sidecar-dev
+            packages: ./cmd/sidecar
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/sidecar
+            devbin=${target.dir}/usr/bin/sidecar-dev
+            test -x "$runtime"
+            test -x "$devbin"
+            test "$(go env GOTOOLCHAIN)" = local
+            test "$(go env GOVERSION)" = "go1.27.5"
+
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+
+            build_setting() {
+              awk -v s="$2" '$1=="build" && $2==s {found=1} END {exit !found}' "$1"
+            }
+            ldflag_words() {
+              awk '$1=="build" && index($2, "-ldflags=")==1 {sub(/^[^=]*=/, ""); print}' "$1" | tr ' "' '\n\n' | awk 'NF'
+            }
+            has_ldflag() {
+              ldflag_words "$1" | awk -v w="$2" '$0==w {found=1} END {exit !found}'
+            }
+
+            build_setting /tmp/runtime-buildinfo.txt -trimpath=true
+            has_ldflag /tmp/runtime-buildinfo.txt -s
+            has_ldflag /tmp/runtime-buildinfo.txt -w
+            grep -aqF 'v20261206-27c2bdc0e' "$runtime"
+            if go tool nm "$runtime" > /dev/null 2>&1; then
+              echo "the runtime build must be stripped" >&2
+              exit 1
+            fi
+
+            if grep -F -- '-trimpath' /tmp/dev-buildinfo.txt; then
+              echo "the dev build must not use -trimpath" >&2
+              exit 1
+            fi
+            if ldflag_words /tmp/dev-buildinfo.txt | grep -x -e -s -e -w; then
+              echo "the dev build must keep its symbols" >&2
+              exit 1
+            fi
+            go tool nm "$devbin" | awk '$3=="main.main" {found=1} END {exit !found}'
+
+            for f in /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt; do
+              head -n 1 "$f" | grep -qF ": go1.27.5"
+              awk '$1=="path" && $2=="sigs.k8s.io/prow/cmd/sidecar" {found=1} END {exit !found}' "$f"
+              build_setting "$f" CGO_ENABLED=0
+              has_ldflag "$f" 'sigs.k8s.io/prow/pkg/version.Version=v20261206-27c2bdc0e'
+              has_ldflag "$f" 'sigs.k8s.io/prow/pkg/version.Name=sidecar'
+              if [ "false" = "true" ]; then
+                awk '$1=="build" && $2 ~ /^GOFIPS140=v1\.0\.0(-[0-9a-f]+)?$/ {found=1} END {exit !found}' "$f"
+              elif grep 'GOFIPS140=' "$f"; then
+                echo "GOFIPS140 must only be set on the FIPS build" >&2
+                exit 1
+              fi
+            done
+
+            awk '$1=="dep"{print $2, $3}' /tmp/runtime-buildinfo.txt | sort > /tmp/runtime-mods.txt
+            awk '$1=="dep"{print $2, $3}' /tmp/dev-buildinfo.txt | sort > /tmp/dev-mods.txt
+            test -s /tmp/runtime-mods.txt
+            diff /tmp/runtime-mods.txt /tmp/dev-mods.txt
+        - name: stage licenses
+          shell: bash
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/sigs.k8s.io/prow
+            runtime=${target.dir}/usr/bin/sidecar
+            lic=${target.dir}/usr/share/licenses/prow-sidecar
+            devlic=${target.dir}/usr/share/licenses/prow-sidecar-dev
+            goroot=$(go env GOROOT)
+            declared="Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT AND MPL-2.0"
+            mpl_allowed='github.com/hashicorp/go-cleanhttp github.com/hashicorp/go-retryablehttp'
+
+            grant_files() {
+              find "$1" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \
+                -o -iname 'NOTICE*' -o -iname 'PATENTS*' -o -iname 'AUTHORS*' \)
+            }
+            root_license() {
+              find "$1" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \) | sort | awk 'NR==1'
+            }
+            is_license_text() {
+              case "$(basename "$1" | tr '[:lower:]' '[:upper:]')" in
+                LICENSE* | LICENCE* | COPYING*) return 0 ;;
+              esac
+              return 1
+            }
+            phrase_count() {
+              tr -s '[:space:]' ' ' < "$1" | tr '[:upper:]' '[:lower:]' | awk -v p="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" '
+                { s = $0; while ((i = index(s, p)) > 0) { n++; s = substr(s, i + length(p)) } }
+                END { print n + 0 }'
+            }
+            families() {
+              if grep -qE '^[[:space:]]*GNU (LESSER |AFFERO )?GENERAL PUBLIC LICENSE[[:space:]]*$|Eclipse Public License|Creative Commons|unlicense\.org|Common Development and Distribution License|Boost Software License' "$1"; then
+                echo "$1 carries a license family outside the known set" >&2
+                return 1
+              fi
+              {
+                if [ "$(phrase_count "$1" 'Mozilla Public License')" -gt 0 ]; then echo MPL-2.0; fi
+                if [ "$(phrase_count "$1" 'Apache License')" -gt 0 ]; then echo Apache-2.0; fi
+                if [ "$(phrase_count "$1" 'Permission is hereby granted, free of charge')" -gt 0 ]; then echo MIT; fi
+                if [ "$(phrase_count "$1" 'Permission to use, copy, modify, and/or distribute this software for any purpose')" -gt 0 ] \
+                  || [ "$(phrase_count "$1" 'Permission to use, copy, modify, and distribute this software for any purpose with or without fee')" -gt 0 ]; then
+                  echo ISC
+                fi
+                redist=$(phrase_count "$1" 'Redistribution and use in source and binary forms')
+                endorse=$(phrase_count "$1" 'endorse or promote products')
+                if [ "$redist" -gt 0 ]; then
+                  if [ "$endorse" -eq 0 ]; then
+                    echo BSD-2-Clause
+                  elif [ "$endorse" -ge "$redist" ]; then
+                    echo BSD-3-Clause
+                  else
+                    echo BSD-2-Clause
+                    echo BSD-3-Clause
+                  fi
+                fi
+              } | sort -u | paste -sd' ' -
+            }
+            covered_files() {
+              { grep -oE '[A-Za-z0-9_./-]+\.go\b|[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/\*' "$1" || [ $? -eq 1 ]; } | sort -u | paste -sd' ' -
+            }
+            grant_blocks() {
+              awk '
+                /^[ \t]*\/\// { line = $0; sub(/^[ \t]*\/\/ ?/, "", line); block = block line "\n"; if (line ~ /[Cc]opyright/) hit = 1; next }
+                { if (hit) printf "%s\n", block; block = ""; hit = 0 }
+                END { if (hit) printf "%s\n", block }
+              ' "$1"
+            }
+            squeeze() {
+              tr -s ' \t' '  ' | sed -e 's/^ //' -e 's/ $//'
+            }
+
+            test -s "$src/LICENSE"
+            test "$(families "$src/LICENSE")" = Apache-2.0
+            test "$(go env GOVERSION)" = "go1.27.5"
+            grep -q 'Copyright 2009 The Go Authors' "/go/src/go-license/LICENSE"
+            grep -q 'Additional IP Rights Grant (Patents)' "/go/src/go-license/PATENTS"
+
+            go version -m "$runtime" | awk '$1=="dep"{print $2, $3}' | sort -u > /tmp/bin-mods.txt
+            test -s /tmp/bin-mods.txt
+            CGO_ENABLED=0 go list -deps \
+              -f '{{if .Module}}{{if not .Module.Main}}{{.Dir}} {{.Module.Path}} {{.Module.Version}} {{.Module.Dir}}{{end}}{{end}}' \
+              ./cmd/sidecar | awk 'NF' | sort -u > /tmp/dep-pkgs.txt
+            awk '{print $2, $3}' /tmp/dep-pkgs.txt | sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+            awk '{print $2, $3, $4}' /tmp/dep-pkgs.txt | sort -u > /tmp/dep-mod-dirs.txt
+            test "$(wc -l < /tmp/dep-mod-dirs.txt)" -eq "$(wc -l < /tmp/bin-mods.txt)"
+
+            install -d "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 "/go/src/go-license/LICENSE" "/go/src/go-license/PATENTS" "$lic/third_party/go/"
+            families "$src/LICENSE" | tr ' ' '\n' > /tmp/all-families.txt
+            families "/go/src/go-license/LICENSE" | tr ' ' '\n' >> /tmp/all-families.txt
+
+            CGO_ENABLED=0 go list -deps -f '{{if .Standard}}{{.ImportPath}}{{end}}' ./cmd/sidecar \
+              | awk -F/ '$1=="vendor" && $2=="golang.org" && $3=="x" {print $4}' | sort -u > /tmp/std-vendor.txt
+            test -s /tmp/std-vendor.txt
+            while read -r mod; do
+              dest="$lic/third_party/go/vendor/golang.org/x/$mod"
+              install -d "$dest"
+              install -m 0644 "$goroot/src/vendor/golang.org/x/$mod/LICENSE" "$goroot/src/vendor/golang.org/x/$mod/PATENTS" "$dest/"
+              families "$dest/LICENSE" | tr ' ' '\n' >> /tmp/all-families.txt
+            done < /tmp/std-vendor.txt
+
+            while read -r path version mdir; do
+              test -d "$mdir"
+              if [ -z "$(root_license "$mdir")" ]; then
+                echo "no root license for $path $version in $mdir" >&2
+                exit 1
+              fi
+            done < /tmp/dep-mod-dirs.txt
+
+            : > /tmp/notices.txt
+            while read -r dir path version mdir; do
+              case "$dir" in
+                "$mdir" | "$mdir"/*) ;;
+                *)
+                  echo "$dir is outside module root $mdir" >&2
+                  exit 1
+                  ;;
+              esac
+              d=$dir
+              while :; do
+                grant_files "$d" | awk -v p="$path" -v v="$version" -v m="$mdir" '{print p, v, m, substr($0, length(m) + 2)}' >> /tmp/notices.txt
+                [ "$d" = "$mdir" ] && break
+                d=$(dirname "$d")
+              done
+            done < /tmp/dep-pkgs.txt
+            sort -u /tmp/notices.txt -o /tmp/notices.txt
+
+            while read -r path version mdir rel; do
+              dest="$lic/third_party/$path@$version/$(dirname "$rel")"
+              install -d "$dest"
+              install -m 0644 "$mdir/$rel" "$dest/"
+            done < /tmp/notices.txt
+
+            CGO_ENABLED=0 go list -deps \
+              -f '{{if .Module}}{{if not .Module.Main}}{{$d := .Dir}}{{$m := .Module}}{{range .GoFiles}}{{$m.Path}} {{$m.Version}} {{$m.Dir}} {{$d}}/{{.}}{{"\n"}}{{end}}{{end}}{{end}}' \
+              ./cmd/sidecar | awk 'NF' | sort -u > /tmp/linked-files.txt
+            test -s /tmp/linked-files.txt
+            markers='SPDX-License-Identifier:|Permission is hereby granted|Redistribution and use|Permission to use, copy, modify|Mozilla Public|Apache License'
+            awk '{print $4}' /tmp/linked-files.txt | xargs grep -lE "$markers" > /tmp/marked-files.txt
+            awk 'NR==FNR {m[$0] = 1; next} m[$4]' /tmp/marked-files.txt /tmp/linked-files.txt > /tmp/marked-linked.txt
+            test -s /tmp/marked-linked.txt
+            declare -A rootfams
+            while read -r path version mdir; do
+              rootfams[$mdir]=$(families "$(root_license "$mdir")")
+            done < /tmp/dep-mod-dirs.txt
+            : > /tmp/grants.txt
+            while read -r path version mdir file; do
+              grant_blocks "$file" > /tmp/blocks.txt
+              [ -s /tmp/blocks.txt ] || continue
+              root=$(root_license "$mdir")
+              rootfam=${rootfams[$mdir]}
+              filefam=
+              if grep -q 'SPDX-License-Identifier:' /tmp/blocks.txt; then
+                filefam=$(sed -n 's/.*SPDX-License-Identifier:[[:space:]]*\([^[:space:]]*\).*/\1/p' /tmp/blocks.txt | awk 'NR==1')
+              elif grep -qE 'Permission is hereby granted|Redistribution and use|Permission to use, copy, modify|Mozilla Public' /tmp/blocks.txt; then
+                filefam=$(families /tmp/blocks.txt)
+              elif grep -q 'Apache License' /tmp/blocks.txt; then
+                filefam=Apache-2.0
+              fi
+              [ -n "$filefam" ] || continue
+              foreign=
+              case " $rootfam " in
+                *" $filefam "*) ;;
+                *) foreign=1 ;;
+              esac
+              if [ -z "$foreign" ] && [ "$filefam" != Apache-2.0 ]; then
+                squeeze < "$root" > /tmp/root-squeezed.txt
+                while IFS= read -r c; do
+                  if ! grep -qiF -- "$(printf '%s\n' "$c" | squeeze)" /tmp/root-squeezed.txt; then
+                    foreign=1
+                  fi
+                done < <(grep -i 'copyright' /tmp/blocks.txt)
+              fi
+              [ -n "$foreign" ] || continue
+              rel=${file#"$mdir"/}
+              dest="$lic/third_party/$path@$version/$rel.NOTICE"
+              install -d "$(dirname "$dest")"
+              {
+                printf 'Notice carried in %s of %s@%s, which is compiled into sidecar.\n\n' "$rel" "$path" "$version"
+                cat /tmp/blocks.txt
+              } > "$dest"
+              chmod 0644 "$dest"
+              echo "$path $version $rel.NOTICE $filefam" >> /tmp/grants.txt
+              echo "$filefam" >> /tmp/all-families.txt
+            done < /tmp/marked-linked.txt
+            printf '%s\n' \
+              'github.com/davecgh/go-spew spew/bypass.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 apierror/apierror.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 apierror/internal/proto/custom_error.pb.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 apierror/internal/proto/error.pb.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 callctx/callctx.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 content_type.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 feature.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 header.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 internal/version.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 internallog/grpclog/grpclog.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 internallog/internal/internal.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 internallog/internallog.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 iterator/iterator.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 proto_json_stream_go127.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 telemetry.go.NOTICE' \
+              'github.com/googleapis/gax-go/v2 validator.go.NOTICE' \
+              'github.com/hashicorp/go-retryablehttp cert_error_go120.go.NOTICE' \
+              'github.com/hashicorp/go-retryablehttp client.go.NOTICE' \
+              'github.com/hashicorp/go-retryablehttp roundtripper.go.NOTICE' \
+              'github.com/prometheus/client_golang prometheus/internal/almost_equal.go.NOTICE' \
+              'github.com/sirupsen/logrus alt_exit.go.NOTICE' \
+              'google.golang.org/protobuf types/known/anypb/any.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/durationpb/duration.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/emptypb/empty.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/fieldmaskpb/field_mask.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/structpb/struct.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/timestamppb/timestamp.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/wrapperspb/wrappers.pb.go.NOTICE' \
+              | sort > /tmp/grants-expected.txt
+            awk '{print $1, $3}' /tmp/grants.txt | sort | diff /tmp/grants-expected.txt -
+
+            : > /tmp/mpl-found.txt
+            modules=$lic/third_party/MODULES.txt
+            : > "$modules"
+            while read -r path version mdir; do
+              : > /tmp/mod-families.txt
+              grants=
+              while read -r rel; do
+                is_license_text "$mdir/$rel" || continue
+                fam=$(families "$mdir/$rel")
+                if [ -z "$fam" ]; then
+                  echo "$path@$version $rel matches no known license family" >&2
+                  exit 1
+                fi
+                printf '%s\n' $fam >> /tmp/mod-families.txt
+                entry="$rel: $(printf '%s' "$fam" | sed 's/ / AND /g')"
+                covers=$(covered_files "$mdir/$rel")
+                if [ -n "$covers" ]; then
+                  entry="$entry ($covers)"
+                fi
+                grants="$grants; $entry"
+              done < <(awk -v p="$path" -v v="$version" '$1==p && $2==v {print $4}' /tmp/notices.txt)
+              while read -r rel fam; do
+                printf '%s\n' "$fam" >> /tmp/mod-families.txt
+                grants="$grants; $rel: $fam"
+              done < <(awk -v p="$path" -v v="$version" '$1==p && $2==v {print $3, $4}' /tmp/grants.txt)
+              test -s /tmp/mod-families.txt
+              cat /tmp/mod-families.txt >> /tmp/all-families.txt
+              expr=$(sort -u /tmp/mod-families.txt | awk '{s = s (NR > 1 ? " AND " : "") $0} END {print s}')
+              files=$({
+                awk -v p="$path" -v v="$version" '$1==p && $2==v {print $4}' /tmp/notices.txt
+                awk -v p="$path" -v v="$version" '$1==p && $2==v {print $3}' /tmp/grants.txt
+              } | sort | paste -sd, -)
+              test -n "$files"
+              if grep -qx MPL-2.0 /tmp/mod-families.txt; then
+                echo "$path" >> /tmp/mpl-found.txt
+                dest="$lic/third_party/$path@$version/source"
+                sum=$(awk -v p="$path" -v v="$version" '$1==p && $2==v {print $3}' "$src/go.sum")
+                test -n "$sum"
+                find "$mdir" -type f ! -name '*_test.go' ! -path '*/testdata/*' ! -name go.mod ! -name go.sum \
+                  | sort > /tmp/mpl-files.txt
+                test -s /tmp/mpl-files.txt
+                while read -r f; do
+                  install -D -m 0644 "$f" "$dest/${f#"$mdir"/}"
+                done < /tmp/mpl-files.txt
+                test -s "$dest/LICENSE"
+                test -n "$(find "$dest" -name '*.go' -size +0)"
+                case "$path" in
+                  github.com/*) repo=https://$path ;;
+                  *)
+                    echo "no repository mapping for MPL-2.0 module $path" >&2
+                    exit 1
+                    ;;
+                esac
+                {
+                  printf 'Source Code Form of %s@%s (MPL-2.0), compiled into sidecar.\n\n' "$path" "$version"
+                  printf 'Repository: %s\nTag: %s\ngo.sum: %s %s %s\n\n' "$repo" "$version" "$path" "$version" "$sum"
+                  printf 'This directory holds the module zip contents at that version, without *_test.go files, testdata\n'
+                  printf 'directories, go.mod and go.sum. The files are unmodified; the tag has the complete module.\n'
+                } > "$lic/third_party/$path@$version/SOURCE.txt"
+                chmod 0644 "$lic/third_party/$path@$version/SOURCE.txt"
+                expr="$expr; source shipped in third_party/$path@$version/source"
+              fi
+              printf '%s\t%s\t%s\t%s\t%s\n' "$path" "$version" "$expr" "${grants#; }" "$files" >> "$modules"
+            done < /tmp/dep-mod-dirs.txt
+
+            test "$(wc -l < "$modules")" -eq "$(wc -l < /tmp/bin-mods.txt)"
+            diff <(printf '%s\n' $mpl_allowed | sort -u) <(sort -u /tmp/mpl-found.txt)
+
+            sort -u /tmp/all-families.txt > /tmp/families-sorted.txt
+            while read -r fam; do
+              case "$fam" in
+                Apache-2.0 | BSD-2-Clause | BSD-3-Clause | ISC | MIT | MPL-2.0) ;;
+                *)
+                  echo "license family $fam is not in the known set" >&2
+                  exit 1
+                  ;;
+              esac
+            done < /tmp/families-sorted.txt
+            derived=$(awk '{s = s (NR > 1 ? " AND " : "") $0} END {print s}' /tmp/families-sorted.txt)
+            if [ "$derived" != "$declared" ]; then
+              echo "declared license '$declared' differs from the shipped inventory '$derived'" >&2
+              exit 1
+            fi
+
+            while read -r path version mdir rel; do
+              test "$(sha256sum < "$mdir/$rel")" = "$(sha256sum < "$lic/third_party/$path@$version/$rel")"
+            done < /tmp/notices.txt
+            while read -r path version rel fam; do
+              test -s "$lic/third_party/$path@$version/$rel"
+            done < /tmp/grants.txt
+            staged=$(find "$lic/third_party" -type f ! -path "$lic/third_party/go/*" ! -path '*/source/*' ! -name '*.go.NOTICE' \
+              ! -name SOURCE.txt ! -name MODULES.txt | wc -l)
+            test "$staged" -eq "$(wc -l < /tmp/notices.txt)"
+            while read -r path version; do
+              test -d "$lic/third_party/$path@$version"
+            done < /tmp/bin-mods.txt
+
+            cp -a "$lic" "$devlic"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            spdx=/opt/docker/sbom/prow-sidecar/.spdx.prow-sidecar.json
+            test -s "$spdx"
+            grep -o '"pkg:golang/[^"]*"' "$spdx" | sort -u > /tmp/spdx-purls.txt
+            test "$(cat /tmp/spdx-purls.txt)" = '"pkg:golang/sigs.k8s.io/prow@v0.0.0-20261206001719-27c2bdc0e0c6"'
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/prow-sidecar "${target.dir}/opt/docker/sbom/"
+            cp -a "${target.dir}/opt/docker/sbom/prow-sidecar" "${target.dir}/opt/docker/sbom/prow-sidecar-dev"
+
+            for flavor in sidecar:prow-sidecar sidecar-dev:prow-sidecar-dev; do
+              bin=${target.dir}/usr/bin/${flavor%%:*}
+              tp=${target.dir}/usr/share/licenses/${flavor#*:}/third_party
+              go version -m "$bin" | awk '$1=="dep"{print $2 "@" $3}' | sort > /tmp/inv-bin.txt
+              awk -F'\t' '{print $1 "@" $2}' "$tp/MODULES.txt" | sort > /tmp/inv-modules.txt
+              awk -F'\t' '$3 ~ /MPL-2\.0/ {print $1 "@" $2}' "$tp/MODULES.txt" | sort > /tmp/inv-mpl-rows.txt
+              find "$tp" -mindepth 2 -type d -name source | awk -v p="$tp/" '{sub(p, ""); sub("/source$", ""); print}' | sort > /tmp/inv-mpl-dirs.txt
+              test -s /tmp/inv-bin.txt
+              test -s /tmp/inv-mpl-dirs.txt
+              diff /tmp/inv-bin.txt /tmp/inv-modules.txt
+              diff /tmp/inv-mpl-rows.txt /tmp/inv-mpl-dirs.txt
+              test -s "${target.dir}/opt/docker/sbom/${flavor#*:}/.spdx.prow-sidecar.json"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - ca-certificates-bundle
+                - '!prow-sidecar-fips'
+                - '!prow-sidecar-dev'
+                - '!prow-sidecar-fips-dev'
+            commit: 27c2bdc0e0c6266214669c7655654b9d2250636d
+            conflicts:
+              - prow-sidecar-fips
+              - prow-sidecar-dev
+              - prow-sidecar-fips-dev
+            deb:
+              depends:
+                - ca-certificates-bundle
+            description: sidecar is the Prow pod utility that uploads a job's logs, artifacts and result to blob storage
+            files:
+              - usr/bin/sidecar
+              - usr/share/licenses/prow-sidecar
+              - opt/docker/sbom/prow-sidecar
+            license: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT AND MPL-2.0
+            name: prow-sidecar
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - ca-certificates-bundle
+                    - '!prow-sidecar'
+                    - '!prow-sidecar-fips'
+                    - '!prow-sidecar-fips-dev'
+                conflicts:
+                  - prow-sidecar
+                  - prow-sidecar-fips
+                  - prow-sidecar-fips-dev
+                deb:
+                  depends:
+                    - ca-certificates-bundle
+                description: sidecar debug build with symbols, the Prow pod utility that uploads a job's logs and artifacts
+                files:
+                  - path: usr/bin/sidecar
+                    source: usr/bin/sidecar-dev
+                  - path: usr/share/licenses/prow-sidecar
+                    source: usr/share/licenses/prow-sidecar-dev
+                  - path: opt/docker/sbom/prow-sidecar
+                    source: opt/docker/sbom/prow-sidecar-dev
+                name: prow-sidecar-dev
+            url: https://github.com/kubernetes-sigs/prow
+            version: 2026.12.06
+      paths:
+        - type: file
+          path: ${source.dir}/patch/fail-closed-redaction.patch
+          uid: 0
+          gid: 0
+          mode: "0444"
+          source: package/main/prow-sidecar/patch/fail-closed-redaction.patch
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/

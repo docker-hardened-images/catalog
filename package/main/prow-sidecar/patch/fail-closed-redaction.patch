@@ -1,0 +1,797 @@
+Subject: Block uploads when configured secret redaction fails
+
+Both completion and interrupt uploads check redaction before opening any
+upload targets. Preserve failures across attempts and skip redaction when
+no secret directories are configured. Replace outputs only after successfully
+closing the redacted file or all archive writers.
+
+Origin: DHI-internal
+Base-Tree: git https://github.com/kubernetes-sigs/prow 27c2bdc0e0c6266214669c7655654b9d2250636d
+Verify: test pkg/sidecar/dhi_redaction_test.go::TestOutputFinalizationFailureBlocksUpload
+Forwarded: no
+Drop-When: never: retain until upstream blocks both upload paths on configured redaction failure including output finalization errors
+
+--- a/cmd/sidecar/main.go
++++ b/cmd/sidecar/main.go
+@@ -18,6 +18,7 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"os"
+ 
+ 	"github.com/sirupsen/logrus"
+@@ -45,6 +46,11 @@
+ 	failures, err := o.Run(context.Background(), logFile)
+ 	if err != nil {
+ 		logrus.WithError(err).Error("Failed to report job status")
++		if errors.Is(err, sidecar.ErrRedactionFailed) {
++			// os.Exit skips the deferred removal.
++			os.Remove(logFile.Name())
++			os.Exit(1)
++		}
+ 	}
+ 	if failures > 0 && o.EntryError {
+ 		logrus.Fatalf("%d containers failed", failures)
+--- a/pkg/sidecar/censor.go
++++ b/pkg/sidecar/censor.go
+@@ -21,6 +21,7 @@
+ 	"compress/gzip"
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -33,6 +34,7 @@
+ 
+ 	"github.com/mattn/go-zglob"
+ 	"github.com/sirupsen/logrus"
++	"golang.org/x/sync/errgroup"
+ 	"golang.org/x/sync/semaphore"
+ 	"gopkg.in/ini.v1"
+ 	kerrors "k8s.io/apimachinery/pkg/util/errors"
+@@ -44,10 +46,20 @@
+ const defaultBufferSize = 10 * 1024 * 1024
+ 
+ func (o Options) censor() error {
++	return o.censorWithOutput(newTempOutput)
++}
++
++func (o Options) censorWithOutput(create createTempOutput) error {
+ 	logrus.Info("Starting to censor data")
+ 	startTime := time.Now()
+ 	defer func() { logrus.WithField("duration", time.Since(startTime).String()).Info("Finished censoring data") }()
+ 
++	secrets, err := loadSecrets(o.CensoringOptions.SecretDirectories, o.CensoringOptions.IniFilenames)
++	if err != nil {
++		return fmt.Errorf("could not load secrets: %w", err)
++	}
++	logrus.WithField("secrets", len(secrets)).Debug("Loaded secrets to censor.")
++
+ 	var concurrency int64
+ 	if o.CensoringOptions.CensoringConcurrency == nil {
+ 		concurrency = int64(10)
+@@ -57,28 +69,16 @@
+ 	logrus.WithField("concurrency", concurrency).Debug("Censoring artifacts.")
+ 	sem := semaphore.NewWeighted(concurrency)
+ 	wg := &sync.WaitGroup{}
+-	errors := make(chan error)
++	errsCh := make(chan error)
++	collected := make(chan struct{})
+ 	var errs []error
+-	errLock := &sync.Mutex{}
+ 	go func() {
+-		errLock.Lock()
+-		for err := range errors {
++		defer close(collected)
++		for err := range errsCh {
+ 			errs = append(errs, err)
+ 		}
+-		errLock.Unlock()
+ 	}()
+ 
+-	secrets, err := loadSecrets(o.CensoringOptions.SecretDirectories, o.CensoringOptions.IniFilenames)
+-	if err != nil {
+-		// TODO(petr-muller): This return makes the censoring mechanism fragile, single failure in `loadSecrets`
+-		// will prevent us from censoring all other secrets that were successfully loaded. Alternatively,
+-		// we could be more strict and just bail out at our callsite in run.go:preUpload() instead of just
+-		// emitting a warning there. But failing fast combined with just warning about the failure is not
+-		// a sound approach for a secret-censoring mechanism.
+-		return fmt.Errorf("could not load secrets: %w", err)
+-	}
+-	logrus.WithField("secrets", len(secrets)).Debug("Loaded secrets to censor.")
+-
+ 	minLength := 0
+ 	if o.CensoringOptions.MinimumSecretLength != nil {
+ 		minLength = *o.CensoringOptions.MinimumSecretLength
+@@ -96,14 +96,23 @@
+ 		bufferSize = 2 * largest
+ 	}
+ 	logrus.WithField("buffer_size", bufferSize).Debug("Determined censoring buffer size.")
+-	censorFile := fileCensorer(sem, errors, censorer, bufferSize)
+-	censor := func(file string) {
+-		censorFile(wg, file)
++	censorFile := func(path string) error {
++		if err := sem.Acquire(context.Background(), 1); err != nil {
++			return err
++		}
++		defer sem.Release(1)
++		return handleFile(path, censorer, bufferSize, create)
++	}
++	schedule := func(path string) {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			errsCh <- censorFile(path)
++		}()
+ 	}
+ 
+ 	for _, entry := range o.Entries {
+-		logPath := entry.ProcessLog
+-		censor(logPath)
++		schedule(entry.ProcessLog)
+ 	}
+ 
+ 	for _, item := range o.GcsOptions.Items {
+@@ -111,7 +120,7 @@
+ 			// This method must never return an error, all files must be processed otherwise we may end up not censoring some
+ 			// files that are eventually uploaded
+ 			if err != nil {
+-				errors <- err
++				errsCh <- err
+ 				return nil
+ 			}
+ 			if info.IsDir() || info.Mode()&os.ModeSymlink == os.ModeSymlink {
+@@ -124,7 +133,7 @@
+ 			}
+ 			should, err := shouldCensor(*o.CensoringOptions, relpath)
+ 			if err != nil {
+-				errors <- fmt.Errorf("could not determine if we should censor path: %w", err)
++				errsCh <- fmt.Errorf("could not determine if we should censor path: %w", err)
+ 				return nil
+ 			}
+ 			if !should {
+@@ -133,33 +142,33 @@
+ 
+ 			contentType, err := determineContentType(absPath)
+ 			if err != nil {
+-				errors <- fmt.Errorf("could not determine content type of %s: %w", absPath, err)
++				errsCh <- fmt.Errorf("could not determine content type of %s: %w", absPath, err)
+ 				return nil
+ 			}
+ 
+ 			switch contentType {
+ 			case "application/x-gzip", "application/zip":
+ 				logger.Debug("Censoring archive.")
+-				if err := handleArchive(absPath, censorFile); err != nil {
+-					errors <- fmt.Errorf("could not censor archive %s: %w", absPath, err)
++				if err := handleArchive(absPath, censorFile, create); err != nil {
++					errsCh <- fmt.Errorf("could not censor archive %s: %w", absPath, err)
+ 					return nil
+ 				}
+ 			default:
+ 				logger.Debug("Censoring file.")
+-				censor(absPath)
++				schedule(absPath)
+ 			}
+ 			return nil
+ 		}); err != nil {
+ 			// This should never happen because the WalkFunc above is not supposed to return an error
+ 			// but if it somehow does, let's be defensive and log it
+ 			// DO NOT RETURN so that we continue to iterate o.GcsOptions
+-			errors <- fmt.Errorf("could not walk items to censor them: %w", err)
++			errsCh <- fmt.Errorf("could not walk items to censor them: %w", err)
+ 		}
+ 	}
+ 
+ 	wg.Wait()
+-	close(errors)
+-	errLock.Lock()
++	close(errsCh)
++	<-collected
+ 	return kerrors.NewAggregate(errs)
+ }
+ 
+@@ -185,22 +194,6 @@
+ 	return len(options.IncludeDirectories) == 0, nil // censor if no explicit includes exist
+ }
+ 
+-// fileCensorer returns a closure over all of our synchronization for a clean handler signature
+-func fileCensorer(sem *semaphore.Weighted, errors chan<- error, censorer secretutil.Censorer, bufferSize int) func(wg *sync.WaitGroup, file string) {
+-	return func(wg *sync.WaitGroup, file string) {
+-		wg.Add(1)
+-		go func() {
+-			if err := sem.Acquire(context.Background(), 1); err != nil {
+-				errors <- err
+-				return
+-			}
+-			defer sem.Release(1)
+-			defer wg.Done()
+-			errors <- handleFile(file, censorer, bufferSize)
+-		}()
+-	}
+-}
+-
+ // determineContentType determines the content type of the file
+ func determineContentType(path string) (string, error) {
+ 	file, err := os.Open(path)
+@@ -222,7 +215,7 @@
+ 
+ // handleArchive unravels the archive in order to censor data in the files that were added to it.
+ // This is mostly stolen from build/internal/untar/untar.go
+-func handleArchive(archivePath string, censor func(wg *sync.WaitGroup, file string)) error {
++func handleArchive(archivePath string, censor func(file string) error, create createTempOutput) error {
+ 	outputDir, err := os.MkdirTemp("", "tmp-unpack")
+ 	if err != nil {
+ 		return fmt.Errorf("could not create temporary dir for unpacking: %w", err)
+@@ -238,20 +231,24 @@
+ 		return fmt.Errorf("could not unpack archive: %w", err)
+ 	}
+ 
+-	children := &sync.WaitGroup{}
+-	if err := filepath.Walk(outputDir, func(absPath string, info os.FileInfo, err error) error {
++	var children errgroup.Group
++	walkErr := filepath.Walk(outputDir, func(absPath string, info os.FileInfo, err error) error {
++		if err != nil {
++			return err
++		}
+ 		if info.IsDir() {
+ 			return nil
+ 		}
+ 
+-		censor(children, absPath)
++		children.Go(func() error { return censor(absPath) })
+ 		return nil
+-	}); err != nil {
+-		return fmt.Errorf("could not walk unpacked archive to censor them: %w", err)
++	})
++	childErr := children.Wait()
++	if err := errors.Join(walkErr, childErr); err != nil {
++		return fmt.Errorf("could not censor unpacked archive: %w", err)
+ 	}
+ 
+-	children.Wait()
+-	if err := archive(outputDir, archivePath); err != nil {
++	if err := archive(outputDir, archivePath, create); err != nil {
+ 		return fmt.Errorf("could not re-pack archive: %w", err)
+ 	}
+ 	return nil
+@@ -323,30 +320,51 @@
+ 	return true
+ }
+ 
+-// archive re-packs the dir into the destination
+-func archive(srcDir, destArchive string) error {
+-	// we want the temporary file we use for output to be in the same directory as the real destination, so
+-	// we can be certain that our final os.Rename() call will not have to operate across a device boundary
+-	output, err := os.CreateTemp(filepath.Dir(destArchive), "tmp-archive")
++type tempOutput interface {
++	io.WriteCloser
++	Name() string
++}
++
++type createTempOutput func(dir, pattern string) (tempOutput, error)
++
++func newTempOutput(dir, pattern string) (tempOutput, error) {
++	return os.CreateTemp(dir, pattern)
++}
++
++// replace writes and closes a temporary file before publishing it. Keeping it
++// next to the destination makes the final rename atomic on the same filesystem.
++func (create createTempOutput) replace(dest, pattern string, write func(io.Writer) error) error {
++	output, err := create(filepath.Dir(dest), pattern)
+ 	if err != nil {
+-		return fmt.Errorf("failed to create temporary file for archive: %w", err)
++		return fmt.Errorf("could not create temporary output for %s: %w", dest, err)
++	}
++	defer os.Remove(output.Name())
++
++	writeErr := write(output)
++	if err := output.Close(); err != nil {
++		return errors.Join(writeErr, fmt.Errorf("could not close temporary output for %s: %w", dest, err))
++	}
++	if writeErr != nil {
++		return writeErr
++	}
++	if err := os.Rename(output.Name(), dest); err != nil {
++		return fmt.Errorf("could not replace %s: %w", dest, err)
+ 	}
++	return nil
++}
+ 
++// archive re-packs the dir into the destination.
++func archive(srcDir, destArchive string, create createTempOutput) error {
++	return create.replace(destArchive, "tmp-archive", func(output io.Writer) error {
++		return writeTarGzip(srcDir, output)
++	})
++}
++
++func writeTarGzip(srcDir string, output io.Writer) error {
+ 	zipWriter := gzip.NewWriter(output)
+ 	tarWriter := tar.NewWriter(zipWriter)
+-	defer func() {
+-		if err := tarWriter.Close(); err != nil {
+-			logrus.WithError(err).Warn("Could not close tar writer after archiving.")
+-		}
+-		if err := zipWriter.Close(); err != nil {
+-			logrus.WithError(err).Warn("Could not close zip writer after archiving.")
+-		}
+-		if err := output.Close(); err != nil {
+-			logrus.WithError(err).Warn("Could not close output file after archiving.")
+-		}
+-	}()
+ 
+-	if err := filepath.Walk(srcDir, func(absPath string, info os.FileInfo, err error) error {
++	walkErr := filepath.Walk(srcDir, func(absPath string, info os.FileInfo, err error) error {
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -388,67 +406,58 @@
+ 			return fmt.Errorf("could not open source file: %w", err)
+ 		}
+ 		n, err := io.Copy(tarWriter, file)
++		closeErr := file.Close()
+ 		if err != nil {
+ 			return fmt.Errorf("could not tar file: %w", err)
+ 		}
+ 		if n != info.Size() {
+ 			return fmt.Errorf("only wrote %d bytes from %s; expected %d", n, absPath, info.Size())
+ 		}
+-		if err := file.Close(); err != nil {
+-			return fmt.Errorf("could not close source file: %w", err)
++		if closeErr != nil {
++			return fmt.Errorf("could not close source file: %w", closeErr)
+ 		}
+ 		return nil
+-	}); err != nil {
+-		return fmt.Errorf("could not walk source files to archive them: %w", err)
++	})
++	var err error
++	if walkErr != nil {
++		err = fmt.Errorf("could not walk source files to archive them: %w", walkErr)
+ 	}
+-
+-	if err := os.Rename(output.Name(), destArchive); err != nil {
+-		return fmt.Errorf("could not overwrite archive: %w", err)
++	if closeErr := tarWriter.Close(); closeErr != nil {
++		err = errors.Join(err, fmt.Errorf("could not close tar writer: %w", closeErr))
+ 	}
+-
+-	return nil
++	if closeErr := zipWriter.Close(); closeErr != nil {
++		err = errors.Join(err, fmt.Errorf("could not close gzip writer: %w", closeErr))
++	}
++	return err
+ }
+ 
+ // handleFile censors the content of a file by streaming it to a new location, then overwriting the previous
+ // location, to make it seem like this happened in place on the filesystem
+-func handleFile(path string, censorer secretutil.Censorer, bufferSize int) error {
++func handleFile(path string, censorer secretutil.Censorer, bufferSize int, create createTempOutput) error {
+ 	input, err := os.Open(path)
+ 	if err != nil {
+ 		return fmt.Errorf("could not open file for censoring: %w", err)
+ 	}
+ 
+-	// we want the temporary file we use for output to be in the same directory as the real destination, so
+-	// we can be certain that our final os.Rename() call will not have to operate across a device boundary
+-	output, err := os.CreateTemp(filepath.Dir(path), "tmp-censor")
+-	if err != nil {
+-		return fmt.Errorf("could not create temporary file for censoring: %w", err)
+-	}
+-
+-	if err := censor(input, output, censorer, bufferSize); err != nil {
+-		return fmt.Errorf("could not censor file: %w", err)
+-	}
+-
+-	if err := os.Rename(output.Name(), path); err != nil {
+-		return fmt.Errorf("could not overwrite file after censoring: %w", err)
+-	}
++	defer func() {
++		if err := input.Close(); err != nil {
++			logrus.WithError(err).Warn("Could not close input file after censoring.")
++		}
++	}()
+ 
+-	return nil
++	return create.replace(path, "tmp-censor", func(output io.Writer) error {
++		if err := censor(input, output, censorer, bufferSize); err != nil {
++			return fmt.Errorf("could not censor file %s: %w", path, err)
++		}
++		return nil
++	})
+ }
+ 
+ // censor censors input data and streams it to the output. We have a memory footprint of bufferSize bytes.
+-func censor(input io.ReadCloser, output io.WriteCloser, censorer secretutil.Censorer, bufferSize int) error {
++func censor(input io.Reader, output io.Writer, censorer secretutil.Censorer, bufferSize int) error {
+ 	if bufferSize%2 != 0 {
+ 		return fmt.Errorf("frame size must be even, not %d", bufferSize)
+ 	}
+-	defer func() {
+-		if err := input.Close(); err != nil {
+-			logrus.WithError(err).Warn("Could not close input file after censoring.")
+-		}
+-		if err := output.Close(); err != nil {
+-			logrus.WithError(err).Warn("Could not close output file after censoring.")
+-		}
+-	}()
+-
+ 	buffer := make([]byte, bufferSize)
+ 	frameSize := bufferSize / 2
+ 	// bootstrap the algorithm by reading in the first half-frame
+--- a/pkg/sidecar/censor_test.go
++++ b/pkg/sidecar/censor_test.go
+@@ -64,13 +64,12 @@
+ 		t.Run(testCase.name, func(t *testing.T) {
+ 			censorer := secretutil.NewCensorer()
+ 			censorer.Refresh(testCase.secrets...)
+-			input := io.NopCloser(bytes.NewBufferString(testCase.input))
+-			outputSink := &bytes.Buffer{}
+-			output := nopWriteCloser(outputSink)
++			input := bytes.NewBufferString(testCase.input)
++			output := &bytes.Buffer{}
+ 			if err := censor(input, output, censorer, testCase.bufferSize); err != nil {
+ 				t.Fatalf("expected no error from censor, got %v", err)
+ 			}
+-			if diff := cmp.Diff(outputSink.String(), testCase.output); diff != "" {
++			if diff := cmp.Diff(output.String(), testCase.output); diff != "" {
+ 				t.Fatalf("got incorrect output after censoring: %v", diff)
+ 			}
+ 		})
+@@ -78,16 +77,6 @@
+ 
+ }
+ 
+-func nopWriteCloser(w io.Writer) io.WriteCloser {
+-	return &nopCloser{Writer: w}
+-}
+-
+-type nopCloser struct {
+-	io.Writer
+-}
+-
+-func (nopCloser) Close() error { return nil }
+-
+ const inputDir = "testdata/input"
+ 
+ func copyTestData(t *testing.T) string {
+@@ -179,7 +168,7 @@
+ 
+ 	// create a corrupt archive as well to test for resiliency
+ 	corruptArchiveFile := filepath.Join(tempDir, artifactPath, "corrupt.tar.gz")
+-	if err := archive(archiveDir, corruptArchiveFile); err != nil {
++	if err := archive(archiveDir, corruptArchiveFile, newTempOutput); err != nil {
+ 		t.Fatalf("failed to archive input: %v", err)
+ 	}
+ 	file, err := os.OpenFile(corruptArchiveFile, os.O_RDWR, 0666)
+@@ -222,7 +211,7 @@
+ 	// untar it after the fact for simple diffs and updates
+ 	archiveDir := filepath.Join(tempDir, artifactPath, "archive")
+ 	archiveFile := filepath.Join(tempDir, artifactPath, "archive.tar.gz")
+-	if err := archive(archiveDir, archiveFile); err != nil {
++	if err := archive(archiveDir, archiveFile, newTempOutput); err != nil {
+ 		t.Fatalf("failed to archive input: %v", err)
+ 	}
+ 
+@@ -251,7 +240,7 @@
+ 	archiveOutput := filepath.Join(tempDir, "archive.tar.gz")
+ 	archiveDir := "testdata/archives"
+ 	archiveInputs := filepath.Join(archiveDir, "archive/")
+-	if err := archive(archiveInputs, archiveOutput); err != nil {
++	if err := archive(archiveInputs, archiveOutput, newTempOutput); err != nil {
+ 		t.Fatalf("failed to archive input: %v", err)
+ 	}
+ 	tarOutput := t.TempDir()
+@@ -294,7 +283,7 @@
+ 	unarchiveOutput := filepath.Join(tempDir, "archive/")
+ 	archiveDir := "testdata/archives"
+ 	archiveInputs := filepath.Join(archiveDir, "archive/")
+-	if err := archive(archiveInputs, archiveOutput); err != nil {
++	if err := archive(archiveInputs, archiveOutput, newTempOutput); err != nil {
+ 		t.Fatalf("failed to archive input: %v", err)
+ 	}
+ 	if err := unarchive(archiveOutput, unarchiveOutput); err != nil {
+--- a/pkg/sidecar/run.go
++++ b/pkg/sidecar/run.go
+@@ -21,6 +21,7 @@
+ 	"bytes"
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"maps"
+@@ -47,6 +48,9 @@
+ 
+ const LogFileName = "sidecar-logs.json"
+ 
++// ErrRedactionFailed indicates that Sidecar refused to upload job output.
++var ErrRedactionFailed = errors.New("refusing to upload job output: secret redaction failed")
++
+ func LogSetup() (*os.File, error) {
+ 	logrusutil.ComponentInit()
+ 	logrus.SetLevel(logrus.DebugLevel)
+@@ -101,6 +105,22 @@
+ 
+ 	entries := o.entries()
+ 	var once sync.Once
++	var gate redactionGate
++	if o.DeprecatedWrapperOptions != nil {
++		logrus.Warn("Using deprecated wrapper_options instead of entries. Please update prow/pod-utils/decorate before June 2019")
++	}
++	var redact func() error
++	if o.CensoringOptions != nil && len(o.CensoringOptions.SecretDirectories) > 0 {
++		// Redact the same entries that will be uploaded, including legacy wrapper_options.
++		redactOptions := o
++		redactOptions.Entries = entries
++		redact = redactOptions.censor
++	}
++	upload := func(uploadCtx context.Context, passed, aborted bool) error {
++		return gate.run(redact, func() error {
++			return o.doUpload(uploadCtx, spec, passed, aborted, combineMetadata(entries), logReadersFuncs(entries), logFile, &once)
++		})
++	}
+ 
+ 	ctx, cancel := context.WithCancel(ctx)
+ 
+@@ -114,22 +134,19 @@
+ 			} else {
+ 				// If we are being asked to terminate by the kubelet but we have
+ 				// NOT seen the test process exit cleanly, we need a to start
+-				// uploading artifacts to GCS immediately. If we notice the process
+-				// exit while doing this best-effort upload, we can race with the
+-				// second upload but we can tolerate this as we'd rather get SOME
+-				// data into GCS than attempt to cancel these uploads and get none.
++				// uploading artifacts to GCS immediately. Both upload paths must
++				// respect any failure to redact configured secrets.
+ 				logrus.Errorf("Received an interrupt: %s, cancelling...", s)
+ 
+-				// perform pre upload tasks
+-				o.preUpload()
+-
+-				buildLogs := logReadersFuncs(entries)
+-				metadata := combineMetadata(entries)
+-
+ 				// perform best-effort upload
+-				err := o.doUpload(ctx, spec, false, true, metadata, buildLogs, logFile, &once)
++				err := upload(ctx, false, true)
+ 				if err != nil {
+ 					logrus.WithError(err).Error("Failed to perform best-effort upload")
++					if errors.Is(err, ErrRedactionFailed) {
++						// Unblock the marker wait so Run reports the stored
++						// failure even if the job never writes its marker.
++						cancel()
++					}
+ 				} else {
+ 					logrus.Error("Best-effort upload was successful")
+ 				}
+@@ -138,6 +155,7 @@
+ 		}
+ 	}()
+ 
++	logrus.Debug("Waiting for job markers")
+ 	passed, aborted, failures := wait(ctx, entries)
+ 
+ 	cancel()
+@@ -148,11 +166,7 @@
+ 	// uploading, so we ignore the signals.
+ 	signal.Ignore(os.Interrupt, syscall.SIGTERM)
+ 
+-	o.preUpload()
+-
+-	buildLogs := logReadersFuncs(entries)
+-	metadata := combineMetadata(entries)
+-	return failures, o.doUpload(context.Background(), spec, passed, aborted, metadata, buildLogs, logFile, &once)
++	return failures, upload(context.Background(), passed, aborted)
+ }
+ 
+ const errorKey = "sidecar-errors"
+@@ -215,18 +229,29 @@
+ 	return metadata
+ }
+ 
+-// preUpload performs steps required before actual upload
+-func (o Options) preUpload() {
+-	if o.DeprecatedWrapperOptions != nil {
+-		// This only fires if the prowjob controller and sidecar are at different commits
+-		logrus.Warn("Using deprecated wrapper_options instead of entries. Please update prow/pod-utils/decorate before June 2019")
+-	}
++// redactionGate serializes configured redaction and upload. A subsequent
++// attempt must redact again (the job may have written more data), but a failed
++// attempt permanently blocks uploads for this run.
++type redactionGate struct {
++	mu  sync.Mutex
++	err error
++}
+ 
+-	if o.CensoringOptions != nil {
+-		if err := o.censor(); err != nil {
+-			logrus.WithError(err).Warn("Failed to censor data")
++func (g *redactionGate) run(redact, upload func() error) error {
++	if redact == nil {
++		return upload()
++	}
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if g.err == nil {
++		if err := redact(); err != nil {
++			g.err = fmt.Errorf("%w: %w", ErrRedactionFailed, err)
+ 		}
+ 	}
++	if g.err != nil {
++		return g.err
++	}
++	return upload()
+ }
+ 
+ func (o Options) doUpload(ctx context.Context, spec *downwardapi.JobSpec, passed, aborted bool, metadata map[string]any, logReadersFuncs map[string]gcs.ReaderFunc, logFile *os.File, once *sync.Once) error {
+--- /dev/null
++++ b/pkg/sidecar/dhi_redaction_test.go
+@@ -0,0 +1,165 @@
++package sidecar
++
++import (
++	"bytes"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"sigs.k8s.io/prow/pkg/gcsupload"
++)
++
++func TestRedactionFailureBlocksUpload(t *testing.T) {
++	var gate redactionGate
++	var reds, uploads atomic.Int32
++	injected := errors.New("injected redaction error")
++	redact := func() error {
++		if reds.Add(1) == 1 {
++			return injected
++		}
++		return nil
++	}
++	upload := func() error {
++		uploads.Add(1)
++		return nil
++	}
++
++	// Normal completion and an interrupt can reach the same gate concurrently.
++	results := make(chan error, 2)
++	for range 2 {
++		go func() { results <- gate.run(redact, upload) }()
++	}
++	for range 2 {
++		err := <-results
++		if !errors.Is(err, ErrRedactionFailed) || !errors.Is(err, injected) {
++			t.Errorf("got %v, want the redaction failure and original cause", err)
++		}
++	}
++	if got := uploads.Load(); got != 0 {
++		t.Errorf("uploader was called %d times", got)
++	}
++	if got := reds.Load(); got != 1 {
++		t.Errorf("redaction was attempted %d times, want one", got)
++	}
++}
++
++func TestRedactionGateAllowsUpload(t *testing.T) {
++	for _, configured := range []bool{false, true} {
++		var gate redactionGate
++		var reds, uploads int
++		var redact func() error
++		if configured {
++			redact = func() error {
++				reds++
++				return nil
++			}
++		}
++		for i := 1; i <= 2; i++ {
++			err := gate.run(redact, func() error {
++				uploads++
++				if configured && reds != uploads {
++					t.Errorf("upload %d ran after %d redaction passes", uploads, reds)
++				}
++				return nil
++			})
++			if err != nil || uploads != i {
++				t.Fatalf("upload %d: calls = %d, error = %v", i, uploads, err)
++			}
++		}
++	}
++}
++
++func TestOutputFinalizationFailureBlocksUpload(t *testing.T) {
++	injected := errors.New("injected finalization error")
++	for _, tc := range []struct {
++		name, pattern, diagnostic string
++		archive, failFlush        bool
++	}{
++		{"plain file close", "tmp-censor", "could not close temporary output", false, false},
++		{"archive entry close", "tmp-censor", "could not censor unpacked archive", true, false},
++		{"archive file close", "tmp-archive", "could not close temporary output", true, false},
++		{"gzip flush", "tmp-archive", "could not close gzip writer", true, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			const secret = "sample-secret"
++			dir := t.TempDir()
++			dest := filepath.Join(dir, "artifact")
++			if tc.archive {
++				src := t.TempDir()
++				if err := os.WriteFile(filepath.Join(src, "artifact"), []byte(secret), 0600); err != nil {
++					t.Fatal(err)
++				}
++				if err := archive(src, dest, newTempOutput); err != nil {
++					t.Fatal(err)
++				}
++			} else if err := os.WriteFile(dest, []byte(secret), 0600); err != nil {
++				t.Fatal(err)
++			}
++			original, err := os.ReadFile(dest)
++			if err != nil {
++				t.Fatal(err)
++			}
++			secrets := t.TempDir()
++			if err := os.WriteFile(filepath.Join(secrets, "token"), []byte(secret), 0600); err != nil {
++				t.Fatal(err)
++			}
++			o := Options{
++				GcsOptions:       &gcsupload.Options{Items: []string{dest}},
++				CensoringOptions: &CensoringOptions{SecretDirectories: []string{secrets}},
++			}
++			create := func(dir, pattern string) (tempOutput, error) {
++				out, err := newTempOutput(dir, pattern)
++				if err != nil || pattern != tc.pattern {
++					return out, err
++				}
++				return &failingTempOutput{tempOutput: out, err: injected, failFlush: tc.failFlush}, nil
++			}
++			var gate redactionGate
++			calls := 0
++			err = gate.run(func() error { return o.censorWithOutput(create) }, func() error {
++				calls++
++				return nil
++			})
++			if !errors.Is(err, ErrRedactionFailed) || !errors.Is(err, injected) || !strings.Contains(err.Error(), tc.diagnostic) {
++				t.Errorf("got %v, want the injected failure from %s", err, tc.diagnostic)
++			}
++			if calls != 0 {
++				t.Errorf("uploader was called %d times", calls)
++			}
++			got, err := os.ReadFile(dest)
++			if err != nil || !bytes.Equal(got, original) {
++				t.Errorf("original output was not preserved: %v", err)
++			}
++			entries, err := os.ReadDir(dir)
++			if err != nil || len(entries) != 1 {
++				t.Errorf("output directory must contain only the original, got %v: %v", entries, err)
++			}
++		})
++	}
++}
++
++type failingTempOutput struct {
++	tempOutput
++	err       error
++	failFlush bool
++	wrote     bool
++}
++
++func (o *failingTempOutput) Write(p []byte) (int, error) {
++	// Allow the gzip header. The small test archive is buffered until Close.
++	if o.failFlush && o.wrote {
++		return 0, o.err
++	}
++	o.wrote = true
++	return o.tempOutput.Write(p)
++}
++
++func (o *failingTempOutput) Close() error {
++	if err := o.tempOutput.Close(); err != nil || o.failFlush {
++		return err
++	}
++	return o.err
++}
