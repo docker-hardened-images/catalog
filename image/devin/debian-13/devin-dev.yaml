@@ -892,13 +892,12 @@ paths:
       # installed alongside it as `devin-cli`.
       #
       # Devin CLI authenticates from ~/.local/share/devin/credentials.toml. Two
-      # things have to happen before the agent starts, and neither can be expressed
+      # things happen in local mode before the agent starts, and neither can be expressed
       # declaratively in the kit descriptor:
       #
-      #   1. When the sandbox has no reusable credential, Devin's own login flow has
-      #      to run — there is no way to provision this credential from the host
-      #      ahead of time, because the durable key only exists once an account has
-      #      signed in.
+      #   1. Without a host-managed credential, Devin's own login flow runs in
+      #      the sandbox to mint a durable key. Host-managed mode instead directs
+      #      sign-in to sbx on the host.
       #   2. Whatever key that login leaves on disk has to be replaced with the
       #      proxy's placeholder before the agent runs, so the container never holds
       #      a usable credential. The proxy substitutes the real, host-held key on
@@ -915,6 +914,31 @@ paths:
 
       credentials_file="${HOME}/.local/share/devin/credentials.toml"
 
+      host_managed=false
+      if [[ "${SBX_CRED_DEVIN_MODE:-}" == apikey ]]; then
+          host_managed=true
+      fi
+
+      host_login_required() {
+          echo "Devin credentials are managed by sbx on the host. Update the host credential before starting Devin." >&2
+          exit 1
+      }
+
+      if [[ "${host_managed}" == true ]]; then
+          auth_command=false
+          for argument in "$@"; do
+              if [[ "${argument}" == --auth-login || "${argument}" == --auth-login=* || "${argument}" == --force-manual-token-flow ||
+                  ( "${auth_command}" == true && "${argument}" == login ) ]]; then
+                  host_login_required
+              fi
+              [[ "${argument}" == auth ]] && auth_command=true
+          done
+      fi
+
+      credential_is_sentinel() {
+          grep -Eq "^[[:space:]]*windsurf_api_key[[:space:]]*=[[:space:]]*(\"devin-proxy-managed\"|'devin-proxy-managed')[[:space:]]*$" "${credentials_file}"
+      }
+
       # The four states the credential file can be in, as one word. They are
       # exhaustive and mutually exclusive, which is what lets the dispatch below
       # close with a plain `else`.
@@ -930,7 +954,7 @@ paths:
               echo absent
           elif grep -Eq '^[[:space:]]*windsurf_api_key[[:space:]]*=[[:space:]]*""[[:space:]]*$' "${credentials_file}"; then
               echo empty
-          elif grep -Fqx 'windsurf_api_key = "devin-proxy-managed"' "${credentials_file}"; then
+          elif credential_is_sentinel; then
               echo sentinel
           else
               echo credential
@@ -959,13 +983,13 @@ paths:
 
           # Already the placeholder: nothing to rewrite, and re-validating would
           # spend a round trip on every single container start.
-          grep -Fqx 'windsurf_api_key = "devin-proxy-managed"' "${credentials_file}" && return 0
+          credential_is_sentinel && return 0
 
           # sed's own status is not checked because the grep immediately below is a
           # stronger check of the same thing: it reads back what sed was supposed to
           # have written.
           sed -i 's/^[[:space:]]*windsurf_api_key[[:space:]]*=.*$/windsurf_api_key = "devin-proxy-managed"/' "${credentials_file}"
-          if ! grep -Fqx 'windsurf_api_key = "devin-proxy-managed"' "${credentials_file}" ||
+          if ! credential_is_sentinel ||
               ! status=$(devin-cli auth status 2>&1) ||
               [[ "${status,,}" == *"failed to fetch"* ]] ||
               [[ "${status,,}" == *"not logged in"* ]]; then
@@ -980,6 +1004,9 @@ paths:
       # which can leave devin-cli killed by SIGPIPE, and under `pipefail` that
       # failure becomes the pipeline's status and would mask the successful match.
       state=$(credential_state)
+      if [[ "${host_managed}" == true && "${state}" != sentinel ]]; then
+          host_login_required
+      fi
       login_required=false
       if [[ "${state}" == absent || "${state}" == empty ]]; then
           login_required=true
@@ -1013,6 +1040,9 @@ paths:
       fi
 
       if [[ "${login_required}" == true ]]; then
+          if [[ "${host_managed}" == true ]]; then
+              host_login_required
+          fi
           echo "Not authenticated. Starting Devin login..."
           # An empty key reads as logged-in to the CLI, so `auth login` would refuse
           # to run. Clearing the session first is what makes the login below
