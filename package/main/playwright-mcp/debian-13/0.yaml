@@ -1,0 +1,202 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-playwright-mcp
+variant: runtime
+tags:
+  - 0.0.87
+  - 0.0.87-r0
+  - 0.0.87-debian13
+  - 0.0.87-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: a01a6ab31664b05cae989d2037fa3aa373002f46
+  LIBWEBP_COMMIT: 3757b8afeb54e305eaef18502812a9a88b7ed662
+  LIBWEBP_WASM_SHA256: 164cd9583a3e4d081f767d3b41ff0a730443dc7535fcc5caff83561463384b79
+  NODEJS_VERSION: 24.23.0-0
+  NPM_VERSION: 11.21.3-3
+  PACKAGE_NAME: playwright-mcp-0
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.0"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.0.87
+  VERSION: 0.0.87
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: playwright-mcp
+      work-dir: ${source.dir}/playwright-mcp
+      caches:
+        - path: /root/.npm
+      contents:
+        packages:
+          - bash
+          - ca-certificates
+          - coreutils
+          - findutils
+          - jq
+          - libc6
+          - libgcc-s1
+          - libstdc++6
+          - nodejs-24=24.23.0-0
+          - npm=11.21.3-3
+        files:
+          - url: git+https://github.com/microsoft/playwright-mcp.git#v0.0.87
+            checksum: a01a6ab31664b05cae989d2037fa3aa373002f46
+            path: ${source.dir}/playwright-mcp
+            spdx:
+              name: playwright-mcp
+              version: 0.0.87
+              packages:
+                - name: '@playwright/mcp'
+                  purl: pkg:npm/%40playwright/mcp@0.0.87
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: install production dependencies
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            npm ci --omit=dev --ignore-scripts
+        - name: node_modules sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: javascript-package-cataloger
+            prefix: playwright-mcp-npm
+            source: ${source.dir}/playwright-mcp/node_modules
+        - name: bundled npm libraries sbom
+          runs: |
+            set -eux -o pipefail
+
+            sidecars=$(find node_modules/playwright-core/lib node_modules/playwright/lib -name '*.js.LICENSE' | sort)
+            test -n "$sidecars"
+
+            install -d /opt/docker/sbom/playwright-mcp-bundled-npm
+
+            jq -nR --arg name playwright-mcp-bundled-npm --arg version "0.0.87" '
+              [inputs | {file: input_filename, line: .}]
+              | group_by(.file)
+              | map(
+                  .[0].file as $file
+                  | map(.line) as $lines
+                  | ($lines | map(startswith("%% ")) | index(true)) as $end
+                  | ($lines[:$end] | map(select(startswith("- ")))) as $listed
+                  | ($lines | map(select(test("^%% .+ NOTICES AND INFORMATION BEGIN HERE$"))) | length) as $notices
+                  | if $notices == 0 or ($listed | length) != $notices
+                    then error("\($file): \($listed | length) listed, \($notices) notices")
+                    else $listed[]
+                    end
+                  | capture("^- (?<name>@?[^ ]+)@(?<version>[^ @]+) \\(") // error("\($file): cannot parse \(.)")
+                )
+              | unique_by(.name + "@" + .version)
+              | to_entries as $libraries
+              | {
+                  spdxVersion: "SPDX-2.3",
+                  dataLicense: "CC0-1.0",
+                  SPDXID: "SPDXRef-DOCUMENT",
+                  name: ("SPDX document for " + $name + " " + $version),
+                  documentNamespace: ($name + "-" + $version),
+                  creationInfo: {
+                    creators: ["Organization: Docker, Inc.", "Tool: dhi/build"],
+                    created: "1970-01-01T00:00:00Z"
+                  },
+                  packages: [
+                    $libraries[]
+                    | {
+                        name: .value.name,
+                        SPDXID: ("SPDXRef-npm-" + (.key | tostring)),
+                        versionInfo: .value.version,
+                        filesAnalyzed: false,
+                        licenseConcluded: "NOASSERTION",
+                        licenseDeclared: "NOASSERTION",
+                        externalRefs: [
+                          {
+                            referenceCategory: "PACKAGE-MANAGER",
+                            referenceType: "purl",
+                            referenceLocator: ("pkg:npm/" + (.value.name | sub("^@"; "%40")) + "@" + .value.version)
+                          }
+                        ]
+                      }
+                  ]
+                }
+            ' $sidecars > /opt/docker/sbom/playwright-mcp-bundled-npm/.spdx.playwright-mcp-bundled-npm.json
+        - uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: playwright-libwebp
+            purl: pkg:github/webmproject/libwebp@3757b8afeb54e305eaef18502812a9a88b7ed662
+            version: 3757b8afeb54e305eaef18502812a9a88b7ed662
+        - name: stage payload and browser path
+          runs: |
+            set -eux -o pipefail
+
+            echo "164cd9583a3e4d081f767d3b41ff0a730443dc7535fcc5caff83561463384b79  node_modules/playwright-core/lib/webp_codec.wasm" | sha256sum -c -
+
+            revision=$(jq -er '.browsers[] | select(.name == "chromium") | .revision' node_modules/playwright-core/browsers.json)
+
+            case "$(node -p process.arch)" in
+              x64) executable_dir=chrome-linux64 ;;
+              arm64) executable_dir=chrome-linux-arm64 ;;
+              *) exit 1 ;;
+            esac
+
+            install -d "${target.dir}/usr/lib/playwright-mcp"
+            cp -a cli.js index.js package.json LICENSE node_modules "${target.dir}/usr/lib/playwright-mcp/"
+
+            browser_dir="${target.dir}/usr/lib/ms-playwright/chromium-$revision"
+            install -d "$browser_dir/$executable_dir"
+            ln -s /usr/lib/chromium/chromium "$browser_dir/$executable_dir/chrome"
+            touch "$browser_dir/INSTALLATION_COMPLETE"
+
+            ffmpeg_revision=$(jq -er '.browsers[] | select(.name == "ffmpeg") | .revision' node_modules/playwright-core/browsers.json)
+            ffmpeg_dir="${target.dir}/usr/lib/ms-playwright/ffmpeg-$ffmpeg_revision"
+            install -d "$ffmpeg_dir"
+            ln -s /usr/bin/ffmpeg "$ffmpeg_dir/ffmpeg-linux"
+            touch "$ffmpeg_dir/INSTALLATION_COMPLETE"
+
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/playwright-mcp /opt/docker/sbom/playwright-mcp-npm /opt/docker/sbom/playwright-mcp-bundled-npm /opt/docker/sbom/playwright-libwebp "${target.dir}/opt/docker/sbom/"
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - chromium
+              - ffmpeg
+              - fonts-freefont-ttf
+              - fonts-ipafont-gothic
+              - fonts-liberation
+              - fonts-noto-color-emoji
+              - fonts-tlwg-loma-otf
+              - fonts-unifont
+              - fonts-wqy-zenhei
+              - nodejs-24
+            description: Playwright MCP server (Model Context Protocol server for browser automation)
+            files:
+              - usr/lib/playwright-mcp
+              - usr/lib/ms-playwright
+              - opt/docker/sbom/playwright-mcp
+              - opt/docker/sbom/playwright-mcp-npm
+              - opt/docker/sbom/playwright-mcp-bundled-npm
+              - opt/docker/sbom/playwright-libwebp
+            formats:
+              - deb
+            license: Apache-2.0
+            name: playwright-mcp-0
+            rel: 0
+            url: https://github.com/microsoft/playwright-mcp
+            version: 0.0.87
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
