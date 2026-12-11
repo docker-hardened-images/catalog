@@ -149,6 +149,9 @@ nothing to configure. From Grafana 13.2 they are catalog plugins. The upstream i
 | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 13.2    | `elasticsearch`, `grafana-postgresql-datasource`, `grafana-pyroscope-datasource`, `influxdb`, `jaeger`, `loki`, `mssql`, `mysql`, `opentsdb`, `prometheus`, `stackdriver`, `tempo`, `zipkin` |
 | 13.3    | The 13.2 plugins plus `cloudwatch`                                                                                                                                                           |
+| 13.4    | The 13.3 plugins                                                                                                                                                                             |
+
+Upstream Grafana 13.4 also bundles `grafana-azure-monitor-datasource`. This image does not include it.
 
 These plugins differ from the upstream image in two ways:
 
