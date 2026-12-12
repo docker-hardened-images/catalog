@@ -1,0 +1,277 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-azure-workload-identity-webhook
+variant: runtime
+tags:
+  - 1.6.3-alpine3.24
+  - 1.6.3-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 6fbebbcee35f8439672bc23a295d208a9dda1088
+  COMMIT_SHORT: 6fbebbc
+  GO_UPSTREAM_VERSION: 1.27.5
+  GOLANG_VERSION: 1.27.5-r1
+  PACKAGE_NAME: azure-workload-identity-webhook-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.6"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.6.3
+  VERSION: 1.6.3
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: azure-workload-identity-webhook-1
+      work-dir: /go/src/github.com/Azure/azure-workload-identity
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - mawk
+          - golang-1.27=1.27.5-r1
+          - golang-1.27-oci-config=1.27.5-r1
+        files:
+          - url: git+https://github.com/Azure/azure-workload-identity.git#v1.6.3
+            checksum: 6fbebbcee35f8439672bc23a295d208a9dda1088
+            path: /go/src/github.com/Azure/azure-workload-identity
+            spdx:
+              name: azure-workload-identity-webhook
+              version: 1.6.3
+              packages:
+                - name: azure-workload-identity-webhook
+                  purl: pkg:golang/github.com/Azure/azure-workload-identity@1.6.3
+                  license: MIT
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+              - golang.org/x/crypto@v0.60.0
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel/trace@v1.47.0
+              - go.opentelemetry.io/otel/metric@v1.47.0
+              - go.opentelemetry.io/otel/sdk/metric@v1.47.0
+            download: true
+            pin-only: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+              export GODEBUG=fips140=on
+            fi
+
+            go test -count=1 ./pkg/webhook/... ./pkg/config/... ./pkg/version/... ./pkg/util/...
+        - name: build
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -X github.com/Azure/azure-workload-identity/pkg/version.BuildVersion=v1.6.3
+              - -X github.com/Azure/azure-workload-identity/pkg/version.Vcs=6fbebbc
+              - -X github.com/Azure/azure-workload-identity/pkg/version.BuildTime=$(date -ud @${SOURCE_DATE_EPOCH} +%Y-%m-%d-%H:%M)
+              - -X github.com/Azure/azure-workload-identity/pkg/webhook.ProxyImageRegistry=mcr.microsoft.com/oss/v2/azure/workload-identity
+              - -X github.com/Azure/azure-workload-identity/pkg/webhook.ProxyImageVersion=v1.6.3
+            output: ${target.dir}/usr/bin/azure-workload-identity-webhook
+            packages: ./cmd/webhook
+        - name: build dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -X github.com/Azure/azure-workload-identity/pkg/version.BuildVersion=v1.6.3
+              - -X github.com/Azure/azure-workload-identity/pkg/version.Vcs=6fbebbc
+              - -X github.com/Azure/azure-workload-identity/pkg/version.BuildTime=$(date -ud @${SOURCE_DATE_EPOCH} +%Y-%m-%d-%H:%M)
+              - -X github.com/Azure/azure-workload-identity/pkg/webhook.ProxyImageRegistry=mcr.microsoft.com/oss/v2/azure/workload-identity
+              - -X github.com/Azure/azure-workload-identity/pkg/webhook.ProxyImageVersion=v1.6.3
+            output: ${target.dir}/usr/bin/azure-workload-identity-webhook-dev
+            packages: ./cmd/webhook
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/azure-workload-identity-webhook
+            devbin=${target.dir}/usr/bin/azure-workload-identity-webhook-dev
+            test -x "$runtime"
+            test -x "$devbin"
+
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+
+            for f in /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt; do
+              grep -F -- 'CGO_ENABLED=0' "$f"
+              grep -F -- '-X github.com/Azure/azure-workload-identity/pkg/version.BuildVersion=v1.6.3' "$f"
+              grep -F -- '-X github.com/Azure/azure-workload-identity/pkg/version.Vcs=6fbebbc' "$f"
+              grep -E -- '-X github.com/Azure/azure-workload-identity/pkg/version.BuildTime=[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2}:[0-9]{2}( |$)' "$f"
+              grep -F -- '-X github.com/Azure/azure-workload-identity/pkg/webhook.ProxyImageRegistry=mcr.microsoft.com/oss/v2/azure/workload-identity' "$f"
+              grep -F -- '-X github.com/Azure/azure-workload-identity/pkg/webhook.ProxyImageVersion=v1.6.3' "$f"
+            done
+            grep -F -- 'trimpath=true' /tmp/runtime-buildinfo.txt
+
+            for mod in golang.org/x/net:v0.64.0 golang.org/x/crypto:v0.60.0; do
+              path=${mod%%:*}
+              version=${mod#*:}
+              awk -v p="$path" -v v="$version" '$1=="dep" && $2==p && $3==v {found=1} END {exit !found}' /tmp/runtime-buildinfo.txt
+            done
+            awk '$1=="dep" && $2 ~ /^go\.opentelemetry\.io\/otel(\/|$)/ && $2 !~ /\/exporters\// {n++; if ($3 != "v1.47.0") bad=1} END {exit (bad || n < 1)}' /tmp/runtime-buildinfo.txt
+
+            awk '$1=="dep"{print $2, $3}' /tmp/runtime-buildinfo.txt | sort > /tmp/runtime-mods.txt
+            awk '$1=="dep"{print $2, $3}' /tmp/dev-buildinfo.txt | sort > /tmp/dev-mods.txt
+            diff /tmp/runtime-mods.txt /tmp/dev-mods.txt
+
+            if [ "false" = "true" ]; then
+              grep -F 'GOFIPS140=v1.0.0' /tmp/runtime-buildinfo.txt
+              grep -F 'GOFIPS140=v1.0.0' /tmp/dev-buildinfo.txt
+            fi
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/Azure/azure-workload-identity
+            runtime=${target.dir}/usr/bin/azure-workload-identity-webhook
+            lic=${target.dir}/usr/share/licenses/azure-workload-identity-webhook
+            devlic=${target.dir}/usr/share/licenses/azure-workload-identity-webhook-dev
+
+            notice_files() {
+              find "$1" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \)
+            }
+
+            test -s "$src/LICENSE"
+            grep -q 'MIT License' "$src/LICENSE"
+            grep -q 'Microsoft Corporation' "$src/LICENSE"
+
+            go version -m "$runtime" | awk '$1=="dep"{print $2, $3}' | sort -u > /tmp/bin-mods.txt
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}} {{.Dir}}' ./cmd/webhook \
+              | awk 'NF==4' | sort -u > /tmp/dep-pkgs.txt
+            awk '{print $1, $2}' /tmp/dep-pkgs.txt | sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+
+            test "$(go env GOVERSION)" = go1.27.5
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+
+            install -d "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 /go/src/go-license/LICENSE "$lic/third_party/go/LICENSE"
+
+            awk '{print $1, $2, $3}' /tmp/dep-pkgs.txt | sort -u > /tmp/dep-mod-dirs.txt
+            while read -r path version dir; do
+              test -d "$dir"
+              if [ -z "$(find "$dir" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICENSE*' -o -iname 'COPYING*' \))" ]; then
+                echo "no LICENSE or COPYING for $path $version" >&2
+                exit 1
+              fi
+              install -d "$lic/third_party/$path"
+              notice_files "$dir" | xargs -r -I{} install -m 0644 {} "$lic/third_party/$path/"
+            done < /tmp/dep-mod-dirs.txt
+
+            while read -r path version moddir pkgdir; do
+              d=$pkgdir
+              while [ "$d" != "$moddir" ]; do
+                case "$d" in
+                  "$moddir"/*) ;;
+                  *)
+                    echo "package dir $pkgdir is outside module $moddir" >&2
+                    exit 1
+                    ;;
+                esac
+                if [ -n "$(notice_files "$d")" ]; then
+                  rel=$(realpath --relative-to="$moddir" "$d")
+                  install -d "$lic/third_party/$path/$rel"
+                  notice_files "$d" | xargs -r -I{} install -m 0644 {} "$lic/third_party/$path/$rel/"
+                fi
+                d=$(dirname "$d")
+              done
+            done < /tmp/dep-pkgs.txt
+
+            test -s "$lic/LICENSE"
+            while read -r path version; do
+              test -d "$lic/third_party/$path"
+            done < /tmp/dep-mods.txt
+
+            install -d "$(dirname "$devlic")"
+            cp -a "$lic" "$devlic"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/azure-workload-identity-webhook/.spdx.azure-workload-identity-webhook.json
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/azure-workload-identity-webhook "${target.dir}/opt/docker/sbom/"
+            cp -a "${target.dir}/opt/docker/sbom/azure-workload-identity-webhook" "${target.dir}/opt/docker/sbom/azure-workload-identity-webhook-dev"
+            test -s "${target.dir}/opt/docker/sbom/azure-workload-identity-webhook/.spdx.azure-workload-identity-webhook.json"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!azure-workload-identity-webhook-1-dev'
+                - '!azure-workload-identity-webhook-1-fips'
+                - '!azure-workload-identity-webhook-1-fips-dev'
+            commit: 6fbebbcee35f8439672bc23a295d208a9dda1088
+            conflicts:
+              - azure-workload-identity-webhook-1-dev
+              - azure-workload-identity-webhook-1-fips
+              - azure-workload-identity-webhook-1-fips-dev
+            description: Azure Workload Identity mutating admission webhook, projects service account tokens and Azure identity environment into labelled pods
+            files:
+              - usr/bin/azure-workload-identity-webhook
+              - usr/share/licenses/azure-workload-identity-webhook
+              - opt/docker/sbom/azure-workload-identity-webhook
+            license: MIT
+            name: azure-workload-identity-webhook-1
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!azure-workload-identity-webhook-1'
+                    - '!azure-workload-identity-webhook-1-fips'
+                    - '!azure-workload-identity-webhook-1-fips-dev'
+                conflicts:
+                  - azure-workload-identity-webhook-1
+                  - azure-workload-identity-webhook-1-fips
+                  - azure-workload-identity-webhook-1-fips-dev
+                description: Azure Workload Identity mutating admission webhook debug build
+                files:
+                  - path: usr/bin/azure-workload-identity-webhook
+                    source: usr/bin/azure-workload-identity-webhook-dev
+                  - path: usr/share/licenses/azure-workload-identity-webhook
+                    source: usr/share/licenses/azure-workload-identity-webhook-dev
+                  - path: opt/docker/sbom/azure-workload-identity-webhook
+                    source: opt/docker/sbom/azure-workload-identity-webhook-dev
+                name: azure-workload-identity-webhook-1-dev
+            url: https://github.com/Azure/azure-workload-identity
+            version: 1.6.3
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
