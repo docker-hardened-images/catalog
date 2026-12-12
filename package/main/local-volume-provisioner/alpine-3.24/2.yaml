@@ -1,0 +1,300 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-local-volume-provisioner
+variant: runtime
+tags:
+  - 2.10.0-alpine3.24
+  - 2.10.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2019-01-11"
+vars:
+  COMMIT_SHA: b3124639aa998cee4a6ed5706c971d6856677812
+  GOLANG_MAJOR_MINOR_VERSION: "1.26"
+  GOLANG_VERSION: 1.26.12-r1
+  LICENSE_DIR: usr/share/licenses/local-volume-provisioner
+  LVP_SRC: /go/src/sigs.k8s.io/sig-storage-local-static-provisioner
+  PACKAGE_NAME: local-volume-provisioner-2
+  REL: "0"
+  SCRIPTS_DIR: usr/lib/local-volume-provisioner/scripts
+  SEMVER_MAJOR_MINOR_VERSION: "2.10"
+  SEMVER_MAJOR_VERSION: "2"
+  SEMVER_VERSION: 2.10.0
+  VERSION: 2.10.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: local-volume-provisioner-2
+      work-dir: /go/src/sigs.k8s.io/sig-storage-local-static-provisioner
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - bash
+          - binutils
+          - busybox
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - git
+          - jq
+          - trivy
+          - golang-1.26=1.26.12-r1
+          - golang-1.26-oci-config=1.26.12-r1
+        files:
+          - url: git+https://github.com/kubernetes-sigs/sig-storage-local-static-provisioner.git#v2.10.0
+            checksum: b3124639aa998cee4a6ed5706c971d6856677812
+            path: /go/src/sigs.k8s.io/sig-storage-local-static-provisioner
+            spdx:
+              name: local-volume-provisioner
+              version: 2.10.0
+              packages:
+                - name: local-volume-provisioner
+                  purl: pkg:golang/sigs.k8s.io/sig-storage-local-static-provisioner@2.10.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: pin unreplaced k8s.io staging modules
+          uses: go/bump@v3
+          with:
+            downgrade: true
+            replaces:
+              - k8s.io/endpointslice=k8s.io/endpointslice@v0.32.10
+              - k8s.io/externaljwt=k8s.io/externaljwt@v0.32.10
+        - name: update local-volume-provisioner dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+              - golang.org/x/crypto@v0.60.0
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/trace@v1.47.0
+            pin-only: true
+            tidy: true
+            vendor: true
+        - uses: go/hermetic@v1
+        - name: test local-volume-provisioner
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go test ./cmd/local-volume-provisioner/... ./pkg/... -count=1
+        - name: build local-volume-provisioner
+          uses: go/build@v1
+          environment:
+            GOFLAGS: -buildvcs=false
+          with:
+            fips: false
+            ldflags:
+              - -linkmode=internal
+            output: ${target.dir}/usr/bin/local-volume-provisioner
+            packages: ./cmd/local-volume-provisioner
+        - name: build local-volume-provisioner dev
+          uses: go/build@v1
+          environment:
+            GOFLAGS: -buildvcs=false
+          with:
+            fips: false
+            ldflags:
+              - -linkmode=internal
+            output: ${target.dir}/usr/bin/local-volume-provisioner-dev
+            packages: ./cmd/local-volume-provisioner
+            strip: false
+        - name: verify build info
+          environment:
+            FIPS_BUILD: "false"
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/local-volume-provisioner
+            devbin=${target.dir}/usr/bin/local-volume-provisioner-dev
+            for bin in "$runtime" "$devbin"; do
+              test -x "$bin"
+              go version -m "$bin" > /tmp/buildinfo.txt
+              grep -vE '^[[:space:]]+(dep|=>)[[:space:]]' /tmp/buildinfo.txt
+              head -n1 /tmp/buildinfo.txt | grep -qE ": go1.26\.[0-9]+$"
+              grep -qxF "$(printf '\tpath\tsigs.k8s.io/sig-storage-local-static-provisioner/cmd/local-volume-provisioner')" /tmp/buildinfo.txt
+              grep -qE '^[[:space:]]+mod[[:space:]]+sigs\.k8s\.io/sig-storage-local-static-provisioner[[:space:]]+\(devel\)' /tmp/buildinfo.txt
+              if grep -q 'vcs\.' /tmp/buildinfo.txt; then
+                echo "$bin: VCS stamping must be off" >&2
+                exit 1
+              fi
+              grep -qxF "$(printf '\tbuild\tCGO_ENABLED=0')" /tmp/buildinfo.txt
+              grep -F -- '-ldflags=' /tmp/buildinfo.txt | grep -qF -- '-linkmode=internal'
+              if grep -F -- '-ldflags=' /tmp/buildinfo.txt | grep -qF -- '-X'; then
+                echo "$bin: the provisioner has no -X targets" >&2
+                exit 1
+              fi
+              markers=$(strings "$bin" | grep -cF 'crypto/internal/fips140/v1.0.0' || true)
+              if [ "$FIPS_BUILD" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=v1\.0\.0(-[0-9a-f]+)?$' /tmp/buildinfo.txt
+                test "$markers" -gt 0
+                if grep -- '-tags=' /tmp/buildinfo.txt | grep -vqE -- '-tags=fips140v[0-9.]+$'; then
+                  echo "$bin: unexpected build tags" >&2
+                  exit 1
+                fi
+              else
+                if grep -q -- '-tags=' /tmp/buildinfo.txt; then
+                  echo "$bin: unexpected build tags" >&2
+                  exit 1
+                fi
+                if grep -q 'GOFIPS140' /tmp/buildinfo.txt; then
+                  echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                  exit 1
+                fi
+                test "$markers" -eq 0
+              fi
+              readelf -lW "$bin" > /tmp/phdr.txt
+              if grep -q INTERP /tmp/phdr.txt; then
+                echo "$bin: dynamically linked" >&2
+                exit 1
+              fi
+              grep '^[[:space:]]*dep[[:space:]]' /tmp/buildinfo.txt > "/tmp/deps-$(basename "$bin")"
+            done
+            go version -m "$runtime" > /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tbuild\t-trimpath=true')" /tmp/buildinfo.txt
+            readelf -SW "$runtime" > /tmp/sections.txt
+            if grep -qF '.debug_info' /tmp/sections.txt; then
+              echo "$runtime: runtime binary must not carry DWARF" >&2
+              exit 1
+            fi
+            go version -m "$devbin" > /tmp/buildinfo.txt
+            if grep -E -- '-trimpath=true|-w( |"|$)' /tmp/buildinfo.txt; then
+              echo "$devbin: dev binary must keep DWARF and paths" >&2
+              exit 1
+            fi
+            readelf -SW "$devbin" > /tmp/sections.txt
+            grep -qF '.debug_info' /tmp/sections.txt
+            cmp /tmp/deps-local-volume-provisioner /tmp/deps-local-volume-provisioner-dev
+            for script in blkdiscard common dd_zero fsclean quick_reset shred; do
+              test -s deployment/docker/scripts/$script.sh
+            done
+        - name: collect and check licenses
+          runs: |
+            set -eux -o pipefail
+
+            for bin in local-volume-provisioner local-volume-provisioner-dev; do
+              ${source.dir}/license-inventory.sh collect /tmp/license-inventory ${source.dir} \
+                ./cmd/local-volume-provisioner ${target.dir}/usr/bin/$bin
+            done
+            ${source.dir}/license-inventory.sh check /tmp/license-inventory ${source.dir} ${target.dir}/usr/share/licenses/local-volume-provisioner \
+              "https://github.com/kubernetes-sigs/sig-storage-local-static-provisioner at v2.10.0 (b3124639aa998cee4a6ed5706c971d6856677812), vendor/ after go/bump"
+        - name: stage scripts, sbom and license
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/local-volume-provisioner/.spdx.local-volume-provisioner.json
+            grep -qF 'Apache License' LICENSE
+            grep -qF 'Version 2.0, January 2004' LICENSE
+            install -m 0644 LICENSE ${target.dir}/usr/share/licenses/local-volume-provisioner/LICENSE
+            install -d ${target.dir}/usr/lib/local-volume-provisioner/scripts
+            for script in blkdiscard common dd_zero fsclean quick_reset shred; do
+              install -m 0755 deployment/docker/scripts/$script.sh ${target.dir}/usr/lib/local-volume-provisioner/scripts/$script.sh
+            done
+            install -d ${target.dir}/opt/docker/sbom ${target.dir}/dev/opt/docker/sbom \
+              ${target.dir}/dev/usr/share/licenses ${target.dir}/dev/usr/lib/local-volume-provisioner
+            cp -a /opt/docker/sbom/local-volume-provisioner ${target.dir}/opt/docker/sbom/
+            cp -a /opt/docker/sbom/local-volume-provisioner ${target.dir}/dev/opt/docker/sbom/
+            cp -a ${target.dir}/usr/share/licenses/local-volume-provisioner ${target.dir}/dev/usr/share/licenses/
+            cp -a ${target.dir}/usr/lib/local-volume-provisioner/scripts ${target.dir}/dev/usr/lib/local-volume-provisioner/
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - util-linux-misc
+                - wipefs
+                - '!local-volume-provisioner-2-dev'
+                - '!local-volume-provisioner-2-fips'
+                - '!local-volume-provisioner-2-fips-dev'
+            deb:
+              conflicts:
+                - local-volume-provisioner-2-dev
+                - local-volume-provisioner-2-fips
+                - local-volume-provisioner-2-fips-dev
+              depends:
+                - util-linux
+            depends:
+              - bash
+              - coreutils
+              - e2fsprogs
+              - findutils
+            description: Kubernetes static provisioner for local persistent volumes, with its block cleaner scripts
+            files:
+              - usr/bin/local-volume-provisioner
+              - usr/lib/local-volume-provisioner/scripts
+              - opt/docker/sbom/local-volume-provisioner
+              - usr/share/licenses/local-volume-provisioner
+            license: Apache-2.0
+            name: local-volume-provisioner-2
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - util-linux-misc
+                    - wipefs
+                    - '!local-volume-provisioner-2'
+                    - '!local-volume-provisioner-2-fips'
+                    - '!local-volume-provisioner-2-fips-dev'
+                deb:
+                  conflicts:
+                    - local-volume-provisioner-2
+                    - local-volume-provisioner-2-fips
+                    - local-volume-provisioner-2-fips-dev
+                  depends:
+                    - util-linux
+                depends:
+                  - bash
+                  - coreutils
+                  - e2fsprogs
+                  - findutils
+                files:
+                  - path: usr/bin/local-volume-provisioner
+                    source: usr/bin/local-volume-provisioner-dev
+                  - path: usr/lib/local-volume-provisioner/scripts
+                    source: dev/usr/lib/local-volume-provisioner/scripts
+                  - path: opt/docker/sbom/local-volume-provisioner
+                    source: dev/opt/docker/sbom/local-volume-provisioner
+                  - path: usr/share/licenses/local-volume-provisioner
+                    source: dev/usr/share/licenses/local-volume-provisioner
+                name: local-volume-provisioner-2-dev
+            url: https://github.com/kubernetes-sigs/sig-storage-local-static-provisioner
+            version: 2.10.0
+      paths:
+        - type: file
+          path: ${source.dir}/license-inventory.sh
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/local-volume-provisioner/license-inventory.sh
+        - type: file
+          path: ${source.dir}/licenses.tsv
+          uid: 0
+          gid: 0
+          source: package/main/local-volume-provisioner/licenses.tsv
+        - type: file
+          path: ${source.dir}/license-allowlist.txt
+          uid: 0
+          gid: 0
+          source: package/main/local-volume-provisioner/license-allowlist.txt
+        - type: file
+          path: ${source.dir}/license-exceptions.tsv
+          uid: 0
+          gid: 0
+          source: package/main/local-volume-provisioner/license-exceptions.tsv
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
