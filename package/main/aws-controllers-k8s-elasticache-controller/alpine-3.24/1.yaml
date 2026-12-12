@@ -1,0 +1,350 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-aws-controllers-k8s-elasticache-controller
+variant: runtime
+tags:
+  - 1.13.0-alpine3.24
+  - 1.13.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2025-05-22"
+vars:
+  COMMIT_SHA: 2c1bbfbc231a32023bed41761760bae7ad088eba
+  GO_UPSTREAM_VERSION: 1.27.5
+  GOLANG_VERSION: 1.27.5-r1
+  PACKAGE_NAME: aws-controllers-k8s-elasticache-controller-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.13"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.13.0
+  VERSION: 1.13.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: aws-controllers-k8s-elasticache-controller-1
+      work-dir: /go/src/github.com/aws-controllers-k8s/elasticache-controller
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - jq
+          - golang-1.27=1.27.5-r1
+          - golang-1.27-oci-config=1.27.5-r1
+        files:
+          - url: git+https://github.com/aws-controllers-k8s/elasticache-controller.git#v1.13.0
+            checksum: 2c1bbfbc231a32023bed41761760bae7ad088eba
+            path: /go/src/github.com/aws-controllers-k8s/elasticache-controller
+            spdx:
+              name: elasticache-controller
+              version: 1.13.0
+              packages:
+                - name: elasticache-controller
+                  purl: pkg:golang/github.com/aws-controllers-k8s/elasticache-controller@1.13.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: check toolchain and module graph
+          runs: |
+            set -eux -o pipefail
+
+            test "$(go env GOTOOLCHAIN)" = local
+            grep -qxF 'module github.com/aws-controllers-k8s/elasticache-controller' go.mod
+            if grep -qE '^[[:space:]]*replace([[:space:]]|$)' go.mod; then
+              echo "go.mod carries a replace directive; module versions would not match build info" >&2
+              exit 1
+            fi
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          environment:
+            CGO_ENABLED: "0"
+            GODEBUG: ""
+          runs: |
+            set -eux -o pipefail
+
+            go test -count=1 ./...
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/aws-controllers-k8s/elasticache-controller/pkg/version.GitVersion=1.13.0
+              - -X github.com/aws-controllers-k8s/elasticache-controller/pkg/version.GitCommit=2c1bbfbc231a32023bed41761760bae7ad088eba
+              - -X github.com/aws-controllers-k8s/elasticache-controller/pkg/version.BuildDate=$(date -ud @${SOURCE_DATE_EPOCH} +'%Y-%m-%dT%H:%M')
+            output: ${target.dir}/usr/bin/ack-elasticache-controller
+            packages: ./cmd/controller
+        - name: build dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/aws-controllers-k8s/elasticache-controller/pkg/version.GitVersion=1.13.0
+              - -X github.com/aws-controllers-k8s/elasticache-controller/pkg/version.GitCommit=2c1bbfbc231a32023bed41761760bae7ad088eba
+              - -X github.com/aws-controllers-k8s/elasticache-controller/pkg/version.BuildDate=$(date -ud @${SOURCE_DATE_EPOCH} +'%Y-%m-%dT%H:%M')
+            output: ${target.dir}/usr/bin/ack-elasticache-controller-dev
+            packages: ./cmd/controller
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p /tmp/dwarfcheck
+            cat > /tmp/dwarfcheck/main.go <<'EOF'
+            package main
+
+            import (
+            	"debug/elf"
+            	"fmt"
+            	"os"
+            )
+
+            func main() {
+            	f, err := elf.Open(os.Args[1])
+            	if err != nil {
+            		fmt.Fprintln(os.Stderr, err)
+            		os.Exit(2)
+            	}
+            	if s := f.Section(".debug_info"); s != nil && s.Size > 0 {
+            		fmt.Println(s.Size)
+            		return
+            	}
+            	os.Exit(1)
+            }
+            EOF
+
+            runtime=${target.dir}/usr/bin/ack-elasticache-controller
+            devbin=${target.dir}/usr/bin/ack-elasticache-controller-dev
+            for bin in "$runtime" "$devbin"; do
+              test -x "$bin"
+              go version -m "$bin" > /tmp/buildinfo.txt
+              cat /tmp/buildinfo.txt
+              grep -qxF "$(printf '\tbuild\tCGO_ENABLED=0')" /tmp/buildinfo.txt
+              grep -qF "pkg/version.GitVersion=1.13.0 " /tmp/buildinfo.txt
+              grep -qF "pkg/version.GitCommit=2c1bbfbc231a32023bed41761760bae7ad088eba " /tmp/buildinfo.txt
+              if [ "false" = "true" ]; then
+                grep -qxE '[[:space:]]+build[[:space:]]+GOFIPS140=v1\.0\.0(-[0-9a-f]+)?' /tmp/buildinfo.txt
+                grep -qE '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)' /tmp/buildinfo.txt
+              else
+                if grep -qE 'GOFIPS140|fips140=on' /tmp/buildinfo.txt; then
+                  echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                  exit 1
+                fi
+              fi
+            done
+
+            go version -m "$runtime" > /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tbuild\t-trimpath=true')" /tmp/buildinfo.txt
+            grep -qF "$(printf '\tbuild\t-ldflags="-w ')" /tmp/buildinfo.txt
+            if GOFLAGS= GO111MODULE=off go run /tmp/dwarfcheck/main.go "$runtime"; then
+              echo "$runtime: runtime binary still carries DWARF" >&2
+              exit 1
+            fi
+
+            go version -m "$devbin" > /tmp/buildinfo.txt
+            if grep -E -- '-trimpath=true|-ldflags="-w |[[:space:]]-w[[:space:]]' /tmp/buildinfo.txt; then
+              echo "$devbin: dev binary must keep symbols and paths" >&2
+              exit 1
+            fi
+            GOFLAGS= GO111MODULE=off go run /tmp/dwarfcheck/main.go "$devbin"
+        - name: sbom runtime binary
+          uses: sbom@v1
+          with:
+            extra-scanners: go-module-binary-cataloger
+            prefix: elasticache-controller-bin
+            source: ${target.dir}/usr/bin/ack-elasticache-controller
+        - name: sbom dev binary
+          uses: sbom@v1
+          with:
+            extra-scanners: go-module-binary-cataloger
+            prefix: elasticache-controller-bin-dev
+            source: ${target.dir}/usr/bin/ack-elasticache-controller-dev
+        - name: stage sbom and licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/aws-controllers-k8s/elasticache-controller
+            lic=aws-controllers-k8s-elasticache-controller
+            main=github.com/aws-controllers-k8s/elasticache-controller
+            goroot=$(go env GOROOT)
+            golic=$goroot/src/vendor/golang.org/x/crypto
+            test "$(go env GOVERSION)" = "go1.27.5"
+            test -s /opt/docker/sbom/elasticache-controller/.spdx.elasticache-controller.json
+            grep -q 'Apache License' "$src/LICENSE"
+            grep -q 'Version 2.0' "$src/LICENSE"
+            grep -q 'Copyright 2019 Amazon.com' "$src/NOTICE"
+            grep -qxF '# Open Source Software Attribution' "$src/ATTRIBUTION.md"
+            grep -q 'Copyright 2009 The Go Authors' "$golic/LICENSE"
+            grep -q 'Redistribution and use in source and binary forms' "$golic/LICENSE"
+            grep -q 'Additional IP Rights Grant (Patents)' "$golic/PATENTS"
+            grep -q 'Google as part of the Go project' "$golic/PATENTS"
+            for f in "$goroot"/src/vendor/golang.org/x/*/LICENSE; do
+              cmp "$golic/LICENSE" "$f"
+            done
+            for f in "$goroot"/src/vendor/golang.org/x/*/PATENTS; do
+              cmp "$golic/PATENTS" "$f"
+            done
+
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}} {{$.Dir}}{{end}}{{end}}' \
+              ./cmd/controller > /tmp/pkg-dirs.txt
+            test -s /tmp/pkg-dirs.txt
+            awk '{print $1, $2, $3}' /tmp/pkg-dirs.txt | sort -u > /tmp/mod-dirs.txt
+            while read -r mod ver moddir pkgdir; do
+              d=$pkgdir
+              while :; do
+                find "$d" -maxdepth 1 -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' \
+                  -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) ! -name '*.go' \
+                  | awk -v m="$mod" -v v="$ver" -v r="$moddir" '{print m, v, substr($0, length(r) + 2)}'
+                if [ "$d" = "$moddir" ]; then
+                  break
+                fi
+                case "$d" in
+                  "$moddir"/*) d=$(dirname "$d") ;;
+                  *)
+                    echo "$pkgdir is outside module directory $moddir" >&2
+                    exit 1
+                    ;;
+                esac
+              done
+            done < /tmp/pkg-dirs.txt | sort -u > /tmp/license-files.txt
+            test -s /tmp/license-files.txt
+
+            for out in "" -dev; do
+              bin=${target.dir}/usr/bin/ack-elasticache-controller$out
+              dest=${target.dir}/usr/share/licenses/$lic$out
+              sbomdir=${target.dir}/opt/docker/sbom$out/elasticache-controller
+              binsbom=/opt/docker/sbom/elasticache-controller-bin$out/.spdx.elasticache-controller-bin$out.json
+              test -s "$binsbom"
+
+              for f in LICENSE NOTICE ATTRIBUTION.md; do
+                install -D -m 0644 "$src/$f" "$dest/$f"
+              done
+              install -D -m 0644 "$golic/LICENSE" "$dest/go/LICENSE"
+              install -D -m 0644 "$golic/PATENTS" "$dest/go/PATENTS"
+
+              install -d "$sbomdir"
+              jq -s '.[0] as $a | .[1] as $b | $a | .packages = ((.packages // []) + ($b.packages // []))' \
+                /opt/docker/sbom/elasticache-controller/.spdx.elasticache-controller.json "$binsbom" \
+                > "$sbomdir/.spdx.elasticache-controller.json"
+              jq -r '.packages[]?.externalRefs[]? | select(.referenceType=="purl") | .referenceLocator' \
+                "$sbomdir/.spdx.elasticache-controller.json" | sort -u > /tmp/purls.txt
+              grep -qxF "pkg:golang/$main@1.13.0" /tmp/purls.txt
+              gover=$(go version "$bin" | awk '{sub(/^go/, "", $2); print $2}')
+              test "$gover" = "1.27.5"
+              grep -qxF "pkg:golang/stdlib@v$gover" /tmp/purls.txt
+
+              if go version -m "$bin" | grep -qF '=>'; then
+                echo "$bin: build info records a module replacement" >&2
+                exit 1
+              fi
+              go version -m "$bin" | awk '$1 == "dep" {print $2, $3}' > /tmp/deps.txt
+              test -s /tmp/deps.txt
+              test "$(wc -l < /tmp/deps.txt)" -eq "$(wc -l < /tmp/mod-dirs.txt)"
+
+              : > /tmp/reconciled.txt
+              while read -r mod ver; do
+                lower=$(printf '%s' "$mod" | tr '[:upper:]' '[:lower:]')
+                encoded=$(printf '%s' "$ver" | sed 's/+/%2B/g')
+                if ! grep -qxF "pkg:golang/$lower@$ver" /tmp/purls.txt \
+                  && ! grep -qxF "pkg:golang/$lower@$encoded" /tmp/purls.txt; then
+                  echo "SBOM has no pkg:golang PURL for $mod $ver" >&2
+                  exit 1
+                fi
+
+                dir=$(awk -v m="$mod" -v v="$ver" '$1 == m && $2 == v {print $3}' /tmp/mod-dirs.txt)
+                test -n "$dir"
+                test -d "$dir"
+                if [ -z "$(find "$dir" -maxdepth 1 -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' \) ! -name '*.go')" ]; then
+                  echo "$mod $ver: no license text at the module root" >&2
+                  exit 1
+                fi
+
+                awk -v m="$mod" -v v="$ver" '$1 == m && $2 == v {print $3}' /tmp/license-files.txt > /tmp/modfiles.txt
+                copied=""
+                while read -r rel; do
+                  test -s "$dir/$rel"
+                  install -D -m 0644 "$dir/$rel" "$dest/modules/$mod@$ver/$rel"
+                  copied="$copied $rel"
+                done < /tmp/modfiles.txt
+                test -n "$copied"
+                printf '%s %s%s\n' "$mod" "$ver" "$copied" >> /tmp/reconciled.txt
+              done < /tmp/deps.txt
+
+              test "$(wc -l < /tmp/reconciled.txt)" -eq "$(wc -l < /tmp/deps.txt)"
+              echo "reconciled module licenses for ack-elasticache-controller$out:"
+              cat /tmp/reconciled.txt
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!aws-controllers-k8s-elasticache-controller-1-dev'
+                - '!aws-controllers-k8s-elasticache-controller-1-fips'
+                - '!aws-controllers-k8s-elasticache-controller-1-fips-dev'
+            deb:
+              conflicts:
+                - aws-controllers-k8s-elasticache-controller-1-dev
+                - aws-controllers-k8s-elasticache-controller-1-fips
+                - aws-controllers-k8s-elasticache-controller-1-fips-dev
+              replaces:
+                - aws-controllers-k8s-elasticache-controller-1-dev
+                - aws-controllers-k8s-elasticache-controller-1-fips
+                - aws-controllers-k8s-elasticache-controller-1-fips-dev
+            description: AWS Controllers for Kubernetes (ACK) controller for Amazon ElastiCache
+            files:
+              - usr/bin/ack-elasticache-controller
+              - opt/docker/sbom/elasticache-controller
+              - usr/share/licenses/aws-controllers-k8s-elasticache-controller
+            license: Apache-2.0
+            name: aws-controllers-k8s-elasticache-controller-1
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!aws-controllers-k8s-elasticache-controller-1'
+                    - '!aws-controllers-k8s-elasticache-controller-1-fips'
+                    - '!aws-controllers-k8s-elasticache-controller-1-fips-dev'
+                deb:
+                  conflicts:
+                    - aws-controllers-k8s-elasticache-controller-1
+                    - aws-controllers-k8s-elasticache-controller-1-fips
+                    - aws-controllers-k8s-elasticache-controller-1-fips-dev
+                  replaces:
+                    - aws-controllers-k8s-elasticache-controller-1
+                    - aws-controllers-k8s-elasticache-controller-1-fips
+                    - aws-controllers-k8s-elasticache-controller-1-fips-dev
+                files:
+                  - path: usr/bin/ack-elasticache-controller
+                    source: usr/bin/ack-elasticache-controller-dev
+                  - path: opt/docker/sbom/elasticache-controller
+                    source: opt/docker/sbom-dev/elasticache-controller
+                  - path: usr/share/licenses/aws-controllers-k8s-elasticache-controller-dev
+                name: aws-controllers-k8s-elasticache-controller-1-dev
+            url: https://github.com/aws-controllers-k8s/elasticache-controller
+            version: 1.13.0
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
