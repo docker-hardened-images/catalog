@@ -27,6 +27,10 @@ This Docker Hardened ZooKeeper image includes:
 The image's ENTRYPOINT is `entrypoint.sh` (on PATH) and the default CMD is `zkServer.sh start-foreground`, so
 `docker run dhi.io/zookeeper:<tag>` starts a standalone server with no additional configuration.
 
+ZooKeeper 3.10 includes Javadocs under `/opt/zookeeper/docs/apidocs`, but does not bundle the HTML manual found in 3.8
+and 3.9. If you use the rolling `3` tag, which now follows 3.10, see the
+[online ZooKeeper manual](https://zookeeper.apache.org/doc/current/) or use `3.9-jre25` if you need the bundled manual.
+
 The image does not declare any ports via `EXPOSE`, but ZooKeeper itself listens on:
 
 - `2181` — client port
@@ -306,8 +310,7 @@ Docker Hardened Images come in different variants depending on their intended us
 
 The ZooKeeper image is published as runtime variants only. The 3.10 and 3.9 lines use a JRE-version suffix (`-jre25`) to
 indicate the bundled Java runtime, while the 3.8 line retains plain version tags. All lines bundle JRE 25. No `dev`,
-`fips`, or `fips-dev` variants are published for this image. The 3.10 images do not include `/opt/zookeeper/docs`, which
-the 3.8 and 3.9 images do. The `3` tag follows the newest line, 3.10, so use `3.9-jre25` if you rely on that path.
+`fips`, or `fips-dev` variants are published for this image.
 
 | Variant                      | Tag pattern                                                                                | User            | Compliance | Availability |
 | ---------------------------- | ------------------------------------------------------------------------------------------ | --------------- | ---------- | ------------ |

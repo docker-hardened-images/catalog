@@ -28,6 +28,9 @@ vars:
   SEMVER_MAJOR_VERSION: "3"
   SEMVER_VERSION: 3.10.0
   VERSION: 3.10.0-1
+  ZOOKEEPER_BIN_SHA256: a0971cf3e1e7ecab8f5bd2b7e5e51ee1f7211eb30734e913897234f1164b364a
+  ZOOKEEPER_DOCS_PROBE: docs/apidocs/zookeeper-server/org/apache/zookeeper/ZooKeeper.html
+  ZOOKEEPER_DOCS_SHA256: a0971cf3e1e7ecab8f5bd2b7e5e51ee1f7211eb30734e913897234f1164b364a
 contents:
   repositories:
     - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
@@ -72,6 +75,124 @@ contents:
           gid: 0
         - source: /usr/lib/locale
           target: /usr/lib/locale
+          uid: 0
+          gid: 0
+    - name: zookeeper docs
+      contents:
+        packages:
+          - bash
+          - coreutils
+          - gzip
+          - tar
+        files:
+          - url: https://archive.apache.org/dist/zookeeper/zookeeper-3.10.0/apache-zookeeper-3.10.0-bin.tar.gz
+            checksum: sha256:a0971cf3e1e7ecab8f5bd2b7e5e51ee1f7211eb30734e913897234f1164b364a
+            path: ${source.dir}/zookeeper-bin.tar.gz
+            spdx:
+              name: zookeeper-docs
+              version: 3.10.0
+              packages:
+                - name: zookeeper-docs
+                  purl: pkg:maven/org.apache.zookeeper/zookeeper@3.10.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: extract docs
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p "${target.dir}/usr/share/zookeeper"
+            tar -xzf "${source.dir}/zookeeper-bin.tar.gz" -C "${target.dir}/usr/share/zookeeper" --strip-components=1 "apache-zookeeper-3.10.0-bin/docs"
+            test -f "${target.dir}/usr/share/zookeeper/docs/apidocs/zookeeper-server/org/apache/zookeeper/ZooKeeper.html"
+        - name: record bundled JavaScript in the SBOM
+          shell: /bin/bash
+          runs: |
+            set -eux -o pipefail
+
+            fail() {
+              printf '%s\n' "$*" >&2
+              exit 1
+            }
+
+            shopt -s nullglob
+            version_pattern='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?'
+            jquery_banner="^/\\*! jQuery v($version_pattern) "
+            jquery_ui_banner="^/\\*! jQuery UI - v($version_pattern) - "
+            jquery_version=
+            jquery_ui_version=
+            for scripts in "${target.dir}"/usr/share/zookeeper/docs/apidocs/{zookeeper-jute,zookeeper-server}/script-dir; do
+              jquery_files=("$scripts"/jquery-[0-9]*.min.js)
+              [[ ${#jquery_files[@]} == 1 && -f "${jquery_files[0]}" ]] ||
+                fail "Expected one versioned jQuery script in $scripts"
+              jquery_file=${jquery_files[0]}
+              jquery_ui_file=$scripts/jquery-ui.min.js
+              jquery=$(head -n 1 "$jquery_file")
+              jquery_ui=$(head -n 1 "$jquery_ui_file")
+              [[ "$jquery" =~ $jquery_banner ]] || fail "Invalid jQuery version banner in $jquery_file"
+              jquery_found=${BASH_REMATCH[1]}
+              [[ "$jquery_file" == "$scripts/jquery-$jquery_found.min.js" ]] ||
+                fail "jQuery filename and banner disagree in $jquery_file"
+              [[ "$jquery_ui" =~ $jquery_ui_banner ]] || fail "Invalid jQuery UI version banner in $jquery_ui_file"
+              jquery_ui_found=${BASH_REMATCH[1]}
+              [[ -z "$jquery_version" || "$jquery_version" == "$jquery_found" ]] ||
+                fail "jQuery versions differ across Javadoc modules in $scripts"
+              [[ -z "$jquery_ui_version" || "$jquery_ui_version" == "$jquery_ui_found" ]] ||
+                fail "jQuery UI versions differ across Javadoc modules in $scripts"
+              jquery_version=$jquery_found
+              jquery_ui_version=$jquery_ui_found
+            done
+
+            record_spdx() {
+              local name=$1 version=$2 sbom_dir="${target.dir}/opt/docker/sbom/$1"
+              mkdir -p "$sbom_dir"
+              cat > "$sbom_dir/.spdx.$name.json" <<EOF
+            {
+              "spdxVersion": "SPDX-2.3",
+              "dataLicense": "CC0-1.0",
+              "SPDXID": "SPDXRef-DOCUMENT",
+              "name": "SPDX document for $name $version",
+              "documentNamespace": "https://dhi.docker.com/spdx/$name-$version",
+              "creationInfo": {
+                "created": "1970-01-01T00:00:00Z",
+                "creators": ["Organization: Docker, Inc.", "Tool: dhi/build"]
+              },
+              "packages": [{
+                "SPDXID": "SPDXRef-$name",
+                "name": "$name",
+                "versionInfo": "$version",
+                "downloadLocation": "NOASSERTION",
+                "filesAnalyzed": false,
+                "licenseDeclared": "MIT",
+                "licenseConcluded": "NOASSERTION",
+                "externalRefs": [{
+                  "referenceCategory": "PACKAGE-MANAGER",
+                  "referenceType": "purl",
+                  "referenceLocator": "pkg:npm/$name@$version"
+                }]
+              }],
+              "relationships": [{
+                "spdxElementId": "SPDXRef-DOCUMENT",
+                "relatedSpdxElement": "SPDXRef-$name",
+                "relationshipType": "DESCRIBES"
+              }]
+            }
+            EOF
+            }
+
+            record_spdx jquery "$jquery_version"
+            record_spdx jquery-ui "$jquery_ui_version"
+      outputs:
+        - source: ${target.dir}/usr/share/zookeeper/docs
+          target: /usr/share/zookeeper/docs
+          uid: 0
+          gid: 0
+        - source: ${target.dir}/opt/docker/sbom/jquery
+          target: /opt/docker/sbom/jquery
+          uid: 0
+          gid: 0
+        - source: ${target.dir}/opt/docker/sbom/jquery-ui
+          target: /opt/docker/sbom/jquery-ui
           uid: 0
           gid: 0
 accounts:
