@@ -3,16 +3,17 @@
 image: dhi.io/pkg-actions-runner
 variant: runtime
 tags:
-  - 2.338.2-7
-  - 2.338.2-7-debian13
+  - 2.338.2-8
+  - 2.338.2-8-debian13
 platforms:
   - linux/amd64
   - linux/arm64
 vars:
   COMMIT_SHA: d1eb12d4b115c301201de27d667284e1a80f2ab5
-  DHI_REL: "7"
-  DHI_VERSION: 2.338.2-7
-  REL: "7"
+  DHI_REL: "8"
+  DHI_VERSION: 2.338.2-8
+  NODE24_ALPINE_VERSION: 24.22.3
+  REL: "8"
   RUNTIME_ID: '#{ target.arch == "amd64" ? "linux-x64" : "linux-arm64" }'
   VERSION: 2.338.2
 contents:
@@ -53,6 +54,13 @@ contents:
                 - name: actions-runner
                   purl: pkg:github/actions/runner@2.338.2
                   license: MIT
+            uid: 0
+            gid: 0
+          - url: https://github.com/actions/alpine_nodejs/releases/download/v24.22.3/node-v24.22.3-alpine-x64.tar.gz
+            checksum: sha256:07fae3d6173ae8bc6529df8a4b3c070d80f94e95bd816982c4af253acf7c2b51
+            path: ${source.dir}/vendor/node-v24.22.3-alpine-x64.tar.gz
+            platforms:
+              - linux/amd64
             uid: 0
             gid: 0
           - url: https://registry.npmjs.org/brace-expansion/-/brace-expansion-5.0.12.tgz
@@ -131,6 +139,33 @@ contents:
               echo "pin webutilities: 8.0.34 reference not written to ${csproj}" >&2
               exit 1
             }
+        - name: pin json and bcl cryptography
+          work-dir: ${source.dir}/actions-runner/src
+          runs: |
+            set -eux -o pipefail
+
+            csproj=Sdk/Sdk.csproj
+            grep -q 'Include="System.Security.Cryptography.Pkcs" Version="10.0.13"' "$csproj" || {
+              echo "pin json: Pkcs 10.0.13 reference not found in ${csproj}" >&2
+              exit 1
+            }
+            grep -q 'Include="System.Formats.Asn1" Version="10.0.13"' "$csproj" || {
+              echo "pin json: System.Formats.Asn1 10.0.13 reference not found in ${csproj}" >&2
+              exit 1
+            }
+            sed -i -e '/Include="System.Security.Cryptography.Pkcs" Version="10.0.13"/a\    <PackageReference Include="System.Text.Json" Version="10.0.16" />' -e '/Include="System.Security.Cryptography.Pkcs" Version="10.0.13"/a\    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />' -e 's/Include="System.Formats.Asn1" Version="10.0.13"/Include="System.Formats.Asn1" Version="10.0.16"/' "$csproj"
+            grep -q 'Include="System.Text.Json" Version="10.0.16"' "$csproj" || {
+              echo "pin json: System.Text.Json 10.0.16 reference not written to ${csproj}" >&2
+              exit 1
+            }
+            grep -q 'Include="Microsoft.Bcl.Cryptography" Version="10.0.16"' "$csproj" || {
+              echo "pin json: Microsoft.Bcl.Cryptography 10.0.16 reference not written to ${csproj}" >&2
+              exit 1
+            }
+            grep -q 'Include="System.Formats.Asn1" Version="10.0.16"' "$csproj" || {
+              echo "pin json: System.Formats.Asn1 10.0.16 reference not written to ${csproj}" >&2
+              exit 1
+            }
         - name: build runner
           work-dir: ${source.dir}/actions-runner/src
           privileged: true
@@ -173,6 +208,19 @@ contents:
               ln -sf ../lib/node_modules/npm/bin/npx-cli.js "$rt/bin/npx"
             done
             cp -a /usr/bin/node ../_layout/externals/node24/bin/node
+        - name: update bundled alpine node24
+          if: '#{ target.arch == "unknown" ? nil : target.arch == "amd64" }'
+          work-dir: ${source.dir}/actions-runner/_layout/externals/node24_alpine
+          runs: |
+            set -eux -o pipefail
+
+            test -x bin/node
+            upstream_version="$(sed -n 's/^NODE24_VERSION="\([^"]*\)"$/\1/p' "${source.dir}/actions-runner/src/Misc/externals.sh")"
+            [[ "$upstream_version" =~ ^24\.[0-9]+\.[0-9]+$ ]]
+            if dpkg --compare-versions "$upstream_version" lt "24.22.3"; then
+              tar -xzf "${source.dir}/vendor/node-v24.22.3-alpine-x64.tar.gz" ./bin/node ./LICENSE
+            fi
+            test -x bin/node
         - name: bump bundled npm in layout
           work-dir: ${source.dir}/actions-runner/src
           runs: |
@@ -257,7 +305,10 @@ contents:
               - Bump bundled glob to 14.0.6 for CVE-2026-137196, with minimatch 11.0.5 as the version glob 14.0.6 requires
               - Bump bundled tar 7.5.21 to 8.1.5 for CVE-2026-140250, CVE-2026-140249, CVE-2026-140247, CVE-2026-140246, CVE-2026-140245, CVE-2026-140244, CVE-2026-140242, CVE-2026-140240, CVE-2026-140239, CVE-2026-140238, CVE-2026-140237, CVE-2026-140236, CVE-2026-140235, CVE-2026-140234, CVE-2026-140231, CVE-2026-140230, CVE-2026-140229, CVE-2026-140119, CVE-2026-140118, with bundled npm pack, install and diff adapted to the tar 8 API
               - Pin Microsoft.AspNetCore.WebUtilities to 8.0.34 for CVE-2026-114149
-            version: 2.338.2-7
+              - Pin System.Text.Json 10.0.9 to 10.0.16 and Microsoft.Bcl.Cryptography 10.0.13 to 10.0.16 for CVE-2026-128145
+              - Raise System.Formats.Asn1 10.0.13 to 10.0.16 (required by Microsoft.Bcl.Cryptography 10.0.16)
+              - Update the bundled Alpine Node.js 24 runtime to 24.22.3
+            version: 2.338.2-8
         - uses: dpkg/build@v1
           with:
             args: -b -uc -us -d
