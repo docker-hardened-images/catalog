@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// SPDX for the esbuild CLI bundle. The shipped file has no node_modules tree,
-// so scanners only see packages named from the metafile inputs.
+// SPDX for the esbuild CLI bundle. Check the emitted code as well as the
+// metafile: code inside an opaque prebundle is not a separate esbuild input.
 
 const fs = require('node:fs')
 const path = require('node:path')
@@ -15,7 +15,12 @@ if (!metaPath || !outPath || !version) {
 }
 
 const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
-const esbuildCwd = path.resolve(path.dirname(metaPath), '..')
+const buildDir = path.dirname(metaPath)
+const esbuildCwd = path.resolve(buildDir, '..')
+const cli = fs.readFileSync(path.join(buildDir, 'cli.js'), 'utf8')
+const output = Object.entries(meta.outputs || {}).find(([file]) => path.basename(file) === 'cli.js')?.[1]
+if (!output) throw new Error('missing cli.js in the esbuild metafile')
+const inputs = Object.keys(output.inputs).filter(input => output.inputs[input].bytesInOutput > 0)
 const found = new Map()
 
 function add(name, ver) {
@@ -50,7 +55,10 @@ function readPkg(dir) {
   }
 }
 
-for (const input of Object.keys(meta.inputs || {})) {
+for (const input of inputs) {
+  if (/\/node_modules\/(?:glob|tar)\/dist\/[^/]+\/(?:server\/)?index\.min\.js$/.test(input)) {
+    throw new Error(`unexpected prebundled entry: ${input}`)
+  }
   if (!input.includes('node_modules')) {
     continue
   }
@@ -71,6 +79,51 @@ for (const input of Object.keys(meta.inputs || {})) {
     }
     dir = parent
   }
+}
+
+const unbundledEntries = {
+  glob: /\/node_modules\/glob\/dist\/(?:commonjs|esm)\/index\.js$/,
+  tar: /\/node_modules\/tar\/dist\/(?:commonjs|esm)\/server\/index\.js$/,
+}
+for (const [name, entry] of Object.entries(unbundledEntries)) {
+  if (!inputs.some(input => entry.test(input))) {
+    throw new Error(`missing unbundled ${name} input in cli.js`)
+  }
+}
+const auditedVersions = {
+  cacache: '20.0.1',
+  'make-fetch-happen': '15.0.6',
+  libnpmpack: '9.0.9',
+  pacote: '21.5.1',
+  tar: '8.1.7',
+  'ip-address': '10.7.4',
+  sigstore: '4.1.1',
+  glob: '14.0.6',
+  minimatch: '11.0.10',
+}
+for (const [name, expected] of Object.entries(auditedVersions)) {
+  const versions = [...found.values()].filter(pkg => pkg.name === name).map(pkg => pkg.version)
+  if (versions.length !== 1 || versions[0] !== expected) {
+    throw new Error(`expected ${name}@${expected} as an emitted input; observed versions: ${versions}`)
+  }
+}
+
+const implementationMarkers = [
+  { name: 'minimatch', text: 'throw new TypeError("invalid pattern")', input: /\/node_modules\/minimatch\/dist\/(?:commonjs|esm)\/assert-valid-pattern\.js$/, count: 0 },
+  { name: 'glob', text: '"GlobWalker"', input: /\/node_modules\/glob\/dist\/(?:commonjs|esm)\/walker\.js$/, count: 0 },
+]
+const inputNames = new Set(inputs)
+let input = ''
+for (const line of cli.split('\n')) {
+  if (line.startsWith('// ') && inputNames.has(line.slice(3))) input = line.slice(3)
+  for (const marker of implementationMarkers) {
+    if (!line.includes(marker.text)) continue
+    if (!marker.input.test(input)) throw new Error(`unexpected embedded ${marker.name} in ${input}`)
+    marker.count++
+  }
+}
+for (const { name, count } of implementationMarkers) {
+  if (count !== 1) throw new Error(`expected one shipped ${name} implementation; found ${count}`)
 }
 
 const hasLib = [...found.values()].some(pkg => pkg.name === '@socketsecurity/lib')
@@ -128,7 +181,6 @@ for (const pkg of packages) {
     relationshipType: 'DESCRIBES',
   })
 }
-
 const doc = {
   spdxVersion: 'SPDX-2.3',
   dataLicense: 'CC0-1.0',
@@ -145,4 +197,4 @@ const doc = {
 
 fs.mkdirSync(path.dirname(outPath), {recursive: true})
 fs.writeFileSync(outPath, JSON.stringify(doc) + '\n')
-console.log(`wrote ${packages.length} bundled packages to ${outPath}`)
+console.log(`wrote ${spdxPackages.length} bundled packages to ${outPath}`)

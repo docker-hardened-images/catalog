@@ -1,0 +1,114 @@
+Subject: Use the tar 8 API for pacote archive packing and extraction
+Origin: DHI-internal (Socket CLI package compatibility)
+Base-Tree: tarball https://registry.npmjs.org/pacote/-/pacote-21.5.1.tgz sha256:d671739e5e4b8d1f1042fe3f337c0b471b01a9abd7bb9afb764305d919118612
+Verify: test tests/bundle-regression.cjs
+Forwarded: no (compatibility with the tar pin in the Socket CLI package)
+Drop-When: never: remove when the pacote npm release used by Socket CLI supports tar 8 natively
+
+Tar 8 creates a Web readable and accepts an async iterable for extraction.
+Use a Node stream pipeline so integrity errors emitted by Minipass propagate
+even when tar is between reads. Keep the extraction filter, warning callback,
+metadata and archive bin modes.
+
+diff --git a/lib/dir.js b/lib/dir.js
+--- a/lib/dir.js
++++ b/lib/dir.js
+@@ -1,4 +1,5 @@
+ const { resolve } = require('node:path')
++const { Readable } = require('node:stream')
+ const packlist = require('npm-packlist')
+ const runScript = require('@npmcli/run-script')
+ const tar = require('tar')
+@@ -78,9 +79,9 @@
+         }
+         return packlist(this.tree, { path: this.resolved, prefix, workspaces })
+       })
+-      .then(files => tar.c(tarCreateOptions(this.package), files)
++      .then(files => Readable.fromWeb(tar.create(tarCreateOptions(this.package), files))
+         .on('error', er => stream.emit('error', er)).pipe(stream))
+       .catch(er => stream.emit('error', er))
+     return stream
+   }
+
+diff --git a/lib/fetcher.js b/lib/fetcher.js
+--- a/lib/fetcher.js
++++ b/lib/fetcher.js
+@@ -5,6 +5,8 @@
+
+ const { basename, dirname } = require('node:path')
+ const { rm, mkdir } = require('node:fs/promises')
++const { PassThrough } = require('node:stream')
++const { pipeline } = require('node:stream/promises')
+ const PackageJson = require('@npmcli/package-json')
+ const cacache = require('cacache')
+ const fsm = require('fs-minipass')
+@@ -381,28 +383,20 @@
+     return this.#toFile(dest)
+   }
+
+-  #extract (dest, tarball) {
+-    const extractor = tar.x(this.#tarxOptions({ cwd: dest }))
+-    const p = new Promise((resolve, reject) => {
+-      extractor.on('end', () => {
+-        resolve({
+-          resolved: this.resolved,
+-          integrity: this.integrity && String(this.integrity),
+-          from: this.from,
+-        })
+-      })
+-
+-      extractor.on('error', er => {
+-        log.warn('tar', er.message)
+-        log.silly('tar', er)
+-        reject(er)
+-      })
+-
+-      tarball.on('error', er => reject(er))
+-    })
+-
+-    tarball.pipe(extractor)
+-    return p
++  async #extract (dest, tarball) {
++    try {
++      await pipeline(tarball, new PassThrough(), input =>
++        tar.extract({ ...this.#tarxOptions({ cwd: dest }), input }))
++    } catch (er) {
++      log.warn('tar', er.message)
++      log.silly('tar', er)
++      throw er
++    }
++    return {
++      resolved: this.resolved,
++      integrity: this.integrity && String(this.integrity),
++      from: this.from,
++    }
+   }
+
+   // always ensure that entries are at least as permissive as our configured
+@@ -422,7 +416,7 @@
+     const sawIgnores = new Set()
+     return {
+       cwd,
+-      noChmod: true,
++      chmod: false,
+       noMtime: true,
+       filter: (name, entry) => {
+         if (/Link$/.test(entry.type)) {
+diff --git a/lib/util/tar-create-options.js b/lib/util/tar-create-options.js
+--- a/lib/util/tar-create-options.js
++++ b/lib/util/tar-create-options.js
+@@ -16,11 +16,10 @@
+   // Note that npm-packlist is already filtering out
+   // anything that is not a regular file, ignored by
+   // .npmignore or package.json "files", etc.
+-  filter: (path, stat) => {
+-    if (isPackageBin(manifest, path)) {
+-      stat.mode |= 0o111
++  onWriteEntry: entry => {
++    if (isPackageBin(manifest, `package/${entry.path}`)) {
++      entry.mode |= 0o111
+     }
+-    return true
+   },
+
+   // Provide a specific date in the 1980s for the benefit of zip,

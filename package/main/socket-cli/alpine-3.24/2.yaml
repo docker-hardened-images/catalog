@@ -4,7 +4,7 @@ image: dhi.io/pkg-socket-cli
 variant: runtime
 tags:
   - 2.1.0-alpine3.24
-  - 2.1.0-r8-alpine3.24
+  - 2.1.0-r9-alpine3.24
 platforms:
   - linux/amd64
   - linux/arm64
@@ -15,7 +15,7 @@ vars:
   NODEJS_VERSION: 24.24.0-r0
   PACKAGE_NAME: socket-cli-2
   PNPM_VERSION: 10.34.10
-  REL: "8"
+  REL: "9"
   SEMVER_MAJOR_MINOR_VERSION: "2.1"
   SEMVER_MAJOR_VERSION: "2"
   SEMVER_VERSION: 2.1.0
@@ -64,6 +64,21 @@ contents:
             patches:
               - ${source.dir}/socket-cli-2-braces-max-depth.patch
               - ${source.dir}/socket-cli-2-cve-dependencies.patch
+              - ${source.dir}/socket-cli-2-bundle-inputs.patch
+        - name: prepare pnpm
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            corepack enable
+            corepack prepare pnpm@10.34.10 --activate
+            pnpm install --frozen-lockfile --ignore-scripts
+        - name: bump pnpm dependencies
+          uses: pnpm/bump@v1
+          privileged: true
+          with:
+            bumps: ${source.dir}/socket-cli-2-pnpm-bumps.json
+            pnpm-root: ${source.dir}/app-src
         - name: build and stage socket CLI
           privileged: true
           runs: |
@@ -72,26 +87,19 @@ contents:
             corepack enable
             corepack prepare pnpm@10.34.10 --activate
 
+            awk '/^diff --git / { body = 1 } body' "${source.dir}/pacote-tar8.patch" \
+              > patches/pacote@21.5.1.patch
+            test -s patches/pacote@21.5.1.patch
+            node << 'JS'
+            const fs = require('node:fs')
+            const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+            manifest.pnpm.patchedDependencies['pacote@21.5.1'] = 'patches/pacote@21.5.1.patch'
+            fs.writeFileSync('package.json', JSON.stringify(manifest, null, 2) + '\n')
+            JS
+            pnpm install --lockfile-only --no-frozen-lockfile --ignore-scripts
             pnpm install --frozen-lockfile
 
-            node -e '
-            const fs = require("fs");
-            const p = "packages/cli/.config/esbuild.cli.build.mjs";
-            let s = fs.readFileSync(p, "utf8");
-            const bundle = "bundle: true,";
-            if (!s.includes("metafile: true")) {
-              const n = (s.match(/bundle: true,/g) || []).length;
-              if (n !== 1) { console.error("bundle markers " + n); process.exit(1); }
-              s = s.replace(bundle, "bundle: true,\n  metafile: true,");
-            }
-            const old = "      if (result.outputFiles && result.outputFiles.length > 0) {\n        for (const output of result.outputFiles) {\n          writeFileSync(output.path, output.contents)\n        }\n      }";
-            const neu = old + "\n      if (result.metafile) {\n        writeFileSync(\"build/esbuild-meta.json\", JSON.stringify(result.metafile))\n      }";
-            if (!s.includes("esbuild-meta.json")) {
-              if (!s.includes(old)) { console.error("esbuild write block missing"); process.exit(1); }
-              s = s.replace(old, neu);
-            }
-            fs.writeFileSync(p, s);
-            '
+            node "${source.dir}/bundle-inputs.cjs"
 
             export INLINED_SOCKET_CLI_PUBLISHED_BUILD=1
             pnpm --filter @socketsecurity/cli run build
@@ -153,10 +161,16 @@ contents:
               - opt/docker/sbom
             license: MIT
             name: socket-cli-2
-            rel: 8
+            rel: 9
             url: https://github.com/SocketDev/socket-cli
             version: 2.1.0
       paths:
+        - type: file
+          path: ${source.dir}/bundle-inputs.cjs
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/socket-cli/scripts/bundle-inputs.cjs
         - type: file
           path: ${source.dir}/bundle-spdx.cjs
           uid: 0
@@ -175,6 +189,24 @@ contents:
           gid: 0
           mode: "0644"
           source: package/main/socket-cli/patch/socket-cli-2-cve-dependencies.patch
+        - type: file
+          path: ${source.dir}/socket-cli-2-bundle-inputs.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/socket-cli/patch/socket-cli-2-bundle-inputs.patch
+        - type: file
+          path: ${source.dir}/pacote-tar8.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/socket-cli/patch/pacote-tar8.patch
+        - type: file
+          path: ${source.dir}/socket-cli-2-pnpm-bumps.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/socket-cli/patch/socket-cli-2-pnpm-bumps.json
 os-release:
   name: Docker Hardened Images (Alpine)
   id: alpine
