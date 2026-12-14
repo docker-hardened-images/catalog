@@ -1,8 +1,9 @@
 #!/bin/bash
 # Replace vulnerable jackson-core, jackson-databind and jackson-annotations
 # copies shaded into fat jars: HBase's client and mapreduce jars, TinkerPop's
-# gremlin-shaded, and Bigtable's HBase client. Maven dependencyManagement
-# cannot reach these classes.
+# gremlin-shaded, Bigtable's HBase client, and Hadoop's client runtime (2.12.7
+# core/annotations and 2.12.7.1 databind). Maven dependencyManagement cannot
+# reach these classes.
 #
 # Every module a jar shades is moved to the same patch line (2.18.11 or
 # 2.21.7) so core, databind and annotations stay mutually compatible.
@@ -21,6 +22,7 @@ SHADED_JARS=(
     "hbase-shaded-mapreduce- org.apache.hadoop.hbase.shaded.com.fasterxml.jackson"
     "gremlin-shaded- org.apache.tinkerpop.shaded.jackson"
     "bigtable-hbase-2.x-shaded- com.google.bigtable.repackaged.com.faster.xml.jackson"
+    "hadoop-client-runtime- org.apache.hadoop.shaded.com.fasterxml.jackson"
 )
 
 for dependency in \
@@ -71,7 +73,7 @@ target_line() {
     local version="$1"
 
     case "$version" in
-        2.15.2 | 2.17.0 | 2.18.3 | 2.18.9)
+        2.12.7 | 2.12.7.1 | 2.15.2 | 2.17.0 | 2.18.3 | 2.18.9)
             echo 2.18.11
             ;;
         2.21.1)
