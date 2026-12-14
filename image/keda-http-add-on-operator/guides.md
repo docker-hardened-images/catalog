@@ -36,8 +36,8 @@ is required: it names the add-on's scaler Service, which the operator writes int
 the namespace the add-on runs in, and `KEDA_HTTP_OPERATOR_WATCH_NAMESPACE` limits the operator to one namespace. Outside
 a cluster, point the `KUBECONFIG` environment variable at a kubeconfig file.
 
-By default the metrics endpoint listens on `--metrics-bind-address` (`:8080`) and the `/healthz` and `/readyz` probes on
-`:8081`. The Helm chart changes the first: see the next section.
+By default the HTTP metrics endpoint listens on `:8080` and the `/healthz` and `/readyz` probes on `:8081`. The Helm
+chart enables HTTPS metrics: see the next section.
 
 ### Install with the upstream Helm chart
 
@@ -118,9 +118,13 @@ The `READY` column shows `True` once the operator has processed the route.
 
 ### Serve the metrics endpoint over TLS
 
-With `--metrics-secure=true`, the metrics endpoint is served over TLS on port `8443` instead of
-`--metrics-bind-address`, with a self-signed certificate the operator generates unless `--metrics-cert-dir` points at a
-directory holding `tls.crt` and `tls.key`. `--metrics-auth=true` additionally requires a Kubernetes bearer token.
+With `--metrics-secure=true`, the operator serves metrics over HTTPS. Starting in `0.16.1`, `:8443` is the default only
+when `--metrics-bind-address` is unset. An explicit address takes precedence: for example,
+`--metrics-bind-address=:8080` now serves HTTPS on port `8080`. If your scraper already uses port `8443`, set
+`--metrics-bind-address=:8443` to keep that port on upgrade. The upstream Helm chart already uses `:8443` by default.
+
+The operator generates a self-signed certificate unless `--metrics-cert-dir` points at a directory holding `tls.crt` and
+`tls.key`. `--metrics-auth=true` additionally requires a Kubernetes bearer token.
 
 In FIPS variants, the TLS endpoint negotiates only cipher suites that FIPS 140-3 approves. A client that offers only
 ChaCha20-Poly1305 fails the TLS handshake.
