@@ -1,0 +1,75 @@
+Subject: Extract the dist archive with the tar 8 promise API and restore dist on extraction failure
+Origin: DHI-internal (tar 8 API port of extra/download-dist.js)
+Base-Tree: git https://github.com/louislam/uptime-kuma.git 40ec7158534a28e6f8b431a628c53133c327c539
+Verify: cmd `go test ./package/main/uptime-kuma/tests -run TestUptimeKumaDownloadDist -count=1` expect "ok"
+Forwarded: not-needed (upstream master still calls tar.x without input and has no tar 8 port of this helper)
+Drop-When: never: upstream master has no tar 8 port of extra/download-dist.js, so this port stays for as long as the package ships the helper
+
+tar 8 returns a promise from tar.x and has no .on method, so the shipped helper throws before it restores dist. The port passes the HTTP response as the extraction input, sets `strict: true`, and waits for the promise. Strict mode makes tar reject an entry it cannot write, such as a file where a directory is needed; without it, tar resolves with that entry skipped and the helper would exit 0 over a broken dist. Only a failed extraction rolls back: the partial dist is removed, and dist-backup is renamed back to dist only when this run moved the previous dist aside, so a stale backup is never restored. If the extraction succeeds but dist-backup cannot be removed, the new dist stays in place, a warning is printed, and the helper exits 0. TestUptimeKumaDownloadDist runs the installed helper against a local archive fixture on both release lines, including an entry write failure and that cleanup failure.
+
+--- a/extra/download-dist.js
++++ b/extra/download-dist.js
+@@ -25,6 +25,8 @@
+         if (response.statusCode === 200) {
+             console.log("Extracting dist...");
+ 
++            // true only when this run moved the previous dist aside
++            let backupMade = false;
+             if (fs.existsSync("./dist")) {
+ 
+                 if (fs.existsSync("./dist-backup")) {
+@@ -34,30 +36,39 @@
+                 }
+ 
+                 fs.renameSync("./dist", "./dist-backup");
++                backupMade = true;
+             }
+ 
+-            const tarStream = tar.x({
++            tar.x({
+                 cwd: "./",
+-            });
+-
+-            tarStream.on("close", () => {
+-                if (fs.existsSync("./dist-backup")) {
+-                    rmSync("./dist-backup", {
+-                        recursive: true
+-                    });
++                input: response,
++                strict: true,
++            }).then(() => {
++                // The new dist is already in place. A failed cleanup of dist-backup only leaves a stale backup.
++                try {
++                    if (fs.existsSync("./dist-backup")) {
++                        fs.rmSync("./dist-backup", {
++                            recursive: true,
++                            force: true,
++                        });
++                    }
++                } catch (error) {
++                    console.error("Warning: could not remove dist-backup:", error.message);
+                 }
+                 console.log("Done");
+                 process.exit(0);
+-            });
+-
+-            tarStream.on("error", () => {
+-                if (fs.existsSync("./dist-backup")) {
++            }, (error) => {
++                // Extraction failed: drop the partial dist, then put the previous dist back.
++                fs.rmSync("./dist", {
++                    recursive: true,
++                    force: true,
++                });
++                if (backupMade) {
+                     fs.renameSync("./dist-backup", "./dist");
+                 }
+-                console.error("Error from tarStream");
++                console.error("Error from tarStream:", error.message);
++                process.exitCode = 1;
+             });
+-
+-            response.pipe(tarStream);
+         } else if (response.statusCode === 302) {
+             download(response.headers.location);
+         } else {

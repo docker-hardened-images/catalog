@@ -4,16 +4,16 @@ image: dhi.io/pkg-uptime-kuma
 variant: runtime
 tags:
   - 1.23.17
-  - 1.23.17-r12
+  - 1.23.17-r13
   - 1.23.17-debian13
-  - 1.23.17-r12-debian13
+  - 1.23.17-r13-debian13
 platforms:
   - linux/amd64
   - linux/arm64
 vars:
   COMMIT_SHA: 40ec7158534a28e6f8b431a628c53133c327c539
   PACKAGE_NAME: uptime-kuma-1
-  REL: "12"
+  REL: "13"
   SEMVER_MAJOR_MINOR_VERSION: "1.23"
   SEMVER_MAJOR_VERSION: "1"
   SEMVER_VERSION: 1.23.17
@@ -67,7 +67,7 @@ contents:
             gid: 0
       pipeline:
         - name: bump
-          uses: npm/bump@v1
+          uses: npm/bump@v2
           privileged: true
           with:
             bumps: ${source.dir}/patch/npm-bump-1.json
@@ -123,7 +123,7 @@ contents:
           runs: |
             set -eux -o pipefail
 
-            jq '.overrides["ws@>=8.0.0 <8.21.0"] = "8.21.0"' package.json > package.json.tmp
+            jq '.overrides["ws@>=8.0.0 <8.23.0"] = "8.23.0"' package.json > package.json.tmp
             mv package.json.tmp package.json
 
             keys_to_remove='[
@@ -139,9 +139,7 @@ contents:
 
             found=$(jq -r --argjson keys "${keys_to_remove}" '. as $pl | [ $keys[] | select($pl.packages[.] != null) ] | length' package-lock.json)
             if [ "$found" -lt 1 ]; then
-              echo "[ERROR] No expected ws lockfile keys found; refusing to patch."
-              jq -r '.packages | keys[] | select(test("/ws$"))' package-lock.json | head -50 || true
-              exit 1
+              echo "[INFO] No nested ws lockfile keys left to remove; npm/bump already resolved them."
             fi
 
             jq --argjson keys "${keys_to_remove}" '. as $pl | reduce ($keys[]) as $k ($pl ; del(.packages[$k]))' package-lock.json > package-lock.json.tmp
@@ -154,11 +152,45 @@ contents:
                        | select(.key == "node_modules/ws" or (.key | endswith("/node_modules/ws")))
                        | .value.version | select(. != null)
                        | split(".") | map(tonumber)
-                       | select(.[0] == 8 and .[1] < 21)]
+                       | select(.[0] == 8 and .[1] < 23)]
                       | length > 0' package-lock.json > /dev/null; then
-              echo "[ERROR] vulnerable ws (>=8.0.0,<8.21.0) still present in package-lock.json after patch"
+              echo "[ERROR] vulnerable ws (>=8.0.0,<8.23.0) still present in package-lock.json after patch"
               exit 1
             fi
+
+            ws_below=$(find node_modules -path '*node_modules/ws/package.json' -exec jq -r '.version' {} \; | awk -F. '$1 == 8 && $2 < 23 { print }')
+            if [ -n "$ws_below" ]; then
+              echo "[ERROR] vulnerable ws 8.x below 8.23.0 in node_modules: ${ws_below}"
+              exit 1
+            fi
+        - name: port vue-i18n 11 call sites
+          uses: patch@v1
+          work-dir: ${source.dir}/uptime-kuma
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/vue-i18n-11-port.patch
+        - name: backport pushdeer url normalization fix
+          uses: patch@v1
+          work-dir: ${source.dir}/uptime-kuma
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/pushdeer-redos-backport.patch
+        - name: port download-dist helper to tar 8
+          uses: patch@v1
+          work-dir: ${source.dir}/uptime-kuma
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/download-dist-tar8-1.patch
+        - name: let backend jest load css-what 8 esm
+          uses: patch@v1
+          work-dir: ${source.dir}/uptime-kuma
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/jest-css-what-esm-1.patch
         - name: install and build
           work-dir: ${source.dir}/uptime-kuma
           privileged: true
@@ -180,6 +212,22 @@ contents:
               find node_modules -path '*/node_modules/qs/package.json' | head -20
               exit 1
             fi
+
+            for pkg in $(find node_modules -path '*node_modules/tar/package.json'); do
+              major=$(jq -r '.version' "$pkg" | cut -d. -f1)
+              if [ "$major" -lt 8 ]; then
+                rm -rf "$(dirname "$pkg")"
+              fi
+            done
+
+            test -f node_modules/tar/package.json
+            for pkg in $(find node_modules -path '*node_modules/tar/package.json'); do
+              major=$(jq -r '.version' "$pkg" | cut -d. -f1)
+              if [ "$major" -lt 8 ]; then
+                echo "[ERROR] tar below 8 still present after cleanup: $pkg"
+                exit 1
+              fi
+            done
         - name: runtime node_modules sbom
           uses: sbom@v1
           with:
@@ -242,7 +290,7 @@ contents:
               - deb
             license: MIT
             name: uptime-kuma-1
-            rel: 12
+            rel: 13
             url: https://github.com/louislam/uptime-kuma
             version: 1.23.17
       paths:
@@ -256,6 +304,26 @@ contents:
           uid: 0
           gid: 0
           source: package/main/uptime-kuma/patch/exclude-dev-dependencies.json
+        - type: file
+          path: ${source.dir}/patch/vue-i18n-11-port.patch
+          uid: 0
+          gid: 0
+          source: package/main/uptime-kuma/patch/vue-i18n-11-port.patch
+        - type: file
+          path: ${source.dir}/patch/pushdeer-redos-backport.patch
+          uid: 0
+          gid: 0
+          source: package/main/uptime-kuma/patch/pushdeer-redos-backport.patch
+        - type: file
+          path: ${source.dir}/patch/download-dist-tar8-1.patch
+          uid: 0
+          gid: 0
+          source: package/main/uptime-kuma/patch/download-dist-tar8-1.patch
+        - type: file
+          path: ${source.dir}/patch/jest-css-what-esm-1.patch
+          uid: 0
+          gid: 0
+          source: package/main/uptime-kuma/patch/jest-css-what-esm-1.patch
 os-release:
   name: Docker Hardened Images (Debian)
   id: debian
