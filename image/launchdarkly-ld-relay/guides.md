@@ -13,7 +13,7 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 ## Start a LaunchDarkly Relay Proxy image
 
 Relay Proxy keeps one connection to LaunchDarkly for your environments and serves flag data to SDKs on your network. It
-listens on port `8030`. The examples below use `9.1`, the newest line; use any tag from the Tags tab, for example `8.23`
+listens on port `8030`. The examples below use `9.2`, the newest line; use any tag from the Tags tab, for example `8.23`
 for the 8.x line.
 
 ### Basic usage
@@ -24,7 +24,7 @@ environment label that appears in the Relay status output. Replace `YOUR_SDK_KEY
 ```bash
 $ docker run -d --name ld-relay -p 8030:8030 \
   -e LD_ENV_production=YOUR_SDK_KEY \
-  dhi.io/launchdarkly-ld-relay:9.1
+  dhi.io/launchdarkly-ld-relay:9.2
 ```
 
 Check that Relay is up. `/status` returns `200` even while an environment is still connecting:
@@ -41,7 +41,7 @@ the upstream configuration format:
 ```bash
 $ docker run -d --name ld-relay -p 8030:8030 \
   -v "$PWD/ld-relay.conf:/ldr/ld-relay.conf:ro" \
-  dhi.io/launchdarkly-ld-relay:9.1
+  dhi.io/launchdarkly-ld-relay:9.2
 ```
 
 Environment variables override values in the file, as they do upstream.
@@ -51,7 +51,7 @@ Environment variables override values in the file, as they do upstream.
 ```yaml
 services:
   ld-relay:
-    image: dhi.io/launchdarkly-ld-relay:9.1
+    image: dhi.io/launchdarkly-ld-relay:9.2
     container_name: ld-relay
     ports:
       - "8030:8030"
@@ -84,7 +84,7 @@ $ docker run -d --name ld-relay -p 8030:8030 \
   --read-only --tmpfs /tmp \
   -e FILE_DATA_SOURCE=/offline/offline.tar.gz \
   -v "$PWD/offline.tar.gz:/offline/offline.tar.gz:ro" \
-  dhi.io/launchdarkly-ld-relay:9.1
+  dhi.io/launchdarkly-ld-relay:9.2
 ```
 
 Without `--tmpfs /tmp`, Relay exits with `unable to create relay` and `read-only file system`.
@@ -103,7 +103,7 @@ $ docker run -d --name ld-relay -p 8030:8030 \
   --read-only --tmpfs /tmp \
   -v "$PWD/cert.pem:/tmp/tls/cert.pem:ro" \
   -v "$PWD/key.pem:/tmp/tls/key.pem:ro" \
-  dhi.io/launchdarkly-ld-relay:9.1
+  dhi.io/launchdarkly-ld-relay:9.2
 ```
 
 A key file that is only readable by its owner makes Relay exit with `permission denied` when it opens the key.

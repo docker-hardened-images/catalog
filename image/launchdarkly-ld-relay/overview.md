@@ -4,8 +4,8 @@ LaunchDarkly Relay Proxy keeps a single connection to LaunchDarkly for your envi
 LaunchDarkly SDKs running in your network, so application instances don't each open their own connection to
 LaunchDarkly.
 
-This image provides upstream Relay Proxy in lines 9.1, 9.0 and 8.16 to 8.23, on Alpine and Debian, with runtime, dev and
-FIPS variants. Diagnostic and usage events are not sent. For configuration reference and release notes, see the
+This image provides upstream Relay Proxy in lines 9.2, 9.1, 9.0 and 8.16 to 8.23, on Alpine and Debian, with runtime,
+dev and FIPS variants. Diagnostic and usage events are not sent. For configuration reference and release notes, see the
 [upstream project](https://github.com/launchdarkly/ld-relay).
 
 ## About Docker Hardened Images
