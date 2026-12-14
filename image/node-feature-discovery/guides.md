@@ -36,17 +36,19 @@ Use `--entrypoint` to run an individual binary:
 
 ```bash
 $ docker run --rm --entrypoint nfd-worker dhi.io/node-feature-discovery:<tag> -version
-nfd-worker v0.19.0
+nfd-worker v0.20.1
 ```
 
 ## Deploy to Kubernetes
 
-Node Feature Discovery is typically deployed to Kubernetes with the upstream manifests or Helm chart. To use the Docker
-Hardened Image, override the image registry, repository, and tag values to point at `dhi.io/node-feature-discovery`.
+Node Feature Discovery is typically deployed to Kubernetes with the upstream Helm chart or manifests. To use the Docker
+Hardened Image, point the chart's image values at `dhi.io/node-feature-discovery` and reference a pull secret for the
+DHI registry.
 
-Create an image pull secret for the DHI registry:
+Create the namespace, then an image pull secret in it:
 
 ```bash
+$ kubectl create namespace node-feature-discovery
 $ kubectl create secret docker-registry dhi-pull-secret \
     --docker-server=dhi.io \
     --docker-username=<Docker username> \
@@ -58,8 +60,22 @@ $ kubectl create secret docker-registry dhi-pull-secret \
 Use a Docker Hub personal access token, not your account password. For more detail, see
 [DHI authentication in Kubernetes](https://docs.docker.com/dhi/how-to/k8s/).
 
-See the upstream deployment documentation for current manifests and Helm values:
-https://kubernetes-sigs.github.io/node-feature-discovery/stable/get-started/deployment-and-usage.html
+Install the upstream chart with the image and pull secret overridden. This example deploys the FIPS variant; use any
+other tag the same way:
+
+```bash
+$ helm repo add nfd https://kubernetes-sigs.github.io/node-feature-discovery/charts
+$ helm install node-feature-discovery nfd/node-feature-discovery \
+    --namespace node-feature-discovery \
+    --version 0.20.1 \
+    --set image.repository=dhi.io/node-feature-discovery \
+    --set image.tag=0.20.1-debian13-fips \
+    --set 'imagePullSecrets[0].name=dhi-pull-secret'
+```
+
+See the upstream [deployment documentation](https://kubernetes-sigs.github.io/node-feature-discovery/v0.20/deployment/)
+for the manifests and the full list of
+[Helm values](https://kubernetes-sigs.github.io/node-feature-discovery/v0.20/deployment/helm.html#values).
 
 ## Image variants
 
@@ -68,8 +84,9 @@ Docker Hardened Images publish multiple variants where applicable:
 - Runtime variants contain only the application and its runtime dependencies.
 - Dev variants include package managers and common debugging tools for development and multi-stage builds.
 
-This image currently publishes Debian 13 and Alpine (3.23 / 3.24) runtime and dev variants. It does not currently
-publish FIPS variants.
+FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+cryptographic operations.
 
 ## Migrate to a Docker Hardened Image
 
