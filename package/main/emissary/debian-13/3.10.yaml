@@ -4,9 +4,9 @@ image: dhi.io/pkg-emissary
 variant: runtime
 tags:
   - 3.10.0
-  - 3.10.0-r52
+  - 3.10.0-r53
   - 3.10.0-debian13
-  - 3.10.0-r52-debian13
+  - 3.10.0-r53-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -19,9 +19,12 @@ vars:
   GOLANG_VERSION: 1.26.12-2
   PACKAGE_HOME: /usr/lib/emissary
   PACKAGE_NAME: emissary-3.10
+  PKG_RESOURCES_DEB_VERSION: 81.0.0-1
+  PKG_RESOURCES_PACKAGE: python3-pkg-resources=81.0.0-1
+  PKG_RESOURCES_SETUPTOOLS_VERSION: 81.0.0
   PYTHON_MINOR: "3.11"
   PYTHON_VERSION: 3.11.18-11
-  REL: "52"
+  REL: "53"
   SEMVER_MAJOR_MINOR_VERSION: "3.10"
   SEMVER_MAJOR_VERSION: "3"
   SEMVER_VERSION: 3.10.0
@@ -79,6 +82,7 @@ contents:
           - python-3.11-dev=3.11.18-11
           - python3-pip
           - python3-pip-whl
+          - python3-pkg-resources=81.0.0-1
           - python3-setuptools
           - python3-setuptools-whl
           - python3-wheel
@@ -195,6 +199,12 @@ contents:
             find "${target.dir}/usr/lib/emissary/lib/python"*/site-packages/setuptools/_vendor -name 'wheel-0.45.*' -type d -exec rm -rf {} + 2> /dev/null || true
             "${target.dir}/usr/lib/emissary/bin/python3" setup.py install
 
+            site="${target.dir}/usr/lib/emissary/lib/python3.11/site-packages"
+            test "$(dpkg-query -W -f='${Version}' python3-pkg-resources)" = "81.0.0-1"
+            cp -a /usr/lib/python3/dist-packages/pkg_resources "${site}/"
+            cp -a templates "${site}/"
+            if [ -d schemas ]; then cp -a schemas "${site}/"; fi
+
             find "${target.dir}/usr/lib/emissary/bin" -type f -executable -exec sed -i "1s|^#!${target.dir}|#!|" {} +
         - name: clean python venv
           runs: |
@@ -206,13 +216,33 @@ contents:
             find "${venv}" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete || true
 
             if [ -x "${venv}/bin/python3" ]; then
-              "${venv}/bin/python3" -m pip uninstall -y pip setuptools wheel || true
+              "${venv}/bin/python3" -m pip uninstall -y pip wheel || true
             fi
 
             rm -f "${venv}/bin"/activate "${venv}/bin"/activate.csh "${venv}/bin"/activate.fish \
               "${venv}/bin"/Activate.ps1 "${venv}/bin"/deactivate \
               "${venv}/bin"/pip "${venv}/bin"/pip3 "${venv}/bin"/wheel "${venv}/bin"/wheel3
             find "${venv}/bin" -maxdepth 1 \( -name 'pip3.*' -o -name 'wheel3.*' \) -delete
+        - name: identify the bundled pkg_resources (3.10 only)
+          uses: spdx@v1
+          with:
+            license: MIT
+            name: emissary-3.10-setuptools
+            purl: pkg:pypi/setuptools@81.0.0
+            version: 81.0.0
+        - name: stage pkg_resources sbom (3.10 only)
+          runs: |
+            set -eux -o pipefail
+
+            module="/usr/lib/emissary/lib/python3.11/site-packages/pkg_resources"
+            test -f "${target.dir}${module}/__init__.py"
+            sbom="/opt/docker/sbom/emissary-3.10-setuptools"
+            doc="${sbom}/.spdx.emissary-3.10-setuptools.json"
+            jq --arg path "${module}" --arg deb "python3-pkg-resources 81.0.0-1" \
+              '.packages[0] += {name: "setuptools", packageFileName: $path, sourceInfo: $deb}' \
+              "${doc}" > "${doc}.tmp"
+            mv "${doc}.tmp" "${doc}"
+            install -D -m 0644 "${doc}" "${target.dir}${doc}"
         - name: stage ambassador version metadata
           runs: |
             set -eux -o pipefail
@@ -232,6 +262,7 @@ contents:
               - libcap2
             description: Emissary Ingress API gateway control plane
             files:
+              - opt/docker/sbom/emissary-3.10-setuptools
               - usr/lib/emissary
               - usr/bin/apiext
               - usr/bin/busyambassador
@@ -242,7 +273,7 @@ contents:
               - deb
             license: Apache-2.0
             name: emissary-3.10
-            rel: 52
+            rel: 53
             url: https://www.getambassador.io/
             version: 3.10.0
       paths:
