@@ -1,0 +1,75 @@
+Subject: Adapt browserify's glob calls to glob 14
+CVE: CVE-2026-144291
+Origin: DHI-internal (compatibility shim for the glob 14.0.6 pin under collect-js-deps and browserify 14.5.0)
+Base-Tree: tarball https://registry.npmjs.org/browserify/-/browserify-14.5.0.tgz sha256:7ea41e7970b15183acac2efc98fc7b725f557c97ed617c555f798a9da9cb4adb path=package
+Verify: sbom pkg:npm/glob@14.0.6
+Forwarded: no (grist-core does not call browserify or collect-js-deps at runtime; this shim only serves the DHI glob pin)
+Drop-When: never: required while collect-js-deps 0.1.1 pins browserify 14.5.0, whose bin/args.js calls glob with a callback
+
+glob 14 exports no callable default or callback form, so adapt the
+three callback call sites through globSync. Keep relative path patterns,
+absolute paths, and bare patterns separate. Glob normalizes both `.` and
+`..` segments; keep those matches relative so they cannot become module
+names, even when the segment appears after a directory or in a brace.
+Keep the trailing slash on directory-only matches so they are not
+mistaken for module names.
+
+--- a/bin/args.js
++++ b/bin/args.js
+@@ -5,7 +5,55 @@
+ var insertGlobals = require('insert-module-globals');
+ var duplexer = require('duplexer2');
+ var subarg = require('subarg');
+-var glob = require('glob');
++// glob 14 exports no callable default and no callback form. Adapt the
++// callback calls below to globSync so the CLI and collect-js-deps keep working.
++var globModule = require('glob');
++var minimatch = require('module').createRequire(require.resolve('glob'))('minimatch');
++function isRelativePathPattern (pattern) {
++    pattern = minimatch.unescape(pattern);
++    return /(^|\/)\.{1,2}(\/|$)/.test(pattern);
++}
++function globAlternatives (patterns, dotRelative) {
++    // A bare alternative can still match the same directory without a slash.
++    return [false, true].flatMap(function (mark) {
++        var group = patterns.filter(function (pattern) {
++            return pattern.endsWith('/') === mark;
++        });
++        return globModule.globSync(group, { dotRelative: dotRelative, nobrace: true, mark: mark });
++    });
++}
++function globFiles (pattern) {
++    // A brace can introduce an explicit path prefix or an interior dot segment.
++    if (!pattern.includes('{')) {
++        return globModule.globSync(pattern, {
++            dotRelative: !path.isAbsolute(pattern) && isRelativePathPattern(pattern),
++            mark: pattern.endsWith('/')
++        });
++    }
++    var relative = [];
++    var absolute = [];
++    var bare = [];
++    minimatch.braceExpand(pattern, { braceExpandMax: 10000 }).forEach(function (alternative) {
++        if (path.isAbsolute(alternative)) {
++            absolute.push(alternative);
++        } else if (isRelativePathPattern(alternative)) {
++            relative.push(alternative);
++        } else {
++            bare.push(alternative);
++        }
++    });
++    return [
++        ...globAlternatives(relative, true),
++        ...globAlternatives(absolute, false),
++        ...globAlternatives(bare, false)
++    ];
++}
++var glob = function (pattern, cb) {
++    var files;
++    try { files = globFiles(pattern); }
++    catch (err) { return process.nextTick(cb, err); }
++    process.nextTick(cb, null, files);
++};
+ var Readable = require('readable-stream').Readable;
+ var xtend = require('xtend');
+ 

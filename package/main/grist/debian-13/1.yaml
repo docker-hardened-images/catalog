@@ -4,9 +4,9 @@ image: dhi.io/pkg-grist
 variant: runtime
 tags:
   - 1.7.23
-  - 1.7.23-r5
+  - 1.7.23-r6
   - 1.7.23-debian13
-  - 1.7.23-r5-debian13
+  - 1.7.23-r6-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -17,7 +17,7 @@ vars:
   NODEJS_VERSION: 24.23.0-0
   PYTHON_MAJOR_MINOR: "3.13"
   PYTHON_VERSION: 3.13.18-11
-  REL: "5"
+  REL: "6"
   SEMVER_MAJOR_MINOR_VERSION: "1.7"
   SEMVER_MAJOR_VERSION: "1"
   SEMVER_VERSION: 1.7.23
@@ -168,6 +168,111 @@ contents:
             mkdir -p node_modules/stream-json/src/jsonl
             install -m 0644 "${source.dir}/patches/stream-json-jsonl-Parser.js" "$dest"
             test "$(stat -c %a "$dest")" = 644
+        - name: patch-browserify-glob14
+          work-dir: ${source.dir}/grist
+          runs: |
+            set -eux -o pipefail
+
+            patch="${source.dir}/patches/browserify-glob14-args.patch"
+            git apply --check --directory=node_modules/browserify "$patch"
+            git apply --directory=node_modules/browserify "$patch"
+            entry_dir=$(mktemp -d browserify-glob-check.XXXXXX)
+            trap 'rm -rf -- "$entry_dir"' EXIT
+            mkdir "$entry_dir/fixtures" "$entry_dir/other"
+            echo 'console.log(require("./fixtures/file.js").message || "ignored", require("./other/file.js").message || "ignored");' > "$entry_dir/entry.js"
+            echo 'module.exports.message = "included-browserify-fixture";' > "$entry_dir/fixtures/file.js"
+            echo 'module.exports.message = "included-other-fixture";' > "$entry_dir/other/file.js"
+            node node_modules/browserify/bin/cmd.js "$entry_dir/entry.js" --ignore 'nomatch*' > "$entry_dir/control.js"
+            test "$(node "$entry_dir/control.js")" = "included-browserify-fixture included-other-fixture"
+            node node_modules/browserify/bin/cmd.js "$entry_dir/entry.js" --exclude 'nomatch*' > /dev/null
+            node node_modules/browserify/bin/cmd.js "$entry_dir/entry.js" --external 'nomatch*' > /dev/null
+            node node_modules/collect-js-deps/index.js --list "$entry_dir/entry.js" > "$entry_dir/control.list"
+            grep -Fx "$entry_dir/fixtures/file.js" "$entry_dir/control.list"
+            grep -Fx "$entry_dir/other/file.js" "$entry_dir/control.list"
+
+            check_ignore() {
+              local pattern=$1 expected_other=$2 output
+              node node_modules/browserify/bin/cmd.js "$entry_dir/entry.js" --ignore "$pattern" > "$entry_dir/ignored.js"
+              output=$(node "$entry_dir/ignored.js")
+              test "$output" = "ignored $expected_other"
+              node node_modules/collect-js-deps/index.js --list "$entry_dir/entry.js" --ignore "$pattern" > "$entry_dir/ignored.list"
+              grep -Fx "$entry_dir/entry.js" "$entry_dir/ignored.list"
+              if grep -Fx "$entry_dir/fixtures/file.js" "$entry_dir/ignored.list"; then
+                return 1
+              fi
+              if [ "$expected_other" = ignored ]; then
+                if grep -Fx "$entry_dir/other/file.js" "$entry_dir/ignored.list"; then
+                  return 1
+                fi
+              else
+                grep -Fx "$entry_dir/other/file.js" "$entry_dir/ignored.list"
+              fi
+            }
+            check_ignore "./$entry_dir/fixtures/*.js" included-other-fixture
+            check_ignore "{./$entry_dir/fixtures,./$entry_dir/other}/*.js" ignored
+            check_ignore "{./$entry_dir/fixtures,$entry_dir/other}/*.js" included-other-fixture
+            check_ignore "{$entry_dir/fixtures,$PWD/$entry_dir/fixtures}/*.js" included-other-fixture
+            check_ignore "{$PWD/$entry_dir/fixtures,$entry_dir/fixtures}/*.js" included-other-fixture
+            parent_relative="../${PWD##*/}/$entry_dir"
+            check_ignore "$parent_relative/fixtures/*.js" included-other-fixture
+            check_ignore "{$entry_dir/fixtures,$parent_relative/fixtures,./$entry_dir/other}/*.js" ignored
+            check_ignore "..{/,/./}${PWD##*/}/$entry_dir/fixtures/*.js" included-other-fixture
+
+            echo 'console.log(require("path").join("a", "b"), require("./path").message || "ignored");' > "$entry_dir/path-entry.js"
+            echo 'module.exports.message = "included-local-path";' > "$entry_dir/path"
+            env --chdir="$entry_dir" node ../node_modules/browserify/bin/cmd.js path-entry.js > "$entry_dir/path-bundle.js"
+            test "$(node "$entry_dir/path-bundle.js")" = "a/b included-local-path"
+            env --chdir="$entry_dir" node ../node_modules/collect-js-deps/index.js --list path-entry.js > "$entry_dir/path.list"
+            grep -Fx path "$entry_dir/path.list"
+            for pattern in './fixtures/../p?th' 'fixtures/../p?th' 'fixtures/\.\./p?th' \
+              '{fixtures/../p?th,nomatch*}' 'fixtures/{[.][.],missing}/p?th'; do
+              env --chdir="$entry_dir" node ../node_modules/browserify/bin/cmd.js path-entry.js --ignore "$pattern" > "$entry_dir/path-bundle.js"
+              test "$(node "$entry_dir/path-bundle.js")" = "a/b ignored"
+              env --chdir="$entry_dir" node ../node_modules/collect-js-deps/index.js --list path-entry.js --ignore "$pattern" > "$entry_dir/path.list"
+              grep -Fx path-entry.js "$entry_dir/path.list"
+              if grep -Fx path "$entry_dir/path.list"; then
+                exit 1
+              fi
+            done
+
+            mkdir -p "$entry_dir/isarray" "$entry_dir/node_modules/isarray"
+            echo 'console.log(typeof require("isarray"));' > "$entry_dir/isarray-entry.js"
+            echo 'module.exports = Array.isArray;' > "$entry_dir/node_modules/isarray/index.js"
+            for pattern in 'absent*/' 'isarr*/' '{isarr*/,missing}' '{isarr*/,isarr*}'; do
+              env --chdir="$entry_dir" node ../node_modules/browserify/bin/cmd.js isarray-entry.js --ignore "$pattern" > "$entry_dir/isarray-bundle.js"
+              env --chdir="$entry_dir" node ../node_modules/collect-js-deps/index.js --list isarray-entry.js --ignore "$pattern" > "$entry_dir/isarray.list"
+              grep -Fx isarray-entry.js "$entry_dir/isarray.list"
+              if [ "$pattern" = '{isarr*/,isarr*}' ]; then
+                test "$(node "$entry_dir/isarray-bundle.js")" = object
+                if grep -Fx node_modules/isarray/index.js "$entry_dir/isarray.list"; then
+                  exit 1
+                fi
+              else
+                test "$(node "$entry_dir/isarray-bundle.js")" = function
+                grep -Fx node_modules/isarray/index.js "$entry_dir/isarray.list"
+              fi
+            done
+
+            echo 'console.log(typeof require("isarray/index.js"), require("./isarray/index.js").message || "ignored");' > "$entry_dir/isarray-entry.js"
+            echo 'exports.message = "included-local";' > "$entry_dir/isarray/index.js"
+            for pattern in './isarray/*.js' 'isarray/./*.js' 'isarray/[.]/*.js' \
+              '{isarray/./*.js,missing*}' 'isarray/{.,missing}/*.js' '{isarray/./*.js,isarray/*.js}'; do
+              env --chdir="$entry_dir" node ../node_modules/browserify/bin/cmd.js isarray-entry.js --ignore "$pattern" > "$entry_dir/isarray-bundle.js"
+              env --chdir="$entry_dir" node ../node_modules/collect-js-deps/index.js --list isarray-entry.js --ignore "$pattern" > "$entry_dir/isarray.list"
+              grep -Fx isarray-entry.js "$entry_dir/isarray.list"
+              if grep -Fx isarray/index.js "$entry_dir/isarray.list"; then
+                exit 1
+              fi
+              if [ "$pattern" = '{isarray/./*.js,isarray/*.js}' ]; then
+                test "$(node "$entry_dir/isarray-bundle.js")" = "object ignored"
+                if grep -Fx node_modules/isarray/index.js "$entry_dir/isarray.list"; then
+                  exit 1
+                fi
+              else
+                test "$(node "$entry_dir/isarray-bundle.js")" = "function ignored"
+                grep -Fx node_modules/isarray/index.js "$entry_dir/isarray.list"
+              fi
+            done
         - name: sync-bower-dompurify
           work-dir: ${source.dir}/grist
           runs: |
@@ -264,7 +369,7 @@ contents:
               - deb
             license: Apache-2.0
             name: grist
-            rel: 5
+            rel: 6
             url: https://www.getgrist.com/
             version: 1.7.23
       paths:
@@ -294,6 +399,11 @@ contents:
           uid: 0
           gid: 0
           source: package/main/grist/patch/i18next-26-typings.patch
+        - type: file
+          path: ${source.dir}/patches/browserify-glob14-args.patch
+          uid: 0
+          gid: 0
+          source: package/main/grist/patch/browserify-glob14-args.patch
 os-release:
   name: Docker Hardened Images (Debian)
   id: debian
