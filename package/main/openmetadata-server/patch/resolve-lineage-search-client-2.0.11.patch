@@ -1,0 +1,103 @@
+Subject: Resolve the lineage search client when writing to the search index
+Origin: DHI-internal
+Base-Tree: git https://github.com/open-metadata/OpenMetadata.git 68aa5f452882572a4b7f8b66e1be7d90eacd8c02
+Verify: test openmetadata-service/src/test/java/org/openmetadata/service/jdbi3/LineageRepositoryTest.java
+Forwarded: no
+Drop-When: upstream >= 2.0.12 (recheck whether the full suite still captures a null search client)
+
+An earlier class initialization can capture a null search client before the
+lineage tests install their mock. Resolve the client from the same repository
+as the index configuration and reuse it for cache invalidation. The deletion
+test now stubs the fixture's client directly; its assertions remain intact.
+
+--- a/openmetadata-service/src/main/java/org/openmetadata/service/jdbi3/LineageRepository.java
++++ b/openmetadata-service/src/main/java/org/openmetadata/service/jdbi3/LineageRepository.java
+@@ -108,6 +108,7 @@
+ import org.openmetadata.service.rdf.RdfUpdater;
+ import org.openmetadata.service.search.SearchClient;
+ import org.openmetadata.service.search.SearchIndexRetryQueue;
++import org.openmetadata.service.search.SearchRepository;
+ import org.openmetadata.service.search.lineage.LineageDomainFilter;
+ import org.openmetadata.service.security.policyevaluator.SubjectContext;
+ import org.openmetadata.service.util.FullyQualifiedName;
+@@ -118,8 +119,6 @@
+ public class LineageRepository {
+   private final CollectionDAO dao;
+ 
+-  private static final SearchClient searchClient = Entity.getSearchRepository().getSearchClient();
+-
+   public LineageRepository() {
+     this.dao = Entity.getCollectionDAO();
+     Entity.setLineageRepository(this);
+@@ -565,17 +564,19 @@
+   private void addLineageToSearch(
+       EntityReference fromEntity, EntityReference toEntity, LineageDetails lineageDetails) {
+-    IndexMapping destinationIndexMapping =
+-        Entity.getSearchRepository().getIndexMapping(toEntity.getType());
++    SearchRepository searchRepository = Entity.getSearchRepository();
++    SearchClient searchClient = searchRepository.getSearchClient();
++    IndexMapping destinationIndexMapping = searchRepository.getIndexMapping(toEntity.getType());
+     String destinationIndexName =
+-        destinationIndexMapping.getIndexName(Entity.getSearchRepository().getClusterAlias());
++        destinationIndexMapping.getIndexName(searchRepository.getClusterAlias());
+     // For lineage from -> to (not stored) since the doc itself is the toEntity
+     EsLineageData lineageData =
+         buildEntityLineageData(fromEntity, toEntity, lineageDetails).withToEntity(null);
+     Pair<String, String> to = new ImmutablePair<>("_id", toEntity.getId().toString());
+     searchClient.updateLineage(destinationIndexName, to, lineageData);
+-    invalidateLineageCacheForEdge(fromEntity, toEntity);
++    invalidateLineageCacheForEdge(searchClient, fromEntity, toEntity);
+   }
+ 
+-  private void invalidateLineageCacheForEdge(EntityReference from, EntityReference to) {
++  private void invalidateLineageCacheForEdge(
++      SearchClient searchClient, EntityReference from, EntityReference to) {
+     if (from != null) {
+       searchClient.invalidateLineageCache(from.getFullyQualifiedName());
+@@ -1523,15 +1524,17 @@
+   private void deleteLineageFromSearch(
+       EntityReference fromEntity, EntityReference toEntity, LineageDetails lineageDetails) {
+     String uniqueValue = getDocumentUniqueId(fromEntity, toEntity);
+     try {
++      SearchRepository searchRepository = Entity.getSearchRepository();
++      SearchClient searchClient = searchRepository.getSearchClient();
+       searchClient.updateChildren(
+-          List.of(Entity.getSearchRepository().getIndexOrAliasName(GLOBAL_SEARCH_ALIAS)),
++          List.of(searchRepository.getIndexOrAliasName(GLOBAL_SEARCH_ALIAS)),
+           "upstreamLineage.docUniqueId",
+           List.of(uniqueValue),
+           new ImmutablePair<>(
+               REMOVE_LINEAGE_SCRIPT, Collections.singletonMap("docUniqueId", uniqueValue)));
+-      invalidateLineageCacheForEdge(fromEntity, toEntity);
++      invalidateLineageCacheForEdge(searchClient, fromEntity, toEntity);
+     } catch (Exception e) {
+       SearchIndexRetryQueue.enqueue(
+           toEntity.getId() != null ? toEntity.getId().toString() : null,
+           toEntity.getFullyQualifiedName(),
+--- a/openmetadata-service/src/test/java/org/openmetadata/service/jdbi3/LineageRepositoryTest.java
++++ b/openmetadata-service/src/test/java/org/openmetadata/service/jdbi3/LineageRepositoryTest.java
+@@ -29,7 +29,6 @@
+ import ch.qos.logback.classic.spi.ILoggingEvent;
+ import ch.qos.logback.core.read.ListAppender;
+ import java.io.StringReader;
+-import java.lang.reflect.Field;
+ import java.lang.reflect.Method;
+ import java.util.*;
+ import java.util.concurrent.atomic.AtomicBoolean;
+@@ -180,15 +179,9 @@
+     assertTrue(indexed.get(), "A completed delete must not later erase the replacement");
+   }
+ 
+-  private static SearchClient lineageSearchClient() throws Exception {
+-    final Field clientField = LineageRepository.class.getDeclaredField("searchClient");
+-    clientField.setAccessible(true);
+-    return (SearchClient) clientField.get(null);
+-  }
+-
+   private static void simulateSearchRemoval(
+       final AtomicBoolean indexed, final List<Runnable> backgroundTasks) throws Exception {
+-    final SearchClient client = lineageSearchClient();
++    final SearchClient client = searchRepository.getSearchClient();
+     doAnswer(
+             call -> {
+               backgroundTasks.add(() -> indexed.set(false));
