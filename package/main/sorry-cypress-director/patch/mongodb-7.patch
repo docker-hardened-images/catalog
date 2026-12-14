@@ -1,0 +1,337 @@
+Subject: sorry-cypress-director: move mongodb 7 driver migration into a patch
+Origin: DHI-internal (mongodb 7.8.0 driver API migration of the sorry-cypress v2.6.0 source)
+Description: Apply the mongodb 3.6 to 7.8.0 driver API migration to the upstream source as an exact-match patch.
+CVE: CVE-2026-126837
+Base-Tree: git https://github.com/sorry-cypress/sorry-cypress.git 37c3bf62937ebd26814acdf7b287134f7b5d4dcd
+Forwarded: no (the upstream source still targets the mongodb 3.6 driver API)
+Drop-When: never: upstream v2.6.0 still targets the mongodb 3.6 driver API, so this stays until the source is rebuilt on driver 7
+Verify: sbom pkg:npm/mongodb@7.8.0
+
+The mongodb 3.6 driver that upstream declares is affected by CVE-2026-126837 through SRV record validation, and the first patched driver is 7.8.0. Moving to 7.8.0 needs API changes in the mongo and director workspaces: connection options, the default export, the auth user field, insertedId in place of ops, FindCursor, and the bundled types. Each replacement must match exactly once, so the build fails when upstream moves the code.
+
+Driver 7 also stops treating a single mongodb:// seed as a direct connection. initMongoNoIndexes sets directConnection for that URI shape only (one host, no replicaSet, directConnection or loadBalanced option), which keeps the connection the 3.6 driver made by default. Explicit options, mongodb+srv:// and multi-host URIs are left to the driver. Option names are read after percent-decoding, so an encoded spelling such as direct%43onnection=false counts as explicit. Only the authority can contain userinfo. Escape literal @ in query values before passing the URI to driver 7, whose parser can otherwise mistake it for a userinfo delimiter. The build checks the packaged initializer with a credential-free, two-seed URI and checks the single-seed default against a loopback seed that advertises an unreachable member.
+
+Driver 7 rejects useNewUrlParser and useUnifiedTopology in the URI. Strip both legacy boolean values, case-insensitively, since the director always enabled those behaviors. Leave unrelated URI options as written. Driver 3.6 enabled TLS when MONGODB_TLS=true or certificate-file options were supplied, even with consistently false URI aliases. Preserve that precedence; otherwise, leave TLS selection to the URI aliases and the driver defaults. Invalid or contradictory aliases still reach the driver and fail validation. The build checks the packaged initializer against the driver's parser and pings a loopback seed with the obsolete flags present.
+
+Driver 7 also rejects poolSize and minSize and rejects repeated tls or ssl keys even when they agree. Translate each legacy pool option unless its modern counterpart is present, and collapse matching repeats of each TLS alias without hiding invalid or conflicting values. The initializer check verifies the driver's parsed pool sizes and TLS setting.
+
+Driver 7 also rejects sslCA and keepAlive. Translate sslCA to tlsCAFile unless the modern name is already present, and remove redundant keepAlive=true because driver 7 always enables TCP keepalive. The packaged initializer pings through TLS using the legacy CA option and checks the keepalive cleanup against the real driver parser.
+
+For split client credentials, load sslCert and sslKey separately as driver 7's cert and key buffers; its tlsCertificateKeyFile expects a combined PEM. Translate sslPass to the driver's passphrase alias without changing its value. The TLS fixture requires and verifies the client certificate, and the split key is encrypted so a successful ping also proves the passphrase works.
+
+diff --git a/packages/director/src/execution/mongo/projects/project.model.ts b/packages/director/src/execution/mongo/projects/project.model.ts
+index b44de82..04469d5 100644
+--- a/packages/director/src/execution/mongo/projects/project.model.ts
++++ b/packages/director/src/execution/mongo/projects/project.model.ts
+@@ -10,8 +10,8 @@ export const getProjectById = (id: string) =>
+ 
+ export const createProject = async (project: Project) => {
+   try {
+-    await Collection.project().insertOne(project);
+-    return project;
++    const result = await Collection.project().insertOne(project);
++    return { ...project, _id: result.insertedId };
+   } catch (error) {
+     if (error.code) {
+       throw new AppError(PROJECT_CREATE_FAILED);
+diff --git a/packages/director/src/execution/mongo/runCompletion/runCompletion.ts b/packages/director/src/execution/mongo/runCompletion/runCompletion.ts
+index be219d2..166ef7d 100644
+--- a/packages/director/src/execution/mongo/runCompletion/runCompletion.ts
++++ b/packages/director/src/execution/mongo/runCompletion/runCompletion.ts
+@@ -56,7 +56,7 @@ export const checkRunTimeouts = async () => {
+   getLogger().debug('[run-timeout] Checking run timeouts...');
+   const runTimeouts = await runTimeoutModel.getUncheckedRunTimeouts();
+ 
+-  runTimeouts.forEach(async (timeoutTask) => {
++  for await (const timeoutTask of runTimeouts) {
+     try {
+       getLogger().debug(
+         timeoutTask,
+@@ -73,5 +73,5 @@ export const checkRunTimeouts = async () => {
+         `[run-timeout] Error checking run timeout`
+       );
+     }
+-  });
++  }
+ };
+diff --git a/packages/director/src/execution/mongo/runs/run.model.ts b/packages/director/src/execution/mongo/runs/run.model.ts
+index 5e23f54..907970d 100644
+--- a/packages/director/src/execution/mongo/runs/run.model.ts
++++ b/packages/director/src/execution/mongo/runs/run.model.ts
+@@ -21,10 +21,9 @@ export const getRunById = (id: string) =>
+ 
+ export const createRun = async (run: Run): Promise<Run> => {
+   try {
+-    const result = await Collection.run().insertOne(
+-      getSanitizedMongoObject(omit(run, 'meta.platform.osCpus'))
+-    );
+-    return result.ops[0];
++    const doc = getSanitizedMongoObject(omit(run, 'meta.platform.osCpus'));
++    const result = await Collection.run().insertOne(doc);
++    return { ...doc, _id: result.insertedId } as Run;
+   } catch (error) {
+     if (error.code && error.code === 11000) {
+       throw new AppError(RUN_EXISTS);
+diff --git a/packages/mongo/package.json b/packages/mongo/package.json
+index 89eaa61..f40ddb4 100644
+--- a/packages/mongo/package.json
++++ b/packages/mongo/package.json
+@@ -20,7 +20,6 @@
+     "test": "jest --passWithNoTests"
+   },
+   "devDependencies": {
+-    "@types/mongodb": "^3.6.16",
+     "esbuild": "^0.11.14",
+     "esbuild-node-externals": "^1.2.0",
+     "jest": "^27.4.7"
+@@ -28,6 +27,6 @@
+   "dependencies": {
+     "@sorry-cypress/common": "1.0.0",
+     "date-fns": "^2.21.3",
+-    "mongodb": "^3.6.10"
++    "mongodb": "^7.8.0"
+   }
+ }
+diff --git a/packages/mongo/src/db.ts b/packages/mongo/src/db.ts
+--- a/packages/mongo/src/db.ts
++++ b/packages/mongo/src/db.ts
+@@ -1,5 +1,12 @@
+ import type { Instance, Project, Run, RunTimeout } from '@sorry-cypress/common';
+-import mongodb, { MongoClient, MongoClientOptions, ObjectId } from 'mongodb';
++import { promises as fs } from 'fs';
++import {
++  AuthMechanism,
++  Db,
++  MongoClient,
++  MongoClientOptions,
++  ObjectId,
++} from 'mongodb';
+ import {
+   MONGODB_AUTH_MECHANISM,
+   MONGODB_DATABASE,
+@@ -10,7 +17,7 @@ import {
+ } from './config';
+ import { CollectionName } from './types';
+ 
+-let db: mongodb.Db;
++let db: Db;
+ let client: MongoClient;
+ 
+ export const initMongo = async () => {
+@@ -25,14 +32,136 @@ export const initMongo = async () => {
+   }
+ };
+ 
++const normalizeMongoConnection = (
++  uri: string, forceTls: boolean
++): { uri: string; certFile?: string; keyFile?: string } => {
++  const queryStart = uri.indexOf('?');
++  const fragmentStart = uri.indexOf('#');
++  const queryEnd = fragmentStart === -1 ? uri.length : fragmentStart;
++  if (queryStart === -1 || queryStart >= queryEnd) {
++    return { uri };
++  }
++
++  const parts = uri.slice(queryStart + 1, queryEnd).split('&').map((raw) => {
++    const [entry] = Array.from(new URLSearchParams(`?${raw}`));
++    const name = entry?.[0].toLowerCase();
++    const decodedValue = entry?.[1];
++    return { raw, name, decodedValue, value: decodedValue?.toLowerCase(), isTls: name === 'tls' || name === 'ssl' };
++  });
++  const modernOptions = new Map([
++    ['poolsize', 'maxPoolSize'],
++    ['minsize', 'minPoolSize'],
++    ['sslca', 'tlsCAFile'],
++    ['sslpass', 'tlsCertificateKeyFilePassword'],
++  ]);
++  const names = new Set(parts.map(({ name }) => name));
++  const legacyFiles = new Map<string, string>();
++  const compatibleParts = parts.flatMap((part) => {
++    if (part.name === 'sslcert' || part.name === 'sslkey') {
++      // An explicit combined PEM takes precedence over the old split paths.
++      if (names.has('tlscertificatekeyfile')) return [];
++      if (!part.decodedValue || legacyFiles.has(part.name)) {
++        throw new Error(`MongoDB URI option ${part.name} requires exactly one file path`);
++      }
++      legacyFiles.set(part.name, part.decodedValue);
++      return [];
++    }
++    const option = part.name && modernOptions.get(part.name);
++    if (!option) return [part];
++    const name = option.toLowerCase();
++    return names.has(name) ? [] : [{ ...part, name, raw: part.raw.replace(/^[^=]+/, option) }];
++  });
++  // Driver 3.6 let the environment or certificate-file options enable TLS over URI false.
++  // Override only when every alias agrees on false (or is absent); leave errors to the driver.
++  const legacyTlsOptions = ['tlscafile', 'tlscertificatekeyfile', 'tlscertificatekeyfilepassword'];
++  const hasLegacyTlsOptions = legacyFiles.size > 0 || compatibleParts.some(({ name, value }) =>
++    name && value && legacyTlsOptions.includes(name)
++  );
++  const overrideTls = (forceTls || hasLegacyTlsOptions) &&
++    compatibleParts.every(({ isTls, value }) => !isTls || value === 'false');
++  const seenTls = new Set<string>();
++  const options = compatibleParts.flatMap(({ raw, name, value, isTls }) => {
++    if (name === 'keepalive' && value === 'true') {
++      return [];
++    }
++    if (value !== 'true' && value !== 'false') {
++      return [raw];
++    }
++    if (name === 'usenewurlparser' || name === 'useunifiedtopology' || (isTls && overrideTls)) {
++      return [];
++    }
++    if (!isTls) return [raw];
++    const alias = `${name}=${value}`;
++    if (seenTls.has(alias)) return [];
++    seenTls.add(alias);
++    return [alias];
++  });
++  if (overrideTls && !forceTls) {
++    options.push('tls=true');
++  }
++
++  // Driver 7 can mistake a literal '@' in a query value for the end of userinfo.
++  const escapedOptions = options.map((raw) => {
++    const equals = raw.indexOf('=');
++    return equals === -1
++      ? raw
++      : raw.slice(0, equals + 1) + raw.slice(equals + 1).replace(/@/g, '%40');
++  });
++  const query = escapedOptions.length ? `?${escapedOptions.join('&')}` : '';
++  return {
++    uri: uri.slice(0, queryStart) + query + uri.slice(queryEnd),
++    certFile: legacyFiles.get('sslcert'),
++    keyFile: legacyFiles.get('sslkey'),
++  };
++};
++
++export const normalizeLegacyMongoUri = (uri: string, forceTls = false): string =>
++  normalizeMongoConnection(uri, forceTls).uri;
++
++// Driver 3.6 treated a single mongodb:// seed as a direct connection unless the URI named a replica set. Driver 7
++// runs discovery instead and follows the member addresses the server advertises, which can be unreachable from here
++// even when the seed answers. Keep the 3.6 default for that URI shape only; explicit topology options, SRV and
++// multi-host URIs are left to the driver.
++const TOPOLOGY_OPTIONS_IN_URI = ['replicaset', 'directconnection', 'loadbalanced'];
++
++// Option names are read the way the driver reads them (URLSearchParams decodes percent-encoding), so an encoded
++// spelling such as direct%43onnection=false counts as explicit.
++export const singleSeedNeedsDirectConnection = (uri: string): boolean => {
++  const prefix = 'mongodb://';
++  if (!uri.startsWith(prefix)) {
++    return false;
++  }
++  // Userinfo can only appear in the authority, never in the database path or query.
++  const afterScheme = uri.slice(prefix.length);
++  const authority = afterScheme.split(/[/?#]/, 1)[0];
++  const hostList = authority.slice(authority.indexOf('@') + 1);
++  if (hostList === '' || hostList.includes(',')) {
++    return false;
++  }
++  const queryStart = afterScheme.indexOf('?');
++  const query = queryStart === -1 ? '' : afterScheme.slice(queryStart + 1);
++  const optionNames = Array.from(new URLSearchParams(query).keys());
++  return !optionNames.some((name) =>
++    TOPOLOGY_OPTIONS_IN_URI.includes(name.toLowerCase())
++  );
++};
++
+ export const initMongoNoIndexes = async () => {
+   if (client && db) {
+     return;
+   }
+-  const options: MongoClientOptions = {
+-    useNewUrlParser: true,
+-    useUnifiedTopology: true,
+-  };
++  const forceTls = MONGODB_TLS === 'true';
++  const { uri, certFile, keyFile } = normalizeMongoConnection(MONGODB_URI, forceTls);
++  const options: MongoClientOptions = {};
++  if (forceTls) {
++    options.tls = true;
++  }
++  if (certFile) options.cert = await fs.readFile(certFile);
++  if (keyFile) options.key = await fs.readFile(keyFile);
++
++  if (singleSeedNeedsDirectConnection(uri)) {
++    options.directConnection = true;
++  }
+ 
+   if (MONGODB_AUTH_MECHANISM != undefined) {
+     if (!MONGODB_USER) {
+@@ -45,14 +174,11 @@ export const initMongoNoIndexes = async () => {
+         'MONGODB_PASSWORD is required when MONGODB_AUTH_MECHANISM is set'
+       );
+     }
+-    options.authMechanism = MONGODB_AUTH_MECHANISM;
+-    options.auth = { user: MONGODB_USER, password: MONGODB_PASSWORD };
++    options.authMechanism = MONGODB_AUTH_MECHANISM as AuthMechanism;
++    options.auth = { username: MONGODB_USER, password: MONGODB_PASSWORD };
+   }
+ 
+-  client = await MongoClient.connect(MONGODB_URI, {
+-    ...options,
+-    tls: MONGODB_TLS === 'true',
+-  });
++  client = await MongoClient.connect(uri, options);
+   db = client.db(MONGODB_DATABASE);
+   console.log('🥬 Created MongoDB client');
+ };
+@@ -65,7 +191,7 @@ export const Collection = {
+   runTimeout: getCollection<RunTimeout>('runTimeouts'),
+ };
+ export { ObjectId };
+-function getCollection<T>(name: CollectionName) {
++function getCollection<T extends { [key: string]: any }>(name: CollectionName) {
+   return () => db.collection<T>(name);
+ }
+ 
+diff --git a/packages/mongo/src/runTimeout.ts b/packages/mongo/src/runTimeout.ts
+index 614ad75..0f993d6 100644
+--- a/packages/mongo/src/runTimeout.ts
++++ b/packages/mongo/src/runTimeout.ts
+@@ -1,5 +1,5 @@
+ import { RunTimeout } from '@sorry-cypress/common';
+-import { Cursor, ObjectID, WithId } from 'mongodb';
++import { FindCursor, ObjectId, WithId } from 'mongodb';
+ import { Collection } from './db';
+ 
+ interface CreateRunTimeoutParams {
+@@ -17,10 +17,10 @@ export const getUncheckedRunTimeouts = async () => {
+       $lt: new Date(),
+     },
+     checkedOn: null,
+-  }) as Cursor<WithId<RunTimeout>>;
++  }) as FindCursor<WithId<RunTimeout>>;
+ };
+ 
+-export const setRunTimeoutChecked = async (_id: ObjectID) => {
++export const setRunTimeoutChecked = async (_id: ObjectId) => {
+   Collection.runTimeout().updateOne(
+     { _id, checkedOn: null },
+     {
+diff --git a/packages/mongo/tsconfig.json b/packages/mongo/tsconfig.json
+index e8b9050..db223be 100644
+--- a/packages/mongo/tsconfig.json
++++ b/packages/mongo/tsconfig.json
+@@ -1,8 +1,17 @@
+ {
+   "extends": "../../tsconfig.json",
+-  "include": ["./src/**/*"],
+-  "exclude": ["node_modules", "dist"],
++  "include": [
++    "./src/**/*"
++  ],
++  "exclude": [
++    "node_modules",
++    "dist"
++  ],
+   "compilerOptions": {
+-    "outDir": "dist"
++    "outDir": "dist",
++    "types": [
++      "jest",
++      "node"
++    ]
+   }
+ }

@@ -1,0 +1,205 @@
+Subject: sorry-cypress-director: serialize run timeout sweeps and await the checked write
+Origin: DHI-internal (review fix for overlapping run timeout sweeps)
+Description: Skip a run timeout sweep while the previous sweep is still running, and await the write that marks each timeout checked.
+Base-Tree: git https://github.com/sorry-cypress/sorry-cypress.git 37c3bf62937ebd26814acdf7b287134f7b5d4dcd
+Forwarded: no (not yet proposed upstream)
+Drop-When: never: upstream v2.6.0 runs the sweep on a fixed 10 second interval with no in-flight guard, so this stays until an upstream release adds one
+Verify: test packages/director/src/execution/mongo/runCompletion/__tests__/checkRunTimeouts.test.ts
+
+This patch applies after patch/mongodb-7.patch. The sweep runs every 10 seconds, and a slow completion check can outlast that interval. Without a guard, a second sweep re-reads timeouts that the first sweep has not marked checked yet, and notifies them again. The guard makes checkRunTimeouts return early while a sweep is in flight, and the checked write is returned so the flag is persisted before the sweep finishes.
+
+diff --git a/packages/director/src/execution/mongo/runCompletion/__tests__/checkRunTimeouts.test.ts b/packages/director/src/execution/mongo/runCompletion/__tests__/checkRunTimeouts.test.ts
+new file mode 100644
+index 0000000..85e2d04
+--- /dev/null
++++ b/packages/director/src/execution/mongo/runCompletion/__tests__/checkRunTimeouts.test.ts
+@@ -0,0 +1,143 @@
++import { emitRunTimedout } from '@sorry-cypress/director/lib/hooks/events';
++import { Collection } from '@sorry-cypress/mongo';
++import { setInterval } from 'timers';
++import {
++  getNonCompletedGroups,
++  maybeSetRunCompleted,
++} from '../../runs/run.controller';
++import {
++  getRunById,
++  setRunCompletedWithTimeout,
++} from '../../runs/run.model';
++import { initRunCompletion } from '../init';
++
++jest.mock('@sorry-cypress/logger', () => ({
++  getLogger: () => ({
++    debug: jest.fn(),
++    error: jest.fn(),
++    log: jest.fn(),
++    warn: jest.fn(),
++  }),
++}));
++jest.mock('@sorry-cypress/director/lib/hooks/events', () => ({
++  emitRunTimedout: jest.fn(),
++}));
++jest.mock('timers', () => ({
++  ...jest.requireActual('timers'),
++  setInterval: jest.fn(),
++}));
++jest.mock('../../runs/run.controller', () => ({
++  getNonCompletedGroups: jest.fn(),
++  maybeSetRunCompleted: jest.fn(),
++}));
++jest.mock('../../runs/run.model', () => ({
++  getRunById: jest.fn(),
++  setRunCompletedWithTimeout: jest.fn(),
++}));
++
++type Timeout = {
++  _id: string;
++  runId: string;
++  timeoutSeconds: number;
++  checkedOn: Date | null;
++};
++
++const flushPromises = () => new Promise((resolve) => setImmediate(resolve));
++
++let timeouts: Timeout[];
++// Writes issued through the real setRunTimeoutChecked, held until the test releases them.
++let pendingWrites: Array<() => void>;
++let runTimeoutCollection: {
++  find: jest.Mock;
++  updateOne: jest.Mock;
++};
++let scheduledTick: () => Promise<void>;
++
++// Resolve every held write and let the sweep run until it settles.
++const drainUntilSettled = async (sweep: Promise<unknown>) => {
++  let settled = false;
++  sweep.then(() => {
++    settled = true;
++  });
++  while (!settled) {
++    pendingWrites.splice(0).forEach((release) => release());
++    await flushPromises();
++  }
++};
++
++beforeEach(() => {
++  jest.clearAllMocks();
++
++  timeouts = [
++    { _id: 'timeout-a', runId: 'run-a', timeoutSeconds: 60, checkedOn: null },
++    { _id: 'timeout-b', runId: 'run-b', timeoutSeconds: 60, checkedOn: null },
++  ];
++  pendingWrites = [];
++
++  // Only the collection write is stubbed. setRunTimeoutChecked and getUncheckedRunTimeouts run as shipped.
++  runTimeoutCollection = {
++    find: jest.fn(() => timeouts.filter((t) => t.checkedOn === null)),
++    updateOne: jest.fn(
++      (filter: { _id: string }) =>
++        new Promise<{ modifiedCount: number }>((resolve) => {
++          pendingWrites.push(() => {
++            timeouts.find((t) => t._id === filter._id)!.checkedOn = new Date();
++            resolve({ modifiedCount: 1 });
++          });
++        })
++    ),
++  };
++  (Collection as any).runTimeout = () => runTimeoutCollection;
++
++  (getRunById as jest.Mock).mockImplementation(async (runId: string) => ({
++    runId,
++    createdAt: new Date(),
++  }));
++  (getNonCompletedGroups as jest.Mock).mockReturnValue(['group-1']);
++  (maybeSetRunCompleted as jest.Mock).mockResolvedValue(false);
++  (setRunCompletedWithTimeout as jest.Mock).mockResolvedValue(undefined);
++
++  initRunCompletion();
++  expect(setInterval).toHaveBeenCalledTimes(1);
++  expect((setInterval as jest.Mock).mock.calls[0][1]).toBe(10000);
++  scheduledTick = (setInterval as jest.Mock).mock.calls[0][0];
++});
++
++it('keeps a sweep in flight while its checked write is pending and notifies each timeout once', async () => {
++  const firstTick = scheduledTick();
++  await flushPromises();
++
++  // The first timeout's checked write is still pending, so the sweep has not moved on.
++  expect(runTimeoutCollection.updateOne).toHaveBeenCalledTimes(1);
++
++  // The next 10 second tick arrives while the first sweep is still in flight.
++  await scheduledTick();
++  expect(runTimeoutCollection.find).toHaveBeenCalledTimes(1);
++  expect(runTimeoutCollection.updateOne).toHaveBeenCalledTimes(1);
++
++  await drainUntilSettled(firstTick);
++
++  // A later tick finds nothing left to check.
++  await scheduledTick();
++
++  expect(runTimeoutCollection.find).toHaveBeenCalledTimes(2);
++  expect(emitRunTimedout).toHaveBeenCalledTimes(2);
++  expect(emitRunTimedout).toHaveBeenCalledWith({
++    runId: 'run-a',
++    groupId: 'group-1',
++  });
++  expect(emitRunTimedout).toHaveBeenCalledWith({
++    runId: 'run-b',
++    groupId: 'group-1',
++  });
++  expect(runTimeoutCollection.updateOne).toHaveBeenCalledTimes(2);
++  expect(timeouts.every((t) => t.checkedOn !== null)).toBe(true);
++});
++
++it('starts a new sweep once the previous one has finished', async () => {
++  await drainUntilSettled(scheduledTick());
++  await drainUntilSettled(scheduledTick());
++
++  expect(runTimeoutCollection.find).toHaveBeenCalledTimes(2);
++  expect(emitRunTimedout).toHaveBeenCalledTimes(2);
++});
+diff --git a/packages/director/src/execution/mongo/runCompletion/runCompletion.ts b/packages/director/src/execution/mongo/runCompletion/runCompletion.ts
+index 166ef7d..9e6f860 100644
+--- a/packages/director/src/execution/mongo/runCompletion/runCompletion.ts
++++ b/packages/director/src/execution/mongo/runCompletion/runCompletion.ts
+@@ -52,7 +52,7 @@ export const checkRunCompletionOnTimeout = async (
+   );
+ };
+ 
+-export const checkRunTimeouts = async () => {
++const sweepRunTimeouts = async () => {
+   getLogger().debug('[run-timeout] Checking run timeouts...');
+   const runTimeouts = await runTimeoutModel.getUncheckedRunTimeouts();
+ 
+@@ -75,3 +75,19 @@ export const checkRunTimeouts = async () => {
+     }
+   }
+ };
++
++// The interval fires every 10 seconds, and a sweep over many timeouts can outlast that.
++// A second sweep would re-read timeouts the first has not marked checked yet, so while one
++// sweep is in flight the next tick returns without starting another.
++let runTimeoutSweep: Promise<void> | undefined;
++
++export const checkRunTimeouts = async () => {
++  if (runTimeoutSweep) {
++    getLogger().debug('[run-timeout] Previous sweep still running, skipping tick');
++    return;
++  }
++  runTimeoutSweep = sweepRunTimeouts().finally(() => {
++    runTimeoutSweep = undefined;
++  });
++  return runTimeoutSweep;
++};
+diff --git a/packages/mongo/src/runTimeout.ts b/packages/mongo/src/runTimeout.ts
+index 0f993d6..1f26238 100644
+--- a/packages/mongo/src/runTimeout.ts
++++ b/packages/mongo/src/runTimeout.ts
+@@ -21,7 +21,7 @@ export const getUncheckedRunTimeouts = async () => {
+ };
+ 
+ export const setRunTimeoutChecked = async (_id: ObjectId) => {
+-  Collection.runTimeout().updateOne(
++  return Collection.runTimeout().updateOne(
+     { _id, checkedOn: null },
+     {
+       $set: { checkedOn: new Date() },
