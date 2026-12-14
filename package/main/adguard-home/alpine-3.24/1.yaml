@@ -4,7 +4,7 @@ image: dhi.io/pkg-adguard-home
 variant: runtime
 tags:
   - 1.0.2-alpine3.24
-  - 1.0.2-r2-alpine3.24
+  - 1.0.2-r3-alpine3.24
 platforms:
   - linux/amd64
   - linux/arm64
@@ -18,7 +18,7 @@ vars:
   NODEJS_VERSION: 24.24.0-r0
   NPM_VERSION: 11.21.3-r3
   PACKAGE_NAME: adguard-home-1
-  REL: "2"
+  REL: "3"
   SEMVER_MAJOR_MINOR_VERSION: "1.0"
   SEMVER_MAJOR_VERSION: "1"
   SEMVER_VERSION: 1.0.2
@@ -183,7 +183,8 @@ contents:
         - name: update go dependencies
           uses: go/bump@v3
           with:
-            deps: []
+            deps:
+              - golang.org/x/net@v0.64.0
             download: true
         - uses: go/hermetic@v1
         - name: test
@@ -360,6 +361,22 @@ contents:
 
             printf '%s\n' "${SOURCE_DATE_EPOCH}" | grep -qxE '[0-9]+'
             date=$(date -ud "@${SOURCE_DATE_EPOCH}" +%Y-%m-%d)
+            git -C "$src" show HEAD:go.mod > /tmp/go.mod.upstream
+            git -C "$src" show HEAD:go.sum > /tmp/go.sum.upstream
+            ship_go_source=false
+            if ! cmp -s /tmp/go.mod.upstream "$src/go.mod" || ! cmp -s /tmp/go.sum.upstream "$src/go.sum"; then
+              ship_go_source=true
+            fi
+            go mod edit -json /tmp/go.mod.upstream | jq -r '.Require[]? | "\(.Path) \(.Version)"' | LC_ALL=C sort > /tmp/gomod-before.txt
+            go mod edit -json "$src/go.mod" | jq -r '.Require[]? | "\(.Path) \(.Version)"' | LC_ALL=C sort > /tmp/gomod-after.txt
+            LC_ALL=C join -a 1 -a 2 -e '-' -o '0,1.2,2.2' /tmp/gomod-before.txt /tmp/gomod-after.txt \
+              | awk '$2 != $3 { printf "  - %s %s -> %s\n", $1, $2 == "-" ? "(not required)" : $2, $3 == "-" ? "(not required)" : $3 }' \
+                > /tmp/gomod-changes.txt
+            paste -d' ' /tmp/npm-before.txt /tmp/npm-after.txt | awk '{ printf "  - %s %s -> %s\n", $1, $2, $4 }' > /tmp/npm-changes.txt
+            expected_headings=2
+            if [ -s /tmp/gomod-changes.txt ]; then
+              expected_headings=3
+            fi
             {
               printf '# Modifications\n\n'
               printf 'This build of AdGuard Home was modified by Docker Hardened Images on %s.\n\n' "$date"
@@ -370,9 +387,17 @@ contents:
               printf '  and `--update` exits with an error instead of replacing the binary.\n'
               printf -- '- `client_v2/package-lock.json` resolves these npm packages to newer versions inside\n'
               printf '  the ranges `client_v2/package.json` already allows:\n'
-              paste -d' ' /tmp/npm-before.txt /tmp/npm-after.txt | awk '{ printf "  - %s %s -> %s\n", $1, $2, $4 }'
-              printf '\nCorresponding Source: the upstream tag above, the patch next to this file, and the\n'
-              printf 'build definition (including the npm version changes and the build steps) at\n'
+              cat /tmp/npm-changes.txt
+              if [ -s /tmp/gomod-changes.txt ]; then
+                printf -- '- `go.mod` changes these Go module requirements:\n'
+                cat /tmp/gomod-changes.txt
+              fi
+              printf '\nCorresponding Source: start from the upstream commit above and apply the patch next to this file.\n'
+              if "$ship_go_source"; then
+                printf 'Replace the upstream `go.mod` and `go.sum` with `source/go.mod` and `source/go.sum`\n'
+                printf 'next to this notice. These are the exact files used for this package release.\n'
+              fi
+              printf 'For the npm version changes and build steps, see the build definition at\n'
               printf 'https://github.com/docker-hardened-images/definitions-external/tree/main/package/main/adguard-home.\n'
             } > /tmp/MODIFICATIONS.md
 
@@ -384,6 +409,10 @@ contents:
               install -m 0644 "$notices" "$lic/THIRD_PARTY_NOTICES.txt"
               install -m 0644 /tmp/MODIFICATIONS.md "$lic/MODIFICATIONS.md"
               install -m 0644 ${source.dir}/patch/0001-packaging-disable-self-update.patch "$lic/patches/0001-packaging-disable-self-update.patch"
+              if "$ship_go_source"; then
+                install -d "$lic/source"
+                install -m 0644 "$src/go.mod" "$src/go.sum" "$lic/source/"
+              fi
               install -m 0644 "$src/README.md" "$doc/README.md"
               install -m 0644 "$src/CHANGELOG.md" "$doc/CHANGELOG.md"
             done
@@ -392,8 +421,9 @@ contents:
             grep -qF 'Copyright (c) 2017 sudodoki' "$notices"
             grep -qF 'Copyright 2015 The Rubik Project Authors' "$notices"
             grep -qF 'SIL OPEN FONT LICENSE Version 1.1' "$notices"
-            test "$(grep -c '^- ' /tmp/MODIFICATIONS.md)" -eq 2
-            test "$(grep -c '^  - ' /tmp/MODIFICATIONS.md)" -eq "$(wc -l < /tmp/npm-bumped.txt)"
+            test "$(grep -c '^- ' /tmp/MODIFICATIONS.md)" -eq "$expected_headings"
+            grep '^  - ' /tmp/MODIFICATIONS.md > /tmp/notice-changes.txt
+            cat /tmp/npm-changes.txt /tmp/gomod-changes.txt | diff - /tmp/notice-changes.txt
         - uses: dhi/build-pkg:0
           with:
             apk:
@@ -417,7 +447,7 @@ contents:
               - opt/docker/sbom/adguard-home-frontend
             license: GPL-3.0-only
             name: adguard-home-1
-            rel: 2
+            rel: 3
             subpackages:
               - apk:
                   depends:
