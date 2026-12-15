@@ -4,7 +4,7 @@ image: dhi.io/pkg-runc-static
 variant: runtime
 tags:
   - 1.5.3-alpine3.24
-  - 1.5.3-r7-alpine3.24
+  - 1.5.3-r8-alpine3.24
 platforms:
   - linux/amd64
   - linux/arm64
@@ -13,8 +13,10 @@ vars:
   COMMIT_SHA: 46365c62967c76a765a5e347f48f0c7b3b571fe9
   GOLANG_VERSION: 1.26.12-r2
   LIBPATHRS_VERSION: 0.2.7
+  LIBSECCOMP_UPSTREAM_VERSION: 2.6.2
+  LIBSECCOMP_VERSION: 2.6.2-r0
   PACKAGE_NAME: runc-static-1.5
-  REL: "7"
+  REL: "8"
   RUNC_FEATURE_TAGS: seccomp,urfave_cli_no_docs,libpathrs
   RUST_VERSION: 1.96.1-r0
   SEMVER_MAJOR_MINOR_VERSION: "1.5"
@@ -43,8 +45,8 @@ contents:
           - file
           - gcc
           - musl-dev
-          - libseccomp-dev
-          - libseccomp-static
+          - libseccomp-dev=2.6.2-r0
+          - libseccomp-static=2.6.2-r0
           - golang-1.26=1.26.12-r2
           - golang-1.26-oci-config=1.26.12-r2
           - cargo=1.96.1-r0
@@ -73,8 +75,8 @@ contents:
               name: libpathrs
               version: 0.2.7
               packages:
-                - name: libpathrs
-                  purl: pkg:cargo/libpathrs@0.2.7
+                - name: pathrs
+                  purl: pkg:cargo/pathrs@0.2.7
                   license: MPL-2.0 OR LGPL-3.0-or-later
             uid: 0
             gid: 0
@@ -188,22 +190,63 @@ contents:
           runs: |
             set -eux -o pipefail
 
-            GODEBUG="" "${target.dir}/usr/bin/runc" --version > /tmp/runc-libpathrs.txt
-            grep -qF "libpathrs: 0.2.7" /tmp/runc-libpathrs.txt
+            for binary in runc runc-dev; do
+              GODEBUG="" "${target.dir}/usr/bin/$binary" --version > /tmp/runc-libpathrs.txt
+              grep -Fx "libpathrs: 0.2.7" /tmp/runc-libpathrs.txt
+            done
+        - name: verify libseccomp linked
+          runs: |
+            set -eux -o pipefail
+
+            for binary in runc runc-dev; do
+              GODEBUG="" "${target.dir}/usr/bin/$binary" --version > /tmp/runc-libseccomp.txt
+              grep -Fx "libseccomp: 2.6.2" /tmp/runc-libseccomp.txt
+            done
+        - name: record statically linked libseccomp
+          uses: spdx@v1
+          with:
+            license: LGPL-2.1-or-later
+            name: libseccomp
+            purl: pkg:apk/alpine/libseccomp@2.6.2-r0?os_name=alpine&os_version=3.24
+            version: 2.6.2-r0
+        - name: stage libseccomp sbom
+          runs: |
+            set -eux -o pipefail
+
+            sbom=/opt/docker/sbom/libseccomp/.spdx.libseccomp.json
+            jq '(.packages[].externalRefs[] | select(.referenceType == "purl") | .referenceLocator) |= gsub("\\\\u0026"; "&")' \
+              "$sbom" > /tmp/libseccomp.spdx.json
+            install -m 0644 /tmp/libseccomp.spdx.json "$sbom"
+
+            for dest in sbom sbom-dev; do
+              install -D -m 0644 "$sbom" \
+                "${target.dir}/opt/docker/$dest/libseccomp/.spdx.libseccomp.json"
+            done
+        - name: stage libpathrs sbom
+          runs: |
+            set -eux -o pipefail
+
+            for dest in sbom sbom-dev; do
+              install -D -m 0644 /opt/docker/sbom/libpathrs/.spdx.libpathrs.json \
+                "${target.dir}/opt/docker/$dest/libpathrs/.spdx.libpathrs.json"
+            done
         - uses: dhi/build-pkg:0
           with:
             description: Statically linked OCI container runtime for host installation by Kubernetes distributions
             files:
               - usr/bin/runc
+              - opt/docker/sbom
             license: Apache-2.0
             name: runc-static-1.5
             provides: runc-static=$pkg_full_version
-            rel: 7
+            rel: 8
             replaces: runc-static
             subpackages:
               - files:
                   - path: usr/bin/runc
                     source: usr/bin/runc-dev
+                  - path: opt/docker/sbom
+                    source: opt/docker/sbom-dev
                 name: runc-static-1.5-dev
             url: https://github.com/opencontainers/runc
             version: 1.5.3

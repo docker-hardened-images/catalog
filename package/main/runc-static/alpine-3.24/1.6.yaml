@@ -1,0 +1,259 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-runc-static
+variant: runtime
+tags:
+  - 1.6.0-alpine3.24
+  - 1.6.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  CARGO_VERSION: 1.96.1-r0
+  COMMIT_SHA: 8445dfbfd07c1253fbe1264277655037e62bb1d6
+  GOLANG_VERSION: 1.26.12-r2
+  LIBPATHRS_VERSION: 0.2.7
+  LIBSECCOMP_UPSTREAM_VERSION: 2.6.2
+  LIBSECCOMP_VERSION: 2.6.2-r0
+  PACKAGE_NAME: runc-static-1.6
+  REL: "0"
+  RUNC_FEATURE_TAGS: seccomp,urfave_cli_no_template,godbus_no_tcp,libpathrs
+  RUST_VERSION: 1.96.1-r0
+  SEMVER_MAJOR_MINOR_VERSION: "1.6"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.6.0
+  VERSION: 1.6.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: runc-static-1.6
+      work-dir: /go/src/github.com/opencontainers/runc
+      contents:
+        packages:
+          - busybox
+          - coreutils
+          - bash
+          - ca-certificates-bundle
+          - file
+          - gcc
+          - musl-dev
+          - libseccomp-dev=2.6.2-r0
+          - libseccomp-static=2.6.2-r0
+          - golang-1.26=1.26.12-r2
+          - golang-1.26-oci-config=1.26.12-r2
+          - cargo=1.96.1-r0
+          - rust=1.96.1-r0
+          - gnupg
+          - tar
+          - xz
+          - zstd
+        files:
+          - url: git+https://github.com/opencontainers/runc.git#v1.6.0
+            checksum: 8445dfbfd07c1253fbe1264277655037e62bb1d6
+            path: /go/src/github.com/opencontainers/runc
+            spdx:
+              name: runc
+              version: 1.6.0
+              packages:
+                - name: runc
+                  purl: pkg:golang/github.com/opencontainers/runc@1.6.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://github.com/cyphar/libpathrs/releases/download/v0.2.7/libpathrs-0.2.7.tar.xz
+            checksum: https://github.com/cyphar/libpathrs/releases/download/v0.2.7/libpathrs.sha256sum
+            path: ${source.dir}/libpathrs-0.2.7.tar.xz
+            spdx:
+              name: libpathrs
+              version: 0.2.7
+              packages:
+                - name: pathrs
+                  purl: pkg:cargo/pathrs@0.2.7
+                  license: MPL-2.0 OR LGPL-3.0-or-later
+            uid: 0
+            gid: 0
+          - url: https://github.com/cyphar/libpathrs/releases/download/v0.2.7/libpathrs-0.2.7.tar.xz.asc
+            path: ${source.dir}/libpathrs-0.2.7.tar.xz.asc
+            uid: 0
+            gid: 0
+          - url: https://github.com/cyphar/libpathrs/releases/download/v0.2.7/libpathrs.vendor.tar.zst
+            checksum: https://github.com/cyphar/libpathrs/releases/download/v0.2.7/libpathrs.sha256sum
+            path: ${source.dir}/libpathrs.vendor.tar.zst
+            uid: 0
+            gid: 0
+          - url: https://github.com/cyphar/libpathrs/releases/download/v0.2.7/libpathrs.vendor.tar.zst.asc
+            path: ${source.dir}/libpathrs.vendor.tar.zst.asc
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies (1.6 only)
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            pin-only: true
+        - uses: go/hermetic@v1
+        - name: verify libpathrs
+          uses: gpg/verify@v1
+          with:
+            file: ${source.dir}/libpathrs-0.2.7.tar.xz
+            keys: ${source.dir}/key/C9C370B246B09F6DBCFC744C34401015D1D2D386.asc
+            signature: ${source.dir}/libpathrs-0.2.7.tar.xz.asc
+        - name: verify libpathrs vendored sources
+          uses: gpg/verify@v1
+          with:
+            file: ${source.dir}/libpathrs.vendor.tar.zst
+            keys: ${source.dir}/key/C9C370B246B09F6DBCFC744C34401015D1D2D386.asc
+            signature: ${source.dir}/libpathrs.vendor.tar.zst.asc
+        - name: extract libpathrs
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p "${source.dir}/libpathrs"
+            tar -xJf "${source.dir}/libpathrs-0.2.7.tar.xz" -C "${source.dir}/libpathrs" --strip-components=1
+            zstd -dc "${source.dir}/libpathrs.vendor.tar.zst" | tar -x -C "${source.dir}/libpathrs"
+        - name: build libpathrs
+          work-dir: ${source.dir}/libpathrs
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p .cargo
+            cat > .cargo/config.toml << 'EOF'
+            [source.crates-io]
+            replace-with = "vendored-sources"
+
+            [source.vendored-sources]
+            directory = "vendor"
+            EOF
+
+            cargo rustc --features=capi --release --frozen --crate-type=staticlib -- -C panic=abort
+
+            ./install.sh --enable-static --disable-dynamic
+        - name: test (1.6 libcontainer)
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=1 go test -count=1 -timeout=10m -tags "seccomp,libpathrs" \
+              -skip TestValidateSysctlWithBindHostNetNS \
+              $(go list ./... | grep -v -E '/libcontainer/(nsenter|integration)$|/tests/')
+        - name: build runc
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            extra-args: -buildmode=pie
+            fips: false
+            ldflags:
+              - -linkmode=external
+              - -extldflags=-static-pie
+              - -X main.gitCommit=8445dfbfd07c1253fbe1264277655037e62bb1d6
+            output: ${target.dir}/usr/bin/runc
+            packages: .
+            tags: seccomp,urfave_cli_no_template,godbus_no_tcp,libpathrs,netgo,osusergo
+        - name: build runc dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            extra-args: -buildmode=pie
+            fips: false
+            ldflags:
+              - -linkmode=external
+              - -extldflags=-static-pie
+              - -X main.gitCommit=8445dfbfd07c1253fbe1264277655037e62bb1d6
+            output: ${target.dir}/usr/bin/runc-dev
+            packages: .
+            strip: false
+            tags: seccomp,urfave_cli_no_template,godbus_no_tcp,libpathrs,netgo,osusergo
+        - name: verify binary
+          runs: |
+            set -eux -o pipefail
+
+            file "${target.dir}/usr/bin/runc" > /tmp/runc-file.txt
+            grep -qE "statically linked|static-pie linked" /tmp/runc-file.txt
+            GODEBUG="" "${target.dir}/usr/bin/runc" --version > /tmp/runc-version.txt
+            grep -qF "runc version 1.6.0" /tmp/runc-version.txt
+            grep -qF "seccomp" /tmp/runc-version.txt
+        - name: verify libpathrs linked
+          runs: |
+            set -eux -o pipefail
+
+            for binary in runc runc-dev; do
+              GODEBUG="" "${target.dir}/usr/bin/$binary" --version > /tmp/runc-libpathrs.txt
+              grep -Fx "libpathrs: 0.2.7" /tmp/runc-libpathrs.txt
+            done
+        - name: verify libseccomp linked
+          runs: |
+            set -eux -o pipefail
+
+            for binary in runc runc-dev; do
+              GODEBUG="" "${target.dir}/usr/bin/$binary" --version > /tmp/runc-libseccomp.txt
+              grep -Fx "libseccomp: 2.6.2" /tmp/runc-libseccomp.txt
+            done
+        - name: record statically linked libseccomp
+          uses: spdx@v1
+          with:
+            license: LGPL-2.1-or-later
+            name: libseccomp
+            purl: pkg:apk/alpine/libseccomp@2.6.2-r0?os_name=alpine&os_version=3.24
+            version: 2.6.2-r0
+        - name: stage libseccomp sbom
+          runs: |
+            set -eux -o pipefail
+
+            sbom=/opt/docker/sbom/libseccomp/.spdx.libseccomp.json
+            jq '(.packages[].externalRefs[] | select(.referenceType == "purl") | .referenceLocator) |= gsub("\\\\u0026"; "&")' \
+              "$sbom" > /tmp/libseccomp.spdx.json
+            install -m 0644 /tmp/libseccomp.spdx.json "$sbom"
+
+            for dest in sbom sbom-dev; do
+              install -D -m 0644 "$sbom" \
+                "${target.dir}/opt/docker/$dest/libseccomp/.spdx.libseccomp.json"
+            done
+        - name: stage libpathrs sbom
+          runs: |
+            set -eux -o pipefail
+
+            for dest in sbom sbom-dev; do
+              install -D -m 0644 /opt/docker/sbom/libpathrs/.spdx.libpathrs.json \
+                "${target.dir}/opt/docker/$dest/libpathrs/.spdx.libpathrs.json"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            description: Statically linked OCI container runtime for host installation by Kubernetes distributions
+            files:
+              - usr/bin/runc
+              - opt/docker/sbom
+            license: Apache-2.0
+            name: runc-static-1.6
+            provides: runc-static=$pkg_full_version
+            rel: 0
+            replaces: runc-static
+            subpackages:
+              - files:
+                  - path: usr/bin/runc
+                    source: usr/bin/runc-dev
+                  - path: opt/docker/sbom
+                    source: opt/docker/sbom-dev
+                name: runc-static-1.6-dev
+            url: https://github.com/opencontainers/runc
+            version: 1.6.0
+      paths:
+        - type: directory
+          path: ${source.dir}/key
+          uid: 0
+          gid: 0
+          source: package/main/runc-static/alpine-3.24/key
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/

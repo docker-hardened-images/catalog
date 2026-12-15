@@ -4,7 +4,7 @@ image: dhi.io/pkg-runc-static
 variant: runtime
 tags:
   - 1.4.4-alpine3.24
-  - 1.4.4-r4-alpine3.24
+  - 1.4.4-r5-alpine3.24
 platforms:
   - linux/amd64
   - linux/arm64
@@ -12,8 +12,10 @@ vars:
   CARGO_VERSION: 1.96.1-r0
   COMMIT_SHA: 6d1032fdfb7d3432125806826b50b37ac42b6b23
   GOLANG_VERSION: 1.26.12-r2
+  LIBSECCOMP_UPSTREAM_VERSION: 2.6.2
+  LIBSECCOMP_VERSION: 2.6.2-r0
   PACKAGE_NAME: runc-static-1.4
-  REL: "4"
+  REL: "5"
   RUNC_FEATURE_TAGS: seccomp,urfave_cli_no_docs
   RUST_VERSION: 1.96.1-r0
   SEMVER_MAJOR_MINOR_VERSION: "1.4"
@@ -42,8 +44,8 @@ contents:
           - file
           - gcc
           - musl-dev
-          - libseccomp-dev
-          - libseccomp-static
+          - libseccomp-dev=2.6.2-r0
+          - libseccomp-static=2.6.2-r0
           - golang-1.26=1.26.12-r2
           - golang-1.26-oci-config=1.26.12-r2
           - cargo=1.96.1-r0
@@ -123,20 +125,51 @@ contents:
             GODEBUG="" "${target.dir}/usr/bin/runc" --version > /tmp/runc-version.txt
             grep -qF "runc version 1.4.4" /tmp/runc-version.txt
             grep -qF "seccomp" /tmp/runc-version.txt
+        - name: verify libseccomp linked
+          runs: |
+            set -eux -o pipefail
+
+            for binary in runc runc-dev; do
+              GODEBUG="" "${target.dir}/usr/bin/$binary" --version > /tmp/runc-libseccomp.txt
+              grep -Fx "libseccomp: 2.6.2" /tmp/runc-libseccomp.txt
+            done
+        - name: record statically linked libseccomp
+          uses: spdx@v1
+          with:
+            license: LGPL-2.1-or-later
+            name: libseccomp
+            purl: pkg:apk/alpine/libseccomp@2.6.2-r0?os_name=alpine&os_version=3.24
+            version: 2.6.2-r0
+        - name: stage libseccomp sbom
+          runs: |
+            set -eux -o pipefail
+
+            sbom=/opt/docker/sbom/libseccomp/.spdx.libseccomp.json
+            jq '(.packages[].externalRefs[] | select(.referenceType == "purl") | .referenceLocator) |= gsub("\\\\u0026"; "&")' \
+              "$sbom" > /tmp/libseccomp.spdx.json
+            install -m 0644 /tmp/libseccomp.spdx.json "$sbom"
+
+            for dest in sbom sbom-dev; do
+              install -D -m 0644 "$sbom" \
+                "${target.dir}/opt/docker/$dest/libseccomp/.spdx.libseccomp.json"
+            done
         - uses: dhi/build-pkg:0
           with:
             description: Statically linked OCI container runtime for host installation by Kubernetes distributions
             files:
               - usr/bin/runc
+              - opt/docker/sbom
             license: Apache-2.0
             name: runc-static-1.4
             provides: runc-static=$pkg_full_version
-            rel: 4
+            rel: 5
             replaces: runc-static
             subpackages:
               - files:
                   - path: usr/bin/runc
                     source: usr/bin/runc-dev
+                  - path: opt/docker/sbom
+                    source: opt/docker/sbom-dev
                 name: runc-static-1.4-dev
             url: https://github.com/opencontainers/runc
             version: 1.4.4
