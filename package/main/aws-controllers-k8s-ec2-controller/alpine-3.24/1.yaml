@@ -1,0 +1,214 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-aws-controllers-k8s-ec2-controller
+variant: runtime
+tags:
+  - 1.27.2-alpine3.24
+  - 1.27.2-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2023-02-03"
+vars:
+  COMMIT_SHA: ad0ca6b3a8a41593cc672d8edc3f75bbaf97bff2
+  GOLANG_VERSION: 1.27.5-r2
+  PACKAGE_NAME: aws-controllers-k8s-ec2-controller-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.27"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.27.2
+  VERSION: 1.27.2
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: aws-controllers-k8s-ec2-controller-1
+      work-dir: /go/src/github.com/aws-controllers-k8s/ec2-controller
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - jq
+          - golang-1.27=1.27.5-r2
+          - golang-1.27-oci-config=1.27.5-r2
+        files:
+          - url: git+https://github.com/aws-controllers-k8s/ec2-controller.git#v1.27.2
+            checksum: ad0ca6b3a8a41593cc672d8edc3f75bbaf97bff2
+            path: /go/src/github.com/aws-controllers-k8s/ec2-controller
+            spdx:
+              name: ec2-controller
+              version: 1.27.2
+              packages:
+                - name: ec2-controller
+                  purl: pkg:golang/github.com/aws-controllers-k8s/ec2-controller@1.27.2
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update and download go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            download: true
+            pin-only: true
+        - name: test
+          environment:
+            CGO_ENABLED: "0"
+            GODEBUG: ""
+          runs: |
+            set -eux -o pipefail
+
+            go test -count=1 ./...
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/aws-controllers-k8s/ec2-controller/pkg/version.GitVersion=1.27.2
+              - -X github.com/aws-controllers-k8s/ec2-controller/pkg/version.GitCommit=ad0ca6b3a8a41593cc672d8edc3f75bbaf97bff2
+              - -X github.com/aws-controllers-k8s/ec2-controller/pkg/version.BuildDate=$(date -ud @${SOURCE_DATE_EPOCH} +'%Y-%m-%dT%H:%M')
+            output: ${target.dir}/usr/bin/ack-ec2-controller
+            packages: ./cmd/controller
+        - name: verify build info
+          environment:
+            FIPS_BUILD: "false"
+          runs: |
+            set -eux -o pipefail
+
+            bin=${target.dir}/usr/bin/ack-ec2-controller
+            test -x "$bin"
+            go version -m "$bin" > /tmp/buildinfo.txt
+            grep -qxF "$bin: $(go env GOVERSION)" /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tpath\tgithub.com/aws-controllers-k8s/ec2-controller/cmd/controller')" /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tbuild\tCGO_ENABLED=0')" /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tbuild\t-trimpath=true')" /tmp/buildinfo.txt
+            grep -aqF "1.27.2" "$bin"
+            grep -aqF "ad0ca6b3a8a41593cc672d8edc3f75bbaf97bff2" "$bin"
+            snapshot=$(cat "$(go env GOROOT)/lib/fips140/v1.0.0.txt")
+            test -n "$snapshot"
+            if [ "$FIPS_BUILD" = "true" ]; then
+              grep -qxF "$snapshot" "$(go env GOROOT)/lib/fips140/certified.txt"
+              grep -qxF "$(printf '\tbuild\tGOFIPS140=%s' "$snapshot")" /tmp/buildinfo.txt
+              grep -qE "^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)" /tmp/buildinfo.txt
+              grep -aqF "crypto/internal/fips140/$snapshot" "$bin"
+            else
+              if grep -qE 'GOFIPS140|fips140=on' /tmp/buildinfo.txt; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+              if grep -aqF "crypto/internal/fips140/$snapshot" "$bin"; then
+                echo "$bin: non-FIPS build embeds the frozen FIPS module" >&2
+                exit 1
+              fi
+            fi
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/aws-controllers-k8s/ec2-controller
+            dest=${target.dir}/usr/share/licenses/aws-controllers-k8s-ec2-controller
+            grep -q 'Apache License' "$src/LICENSE"
+            grep -q 'Version 2.0' "$src/LICENSE"
+            for f in LICENSE NOTICE ATTRIBUTION.md; do
+              test -s "$src/$f"
+              install -D -m 0644 "$src/$f" "$dest/$f"
+            done
+            go version -m "${target.dir}/usr/bin/ack-ec2-controller" > /tmp/buildinfo.txt
+            if grep -qE '^[[:space:]]+=>' /tmp/buildinfo.txt; then
+              echo "replaced modules need their own license mapping" >&2
+              exit 1
+            fi
+            awk '$1 == "dep" { print $2, $3 }' /tmp/buildinfo.txt > /tmp/deps.txt
+            test -s /tmp/deps.txt
+            go list -m -f '{{.Path}} {{.Version}} {{.Dir}}' all > /tmp/modules.txt
+            while read -r mod ver; do
+              dir=$(awk -v m="$mod" -v v="$ver" '$1 == m && $2 == v { print $3 }' /tmp/modules.txt)
+              test -n "$dir"
+              test -d "$dir"
+              find "$dir" -maxdepth 1 -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'notice*' -o -iname 'patents*' \) > /tmp/legal.txt
+              if ! grep -qiE '/(licen[cs]e|copying)[^/]*$' /tmp/legal.txt; then
+                echo "no license file at the root of $mod@$ver" >&2
+                exit 1
+              fi
+              while read -r f; do
+                install -D -m 0644 "$f" "$dest/modules/$mod@$ver/$(basename "$f")"
+              done < /tmp/legal.txt
+            done < /tmp/deps.txt
+            test "$(find "$dest/modules" -type d -name '*@*' | wc -l)" -eq "$(wc -l < /tmp/deps.txt)"
+        - name: module sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: go-module-binary-cataloger
+            prefix: ec2-controller-modules
+            source: ${target.dir}/usr/bin/ack-ec2-controller
+        - name: merge sbom and compare go modules
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/ec2-controller/.spdx.ec2-controller.json
+            test -s /opt/docker/sbom/ec2-controller-modules/.spdx.ec2-controller-modules.json
+            out=${target.dir}/opt/docker/sbom/aws-controllers-k8s-ec2-controller-1
+            install -d "$out"
+            jq -s '.[0] as $a | .[1] as $b | $a | .packages = ((.packages // []) + ($b.packages // []))' \
+              /opt/docker/sbom/ec2-controller/.spdx.ec2-controller.json \
+              /opt/docker/sbom/ec2-controller-modules/.spdx.ec2-controller-modules.json \
+              > "$out/.spdx.aws-controllers-k8s-ec2-controller-1.json"
+            jq -r '.packages[]?.externalRefs[]? | select(.referenceType=="purl") | .referenceLocator' \
+              "$out/.spdx.aws-controllers-k8s-ec2-controller-1.json" | sort -u > /tmp/purls.txt
+            cat /tmp/purls.txt
+            test "$(grep -cxF 'pkg:golang/github.com/aws-controllers-k8s/ec2-controller@1.27.2' /tmp/purls.txt)" -eq 1
+            test "$(grep -cxF 'pkg:golang/github.com/aws-controllers-k8s/ec2-controller@v1.27.2' /tmp/purls.txt)" -eq 1
+            test "$(grep -c '^pkg:golang/github.com/aws-controllers-k8s/ec2-controller@' /tmp/purls.txt)" -eq 2
+            grep -qxF "pkg:golang/stdlib@v$(go env GOVERSION | sed 's/^go//')" /tmp/purls.txt
+            missing=0
+            while read -r mod ver; do
+              lower=$(printf '%s' "$mod" | tr '[:upper:]' '[:lower:]')
+              enc=${ver//+/%2B}
+              if grep -qF "pkg:golang/${lower}@${ver}" /tmp/purls.txt; then
+                continue
+              fi
+              if grep -qF "pkg:golang/${lower}@${enc}" /tmp/purls.txt; then
+                continue
+              fi
+              echo "missing purl for ${mod} ${ver}" >&2
+              missing=1
+            done < /tmp/deps.txt
+            test "$missing" -eq 0
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!aws-controllers-k8s-ec2-controller-1-fips'
+            conflicts: aws-controllers-k8s-ec2-controller-1-fips
+            depends:
+              - ca-certificates-bundle
+            description: AWS Controllers for Kubernetes (ACK) controller for Amazon EC2
+            files:
+              - usr/bin/ack-ec2-controller
+              - usr/share/licenses/aws-controllers-k8s-ec2-controller
+              - opt/docker/sbom/aws-controllers-k8s-ec2-controller-1
+            license: Apache-2.0
+            name: aws-controllers-k8s-ec2-controller-1
+            rel: 0
+            url: https://github.com/aws-controllers-k8s/ec2-controller
+            version: 1.27.2
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
