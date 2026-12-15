@@ -65,11 +65,11 @@ kubectl create secret docker-registry helm-pull-secret \
 
 #### Step 3: Install the Helm chart
 
-To install the chart, use `helm install`. Make sure you use `helm login` to log in before running `helm install`.
+To install the chart, use `helm install`. Make sure you authenticate first with `helm registry login dhi.io`.
 Optionally, you can also use the `--dry-run` flag to test the installation without actually installing anything.
 
 ```console
-helm install my-policy-reporter oci://dhi.io/charts/kyverno-policy-reporter-chart --version <version> \
+helm install my-policy-reporter oci://dhi.io/kyverno-policy-reporter-chart --version <version> \
   --set "imagePullSecrets[0].name=helm-pull-secret"
 ```
 

@@ -57,11 +57,12 @@ kubectl create secret docker-registry helm-pull-secret \
 
 #### Step 3: Install the Helm chart
 
-To install the chart, use `helm install`. Make sure you use `helm login` to log in before running `helm install`.
-Optionally, you can also use the `--dry-run` flag to test the installation without actually installing anything.
+To install the chart, use `helm install`. Make sure you authenticate first with `helm registry login dhi.io`.
+Optionally, pass `--dry-run=client --set disableLookups=true` to preview the rendered manifests without installing
+anything or querying cluster secrets.
 
 ```console
-helm install my-neo4j oci://dhi.io/charts/neo4j-chart --version <version> \
+helm install my-neo4j oci://dhi.io/neo4j-chart --version <version> \
   --set "image.imagePullSecrets[0]=helm-pull-secret"
 ```
 
