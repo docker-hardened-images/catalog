@@ -1,0 +1,214 @@
+Subject: Update setstat test fixtures for pkg/sftp v1.13.13
+Origin: DHI-internal (SFTP test compatibility)
+Description: Use typed attributes in resize unit tests and send one Setstat with size, mode, and times through the SFTP decoder while the upload is still buffered.
+Base-Tree: git https://github.com/seaweedfs/seaweedfs.git de24ffb097c85e6db7facb198439db38c8952b3a
+Verify: cmd `go test ./weed/sftpd -run '^TestSetstat(SizeClearsMd5|SizeMovesMtime|OnBufferingUpload)$'` expect "ok"
+Forwarded: no (not submitted upstream)
+Drop-When: upstream >= 4.59 (once the upstream fixtures pass with pkg/sftp v1.13.13 or later without this patch)
+
+diff --git a/weed/sftpd/sftp_exec_test.go b/weed/sftpd/sftp_exec_test.go
+index 7d8bd08..de1adbf 100644
+--- a/weed/sftpd/sftp_exec_test.go
++++ b/weed/sftpd/sftp_exec_test.go
+@@ -7,7 +7,6 @@ import (
+ 	"crypto/md5"
+ 	"crypto/rand"
+ 	"crypto/sha1"
+-	"encoding/binary"
+ 	"encoding/hex"
+ 	"errors"
+ 	"net"
+@@ -277,10 +276,7 @@ func TestSetstatSizeClearsMd5(t *testing.T) {
+ 	})
+ 	for _, size := range []uint64{1, 2} {
+ 		keep := size == 1
+-		req := sftp.NewRequest("Setstat", "/b/f")
+-		req.Flags = 1 // SSH_FILEXFER_ATTR_SIZE
+-		req.Attrs = binary.BigEndian.AppendUint64(nil, size)
+-		if err := fs.setFileStat("/buckets/b/f", req.AttrFlags(), req.Attributes()); err != nil {
++		if err := fs.setFileStat("/buckets/b/f", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: size}); err != nil {
+ 			t.Fatalf("setstat size %d: %v", size, err)
+ 		}
+ 		got := fake.lastUpdate.Entry.Attributes
+@@ -298,10 +294,7 @@ func TestSetstatSizeMovesMtime(t *testing.T) {
+ 		"/buckets/b":   {Name: "b", IsDirectory: true},
+ 		"/buckets/b/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileSize: 6, Mtime: 1}},
+ 	})
+-	req := sftp.NewRequest("Setstat", "/b/f")
+-	req.Flags = 1 // SSH_FILEXFER_ATTR_SIZE
+-	req.Attrs = binary.BigEndian.AppendUint64(nil, 0)
+-	if err := fs.setFileStat("/buckets/b/f", req.AttrFlags(), req.Attributes()); err != nil {
++	if err := fs.setFileStat("/buckets/b/f", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: 0}); err != nil {
+ 		t.Fatalf("setstat size 0: %v", err)
+ 	}
+ 	if got := fake.lastUpdate.Entry.Attributes.Mtime; got <= 1 {
+diff --git a/weed/sftpd/sftp_filer_test.go b/weed/sftpd/sftp_filer_test.go
+index c4de2c4..9a2295c 100644
+--- a/weed/sftpd/sftp_filer_test.go
++++ b/weed/sftpd/sftp_filer_test.go
+@@ -23,6 +23,7 @@ import (
+ 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+ 	"github.com/seaweedfs/seaweedfs/weed/security"
+ 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
++	"golang.org/x/crypto/ssh"
+ 	"google.golang.org/grpc"
+ 	"google.golang.org/grpc/codes"
+ 	"google.golang.org/grpc/credentials/insecure"
+@@ -325,9 +326,71 @@ func TestUploadFileMode(t *testing.T) {
+ 	}
+ }
+ 
+-// An fsetstat on an upload's handle, as "put -p" sends before closing, finds
+-// no entry yet: it has to wait for the upload and apply then, even when the
+-// upload took the bucket's default retention.
++// sendCombinedSetstat uses a separate in-memory SFTP session because pkg/sftp's
++// public client methods cannot combine size, mode, and times in one request.
++func sendCombinedSetstat(t *testing.T, fs *SftpServer, name string, mtime uint32) {
++	t.Helper()
++	client, server := net.Pipe()
++	done := make(chan error, 1)
++	go func() { done <- handleSFTP(server, fs) }()
++	defer func() {
++		_ = client.Close()
++		if err := <-done; err != nil {
++			t.Errorf("setstat session: %v", err)
++		}
++	}()
++	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	exchange := func(payload []byte) []byte {
++		t.Helper()
++		frame := binary.BigEndian.AppendUint32(nil, uint32(len(payload)))
++		if _, err := client.Write(append(frame, payload...)); err != nil {
++			t.Fatalf("write SFTP packet: %v", err)
++		}
++		var length uint32
++		if err := binary.Read(client, binary.BigEndian, &length); err != nil {
++			t.Fatalf("read SFTP packet length: %v", err)
++		}
++		if length > 4096 {
++			t.Fatalf("unexpected SFTP packet length: %d", length)
++		}
++		reply := make([]byte, length)
++		if _, err := io.ReadFull(client, reply); err != nil {
++			t.Fatalf("read SFTP packet: %v", err)
++		}
++		return reply
++	}
++	version := exchange([]byte{1, 0, 0, 0, 3}) // SSH_FXP_INIT, version 3
++	if len(version) < 5 || version[0] != 2 || binary.BigEndian.Uint32(version[1:]) != 3 {
++		t.Fatalf("expected SSH_FXP_VERSION 3, got %x", version)
++	}
++	const (
++		requestID        = 1
++		sizeModeAndTimes = 0x01 | 0x04 | 0x08
++	)
++	setstat := ssh.Marshal(struct {
++		ID                 uint32 `sshtype:"9"` // SSH_FXP_SETSTAT
++		Path               string
++		Flags              uint32
++		Size               uint64
++		Mode, Atime, Mtime uint32
++	}{requestID, name, sizeModeAndTimes, 5, 0o100600, mtime, mtime})
++	var status struct {
++		ID            uint32 `sshtype:"101"` // SSH_FXP_STATUS
++		Code          uint32
++		Message, Lang string
++	}
++	if err := ssh.Unmarshal(exchange(setstat), &status); err != nil {
++		t.Fatalf("decode setstat status: %v", err)
++	}
++	if status.ID != requestID || status.Code != 0 {
++		t.Fatalf("setstat status: id=%d code=%d message=%q", status.ID, status.Code, status.Message)
++	}
++}
++
++// A setstat with size, mode, and times must truncate the still-buffered upload
++// and retain its other attributes for close, even with bucket default retention.
+ func TestSetstatOnBufferingUpload(t *testing.T) {
+ 	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+ 		"/buckets/plain": {Name: "plain", IsDirectory: true},
+@@ -335,8 +398,8 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
+ 	var gotMode, gotBody string
+ 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		body, _ := io.ReadAll(r.Body)
+-		gotMode, gotBody = r.URL.Query().Get("mode"), string(body)
+ 		fake.mu.Lock()
++		gotMode, gotBody = r.URL.Query().Get("mode"), string(body)
+ 		entry := lockedEntry(path.Base(r.URL.Path), map[string]string{s3_constants.ExtObjectLockModeKey: s3_constants.RetentionModeCompliance, s3_constants.ExtRetentionUntilDateKey: retainUntil(time.Hour)})
+ 		entry.Attributes = &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(body)), MtimeNs: 123}
+ 		fake.entries[r.URL.Path] = entry
+@@ -347,32 +410,30 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
+ 	_, grpcPort, _ := net.SplitHostPort(fs.filerAddr.ToGrpcAddress())
+ 	fs.filerAddr = pb.ServerAddress(strings.TrimPrefix(ts.URL, "http://") + "." + grpcPort)
+ 
+-	open := sftp.NewRequest("Put", "/plain/new")
+-	open.Flags = 0x1a // write, create, truncate
+-	w, err := fs.newFileWriter(open)
+-	if err != nil {
+-		t.Fatalf("newFileWriter: %v", err)
+-	}
+-	if _, err := w.WriteAt([]byte("hello world"), 0); err != nil {
+-		t.Fatalf("write: %v", err)
+-	}
+ 	const mtime = 1700000000
+-	setstat := sftp.NewRequest("Setstat", "/plain/new")
+-	setstat.Flags = 0x1 | 0x4 | 0x8 // size, permissions, times
+-	setstat.Attrs = binary.BigEndian.AppendUint64(nil, 5)
+-	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, 0100600)
+-	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, mtime)
+-	setstat.Attrs = binary.BigEndian.AppendUint32(setstat.Attrs, mtime)
+-	if err := fs.dispatchCmd(setstat); err != nil {
+-		t.Fatalf("setstat before close: %v", err)
+-	}
+-	if err := w.(io.Closer).Close(); err != nil {
+-		t.Fatalf("close: %v", err)
++	client := newTestClient(t, fs)
++	open := func(name string) *sftp.File {
++		t.Helper()
++		f, err := client.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
++		if err != nil {
++			t.Fatalf("open %s: %v", name, err)
++		}
++		if _, err := f.WriteAt([]byte("hello world"), 0); err != nil {
++			t.Fatalf("write %s: %v", name, err)
++		}
++		sendCombinedSetstat(t, fs, name, mtime)
++		return f
+ 	}
+-	if gotMode != "600" || gotBody != "hello" {
+-		t.Errorf("uploaded mode %q body %q, want 600 and the body cut to 5 bytes", gotMode, gotBody)
++	if err := open("/plain/new").Close(); err != nil {
++		t.Fatalf("close: %v", err)
+ 	}
++	fake.mu.Lock()
++	mode, body := gotMode, gotBody
+ 	got := fake.lastUpdate.GetEntry().GetAttributes()
++	fake.mu.Unlock()
++	if mode != "600" || body != "hello" {
++		t.Errorf("uploaded mode %q body %q, want 600 and the body cut to 5 bytes", mode, body)
++	}
+ 	if got.GetMtime() != mtime || got.GetMtimeNs() != 0 || os.FileMode(got.GetFileMode()).Perm() != 0600 {
+ 		t.Errorf("stored mtime %d.%09d mode %o, want %d.000000000 and 600", got.GetMtime(), got.GetMtimeNs(), got.GetFileMode(), mtime)
+ 	}
+@@ -384,16 +445,10 @@ func TestSetstatOnBufferingUpload(t *testing.T) {
+ 	fake.mu.Lock()
+ 	fake.updateErr = errors.New("update refused")
+ 	fake.mu.Unlock()
+-	open.Filepath, setstat.Filepath = "/plain/other", "/plain/other"
+-	w, err = fs.newFileWriter(open)
+-	if err != nil {
+-		t.Fatalf("newFileWriter: %v", err)
+-	}
+-	if err := fs.dispatchCmd(setstat); err != nil {
+-		t.Fatalf("setstat before close: %v", err)
+-	}
+-	if err := w.(io.Closer).Close(); err == nil {
++	if err := open("/plain/other").Close(); err == nil {
+ 		t.Error("close succeeded although the queued attributes were not stored")
++	} else if !strings.Contains(err.Error(), "update refused") {
++		t.Errorf("close: %v, want the deferred filer error", err)
+ 	}
+ }
+ 
