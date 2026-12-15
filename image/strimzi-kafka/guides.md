@@ -76,7 +76,7 @@ Look for the following lines to confirm a successful start:
 
 ```text
 Transition from STARTING to STARTED
-Kafka version: 4.2.0
+Kafka version: 4.4.0
 Kafka Server started
 Awaiting socket connections on 0.0.0.0:9092
 ```
