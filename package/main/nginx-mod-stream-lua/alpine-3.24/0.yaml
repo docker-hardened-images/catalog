@@ -1,0 +1,164 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-nginx-mod-stream-lua
+variant: runtime
+tags:
+  - 0.0.17-alpine3.24
+  - 0.0.17-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 86cf76e3b62a5dea50813b3a00ff87b628c41aa4
+  DEVEL_KIT_COMMIT_SHA: 91e30eb05085e7f9762f130cbb883a0e753cf74d
+  DEVEL_KIT_VERSION: 0.3.3
+  NGINX_PACKAGE_VERSION: 1.31.2-r1
+  NGINX_VERSION: 1.31.2
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.0"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.0.17
+  VERSION: 0.0.17
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: nginx-mod-stream-lua
+      work-dir: /usr/src/nginx-1.31.2
+      contents:
+        packages:
+          - build-base
+          - luajit-dev
+          - nginx-mod-dev=1.31.2-r1
+        files:
+          - url: git+https://github.com/dvershinin/ngx_devel_kit.git#v0.3.3
+            checksum: 91e30eb05085e7f9762f130cbb883a0e753cf74d
+            path: ${source.dir}/ngx_devel_kit
+            uid: 0
+            gid: 0
+          - url: git+https://github.com/openresty/stream-lua-nginx-module.git#v0.0.17
+            checksum: 86cf76e3b62a5dea50813b3a00ff87b628c41aa4
+            path: ${source.dir}/stream-lua-nginx-module
+            spdx:
+              name: stream-lua-nginx-module
+              version: 0.0.17
+              packages:
+                - name: stream-lua-nginx-module
+                  purl: pkg:github/openresty/stream-lua-nginx-module@0.0.17
+                  license: BSD-2-Clause
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: fix receiveuntil use-after-free
+          uses: patch@v1
+          work-dir: ${source.dir}/stream-lua-nginx-module
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/cve-2026-136412-detach-pattern-on-read-finalize.patch
+              - ${source.dir}/patch/cve-2026-136412-detach-pattern-after-each-read.patch
+        - name: configure and build stream-lua module
+          runs: |
+            set -eux -o pipefail
+
+            export LUAJIT_LIB=/usr/lib
+            export LUAJIT_INC=/usr/include/luajit-2.1
+
+            ./configure \
+              --with-threads \
+              --with-file-aio \
+              --with-compat \
+              --with-http_ssl_module \
+              --with-http_v2_module \
+              --with-http_v3_module \
+              --with-http_realip_module \
+              --with-http_addition_module \
+              --with-http_xslt_module=dynamic \
+              --with-http_image_filter_module=dynamic \
+              --with-http_geoip_module=dynamic \
+              --with-http_sub_module \
+              --with-http_dav_module \
+              --with-http_flv_module \
+              --with-http_mp4_module \
+              --with-http_gunzip_module \
+              --with-http_gzip_static_module \
+              --with-http_auth_request_module \
+              --with-http_random_index_module \
+              --with-http_secure_link_module \
+              --with-http_degradation_module \
+              --with-http_slice_module \
+              --with-http_stub_status_module \
+              --with-http_perl_module=dynamic \
+              --with-mail=dynamic \
+              --with-mail_ssl_module \
+              --with-stream=dynamic \
+              --with-stream_ssl_module \
+              --with-stream_realip_module \
+              --with-stream_geoip_module=dynamic \
+              --with-stream_ssl_preread_module \
+              --add-dynamic-module=${source.dir}/ngx_devel_kit \
+              --add-dynamic-module=${source.dir}/stream-lua-nginx-module
+
+            make modules
+        - name: stage module
+          runs: |
+            set -eux -o pipefail
+
+            install -d "${target.dir}/usr/lib/nginx/modules" "${target.dir}/etc/nginx/modules"
+            install -m 0755 objs/ngx_stream_lua_module.so "${target.dir}/usr/lib/nginx/modules/ngx_stream_lua_module.so"
+            strip --strip-unneeded "${target.dir}/usr/lib/nginx/modules/ngx_stream_lua_module.so"
+
+            printf 'load_module modules/ngx_stream_lua_module.so;\n' > "${target.dir}/etc/nginx/modules/40_stream_lua.conf"
+        - name: stage license
+          runs: |
+            set -eux -o pipefail
+
+            install -D -m 0644 "${source.dir}/stream-lua-nginx-module/LICENSE" "${target.dir}/usr/share/licenses/nginx-mod-stream-lua/LICENSE"
+            grep -q 'Redistribution and use in source and binary forms' "${target.dir}/usr/share/licenses/nginx-mod-stream-lua/LICENSE"
+            grep -q 'THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS' "${target.dir}/usr/share/licenses/nginx-mod-stream-lua/LICENSE"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              release_keys:
+                - "3.24"
+            depends:
+              - musl
+              - luajit
+              - nginx~1.31.2
+              - nginx-mod-stream~1.31.2
+              - nginx-mod-devel-kit
+              - nginx-mod-http-lua
+              - lua-resty-core~0.1.32
+            description: TCP/UDP stream-context Lua module for nginx (openresty stream-lua-nginx-module)
+            files:
+              - usr/share/licenses/nginx-mod-stream-lua/LICENSE
+              - usr/lib/nginx/modules/ngx_stream_lua_module.so
+              - etc/nginx/modules/40_stream_lua.conf
+            formats:
+              - apk
+            license: BSD-2-Clause
+            name: nginx-mod-stream-lua
+            rel: 0
+            url: https://github.com/openresty/stream-lua-nginx-module
+            version: 0.0.17
+      paths:
+        - type: directory
+          path: ${source.dir}/patch
+          uid: 0
+          gid: 0
+          mode: "0600"
+          source: package/main/nginx-mod-stream-lua/patch
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/

@@ -1,0 +1,45 @@
+Subject: Guard the SSL-only branch of ngx_stream_lua_ffi_var_get() behind NGX_STREAM_SSL
+
+Debian's nginx builds its stream modules without stream SSL, so ngx_stream_lua_ssl_ctx_t and r->connection->ssl are not available, and the unguarded SSL branch fails to compile with "request for member 'connection' in something not a structure or union". Wrapping that branch in NGX_STREAM_SSL lets v0.0.16 compile against Debian's nginx 1.26.3.
+
+Origin: backport, https://github.com/openresty/stream-lua-nginx-module/commit/8df9125ad190cdd10475c224339f2028f68165ff
+Base-Tree: git https://github.com/openresty/stream-lua-nginx-module.git 4169f1ba16860e30403372693a85171bebf1994d
+Adaptation: Carries only the src/ngx_stream_lua_variable.c hunks of upstream 8df9125ad1; the other 25 files in that commit are coding-style changes the build does not need.
+Verify: cmd `go test ./package/main/nginx-mod-stream-lua/tests -run '^TestStreamLuaAnswersOverTCPDebian$' -count=1` expect "ok"
+Forwarded: not-needed (fixed upstream in v0.0.17; v0.0.16 is pinned here because Debian's lua-resty-core 0.1.31 requires ngx_stream_lua_version 16)
+Drop-When: upstream >= 0.0.17 (the debian-13 leaf stays on 0.0.16 until Debian's lua-resty-core accepts 0.0.17)
+
+--- a/src/ngx_stream_lua_variable.c	2026-09-09 18:22:03
++++ b/src/ngx_stream_lua_variable.c	2026-09-09 18:22:16
+@@ -33,8 +33,10 @@
+     ngx_str_t                    name;
+ 
+     ngx_stream_session_t          *session;
++#if (NGX_STREAM_SSL)
+     ngx_stream_lua_ctx_t          *ctx;
+     ngx_stream_lua_ssl_ctx_t      *cctx;
++#endif
+     ngx_stream_variable_value_t   *vv;
+ 
+     if (r == NULL) {
+@@ -43,6 +45,7 @@
+     }
+ 
+     session = r->session;
++#if (NGX_STREAM_SSL)
+     if ((r)->connection->fd == (ngx_socket_t) -1) {
+         ctx = ngx_stream_lua_get_module_ctx(r, ngx_stream_lua_module);
+         if (ctx->context & (NGX_STREAM_LUA_CONTEXT_SSL_CERT
+@@ -56,6 +59,12 @@
+             return NGX_ERROR;
+         }
+     }
++#else
++    if ((r)->connection->fd == (ngx_socket_t) -1) {
++        *err = "API disabled in the current context";
++        return NGX_ERROR;
++    }
++#endif
+ 
+     hash = ngx_hash_strlow(lowcase_buf, name_data, name_len);
+ 
