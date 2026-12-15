@@ -1,0 +1,176 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-angie
+variant: runtime
+tags:
+  - 1.12.6
+  - 1.12.6-r0
+  - 1.12.6-debian13
+  - 1.12.6-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 0d9fbdb1df8a25a0e3868a310e247f397b1c2a87
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.12"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.12.6
+  VERSION: 1.12.6
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: angie
+      work-dir: ${source.dir}/angie-src
+      contents:
+        packages:
+          - bash
+          - coreutils
+          - findutils
+          - gcc
+          - grep
+          - gzip
+          - libc-bin
+          - libc6-dev
+          - libcrypt-dev
+          - libpcre2-dev
+          - libssl-dev
+          - make
+          - sed
+          - zlib1g-dev
+        files:
+          - url: git+https://github.com/webserver-llc/angie.git#Angie-1.12.6
+            checksum: 0d9fbdb1df8a25a0e3868a310e247f397b1c2a87
+            path: ${source.dir}/angie-src
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: configure and build
+          runs: |
+            set -eux -o pipefail
+
+            ./configure \
+              --prefix=/etc/angie \
+              --conf-path=/etc/angie/angie.conf \
+              --error-log-path=/var/log/angie/error.log \
+              --http-log-path=/var/log/angie/access.log \
+              --lock-path=/run/angie.lock \
+              --modules-path=/usr/lib/angie/modules \
+              --pid-path=/run/angie/angie.pid \
+              --sbin-path=/usr/sbin/angie \
+              --http-acme-client-path=/var/lib/angie/acme \
+              --http-client-body-temp-path=/var/cache/angie/client_temp \
+              --http-fastcgi-temp-path=/var/cache/angie/fastcgi_temp \
+              --http-proxy-temp-path=/var/cache/angie/proxy_temp \
+              --http-scgi-temp-path=/var/cache/angie/scgi_temp \
+              --http-uwsgi-temp-path=/var/cache/angie/uwsgi_temp \
+              --user=angie \
+              --group=angie \
+              --with-file-aio \
+              --with-http_acme_module \
+              --with-http_addition_module \
+              --with-http_auth_request_module \
+              --with-http_dav_module \
+              --with-http_flv_module \
+              --with-http_gunzip_module \
+              --with-http_gzip_static_module \
+              --with-http_mp4_module \
+              --with-http_random_index_module \
+              --with-http_realip_module \
+              --with-http_secure_link_module \
+              --with-http_slice_module \
+              --with-http_ssl_module \
+              --with-http_stub_status_module \
+              --with-http_sub_module \
+              --with-http_v2_module \
+              --with-http_v3_module \
+              --with-mail \
+              --with-mail_ssl_module \
+              --with-stream \
+              --with-stream_acme_module \
+              --with-stream_mqtt_preread_module \
+              --with-stream_rdp_preread_module \
+              --with-stream_realip_module \
+              --with-stream_ssl_module \
+              --with-stream_ssl_preread_module \
+              --with-threads \
+              --with-cc-opt='-O2 -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security' \
+              --with-ld-opt='-Wl,-z,relro -Wl,-z,now'
+
+            ncpus=$(getconf _NPROCESSORS_ONLN)
+            ncpus=$((ncpus > 6 ? 6 : ncpus))
+
+            make -j"$ncpus"
+        - name: install and assemble the package layout
+          runs: |
+            set -eux -o pipefail
+
+            make install DESTDIR=${target.dir}
+            strip ${target.dir}/usr/sbin/angie
+
+            rm ${target.dir}/etc/angie/*.default
+            rm ${target.dir}/etc/angie/koi-utf ${target.dir}/etc/angie/koi-win ${target.dir}/etc/angie/win-utf
+            rmdir ${target.dir}/run/angie ${target.dir}/run
+
+            install -m644 ${source.dir}/layout/angie.conf ${target.dir}/etc/angie/angie.conf
+            install -Dm644 ${source.dir}/layout/default.conf ${target.dir}/etc/angie/http.d/default.conf
+            install -Dm644 ${source.dir}/layout/example.conf ${target.dir}/etc/angie/stream.d/example.conf
+
+            install -dm755 ${target.dir}/usr/share/angie
+            mv ${target.dir}/etc/angie/html ${target.dir}/usr/share/angie/html
+            install -dm755 ${target.dir}/usr/lib/angie/modules ${target.dir}/var/cache/angie
+            install -dm700 ${target.dir}/var/lib/angie/acme
+            ln -s /usr/lib/angie/modules ${target.dir}/etc/angie/modules
+
+            install -Dm644 objs/angie.8 ${target.dir}/usr/share/man/man8/angie.8
+            install -Dm644 LICENSE ${target.dir}/usr/share/licenses/angie-1/LICENSE
+
+            for d in usr/lib/angie/modules var/cache/angie var/lib/angie/acme var/log/angie; do
+              touch ${target.dir}/$d/.keep
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - libc6
+              - libcrypt1
+              - libpcre2-8-0
+              - libssl3t64
+              - zlib1g
+            description: Efficient, powerful and scalable reverse proxy and web server
+            files:
+              - etc/angie
+              - usr/lib/angie
+              - usr/sbin/angie
+              - usr/share/angie
+              - usr/share/licenses/angie-1
+              - usr/share/man/man8/angie.8
+              - var/cache/angie
+              - var/lib/angie
+              - var/log/angie
+            formats:
+              - deb
+            license: BSD-2-Clause
+            name: angie-1
+            rel: 0
+            url: https://angie.software/
+            version: 1.12.6
+      paths:
+        - type: directory
+          path: ${source.dir}/layout
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/angie/layout
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
