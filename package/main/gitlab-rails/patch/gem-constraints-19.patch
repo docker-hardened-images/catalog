@@ -1,17 +1,28 @@
-Subject: Widen GitLab 19 Gemfile constraints for omniauth and mail security lockfile bumps
-Origin: DHI-internal (GitLab 19 constraint widenings)
+Subject: Widen GitLab 19 gem constraints and drop the devise 4.x password length monkey patch
+Origin: DHI-internal (GitLab 19 constraint widenings and devise 5 initializer removal)
 CVE: CVE-2026-63435
 CVE: CVE-2026-63183
-Description: Relax the GitLab 19 omniauth pin from ~> 2.1.0 to ~> 2.2.0 so bundle lock can resolve omniauth 2.2.0 (CVE-2026-63183), and move the mail pin to 2.9.1 so the mail lockfile floor holds (CVE-2026-63435). Constraint-only Gemfile edits; lockfile bumps run in the package build pipeline.
+CVE: CVE-2026-40295
+Description: Relax the GitLab 19 omniauth pin from ~> 2.1.0 to ~> 2.2.0 so bundle lock can resolve omniauth 2.2.0 (CVE-2026-63183), and move the mail pin to 2.9.1 so the mail lockfile floor holds (CVE-2026-63435). Move the devise pin from ~> 4.9.3 to ~> 5.0 so bundle lock can resolve devise 5.0.4, the only release that fixes CVE-2026-40295 (no 4.9 backport exists per the advisory GHSA-jp94-3292-c3xv). The vendored devise-pbkdf2-encryptable gemspec widens its devise runtime dependency from ~> 4.0 to >= 4.0, < 6 so it resolves against devise 5; devise-two-factor 6.4.1 already allows devise < 6. The patch also deletes config/initializers/devise_dynamic_password_length_validation.rb: that GitLab initializer raises on devise >= 5 ("Devise now supports dynamic length checks, please remove the monkey patch"), because devise 5.0.0 adopted the same runtime minimum/maximum procs for the password length validator (devise changelog, PR #5734). Lockfile bumps run in the package build pipeline.
 Base-Tree: git https://gitlab.com/gitlab-org/gitlab-foss.git 1d622aeef067af01274e9569ac3760c8c15c7e1d
-Adaptation: Constraint-only edits to the GitLab 19.6.2 Gemfile; no Ruby code changes.
-Regenerate: `sed -i -e "s/^gem 'omniauth', '~> 2.1.0',/gem 'omniauth', '~> 2.2.0',/" -e "s/^gem 'mail', '= 2.9.0',/gem 'mail', '= 2.9.1',/" Gemfile`
+Verify: sbom pkg:gem/devise@5.0.4
+Adaptation: Constraint-only edits to the GitLab 19.6.2 Gemfile and vendor gemspec, plus removal of the one initializer described above; no other Ruby code changes. devise 5.0.0 removed deprecated APIs (Devise::TestHelpers, devise_error_messages!, the sign_in :bypass option, SecretKeyFinder); a grep of app/, lib/, config/ and ee/ at v19.6.2 finds no use of them. The initializer's job (dynamic password length from User#password_length) is now done by devise's own validator, so the User model needs no change. GitLab's spec suite is not run in this build.
+Regenerate: `sed -i -e "s/^gem 'omniauth', '~> 2.1.0',/gem 'omniauth', '~> 2.2.0',/" -e "s/^gem 'mail', '= 2.9.0',/gem 'mail', '= 2.9.1',/" -e "s/^gem 'devise', '~> 4.9.3',/gem 'devise', '~> 5.0',/" Gemfile` and `sed -i "s/^  spec.add_runtime_dependency 'devise', '~> 4.0'$/  spec.add_runtime_dependency 'devise', '>= 4.0', '< 6'/" vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec` and `rm -f config/initializers/devise_dynamic_password_length_validation.rb`
 Forwarded: not-needed (security rebuild on published GitLab 19 line)
 Drop-When: never: widenings track the maintained GitLab 19.x line in this package
 
 diff --git a/Gemfile b/Gemfile
 --- a/Gemfile
 +++ b/Gemfile
+@@ -90,7 +90,7 @@
+ gem 'coverband', '6.2.2', require: false, feature_category: :shared # rubocop:todo Gemfile/MissingFeatureCategory -- https://gitlab.com/gitlab-org/gitlab/-/issues/581839
+ 
+ # Authentication libraries
+-gem 'devise', '~> 4.9.3', feature_category: :system_access
++gem 'devise', '~> 5.0', feature_category: :system_access
+ gem 'devise-pbkdf2-encryptable', '~> 0.0.0', path: 'vendor/gems/devise-pbkdf2-encryptable',
+   feature_category: :system_access
+ gem 'bcrypt', '~> 3.1', '>= 3.1.14', feature_category: :system_access
 @@ -100,7 +100,7 @@
  gem 'rexml', '~> 3.4.0', feature_category: :shared # rubocop:todo Gemfile/MissingFeatureCategory -- https://gitlab.com/gitlab-org/gitlab/-/issues/581839
  gem 'ruby-saml', '~> 1.18', feature_category: :system_access
@@ -21,7 +32,7 @@ diff --git a/Gemfile b/Gemfile
  gem 'omniauth-auth0', '~> 3.1', feature_category: :system_access
  # Require the strategy directly to skip the gem's top-level entry file, which emits a
  # load-time deprecation warning about the upcoming rename to omniauth-entra-id.
-@@ -718,7 +718,7 @@
+@@ -729,7 +729,7 @@
  # `config/initializers/mail_starttls_patch.rb` has also been patched to
  # fix STARTTLS handling until https://github.com/mikel/mail/pull/1536 is
  # released.
@@ -30,4 +41,59 @@ diff --git a/Gemfile b/Gemfile
  gem 'mail-smtp_pool', '~> 0.1.0', path: 'gems/mail-smtp_pool', require: false, feature_category: :notifications
  
  gem 'microsoft_graph_mailer', '~> 0.1.0', path: 'vendor/gems/microsoft_graph_mailer',
+diff --git a/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec b/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
+--- a/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
++++ b/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
+@@ -18,7 +18,7 @@
  
+   spec.version = '0.0.0'
+ 
+-  spec.add_runtime_dependency 'devise', '~> 4.0'
++  spec.add_runtime_dependency 'devise', '>= 4.0', '< 6'
+   spec.add_runtime_dependency 'devise-two-factor', '~> 6.4.0'
+ 
+   spec.add_development_dependency 'activemodel', '~> 7.0', '< 8'
+diff --git a/config/initializers/devise_dynamic_password_length_validation.rb b/config/initializers/devise_dynamic_password_length_validation.rb
+deleted file mode 100644
+--- a/config/initializers/devise_dynamic_password_length_validation.rb
++++ /dev/null
+@@ -1,39 +0,0 @@
+-# frozen_string_literal: true
+-
+-# Discard the default Devise length validation from the `User` model.
+-
+-# This needs to be discarded because the length validation provided by Devise does not
+-# support dynamically checking for min and max lengths.
+-
+-# A new length validation has been added to the User model instead, to keep supporting
+-# dynamic password length validations, like:
+-
+-# validates :password, length: { maximum: proc { password_length.max }, minimum: proc { password_length.min } }, allow_blank: true
+-
+-def length_validator_supports_dynamic_length_checks?(validator)
+-  validator.options[:minimum].is_a?(Proc) &&
+-    validator.options[:maximum].is_a?(Proc)
+-end
+-
+-# Get the in-built Devise validator on password length.
+-password_length_validator = User.validators_on(:password).find do |validator|
+-  validator.kind == :length
+-end
+-
+-# This initializer can be removed as soon as https://github.com/plataformatec/devise/pull/5166
+-# is merged into Devise.
+-
+-# TODO: Update Devise. Issue: https://gitlab.com/gitlab-org/gitlab/issues/118450
+-if length_validator_supports_dynamic_length_checks?(password_length_validator)
+-  raise "Devise now supports dynamic length checks, please remove the monkey patch in #{__FILE__}"
+-else
+-  # discard the in-built length validator by always returning true
+-  def password_length_validator.validate(*_)
+-    true
+-  end
+-
+-  # add a custom password length validator with support for dynamic length validation.
+-  User.class_eval do
+-    validates :password, length: { maximum: proc { password_length.max }, minimum: proc { password_length.min } }, allow_blank: true
+-  end
+-end

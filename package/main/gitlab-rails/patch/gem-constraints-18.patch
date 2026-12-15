@@ -6,17 +6,24 @@ CVE: CVE-2025-67202
 CVE: CVE-2026-63435
 CVE: CVE-2026-63183
 CVE: CVE-2026-115472
+CVE: CVE-2026-32700
+CVE: CVE-2026-40295
 Description: Relax Gemfile pins so bundle lock can resolve mail 2.9.1, sidekiq-cron 2.4.0, sys-filesystem 1.5, and icalendar 2.12.x without upstream version guard failures. Also widens omniauth to ~> 2.2.0 (CVE-2026-63183) and doorkeeper-openid_connect to ~> 1.10.0, which allows doorkeeper 5.9.x (CVE-2026-115472); doorkeeper itself already allows ~> 5.8 and is moved by bundle lock. Updates the sidekiq-cron poller patch guard for 2.4.0. icalendar, sidekiq-cron, and mail are the CVE widenings; sys-filesystem 1.5 is a musl constraint.
+  Update the authentication constraints to allow Devise 5 and Devise Two-Factor 6.4. Devise 5 supplies the dynamic password-length validator, so remove GitLab's initializer that raises when it detects native support.
 Base-Tree: git https://gitlab.com/gitlab-org/gitlab-foss.git 9035cc7408a65a79f2395d8ecb9c14c977a718fb
-Adaptation: Constraint-only edits; lockfile bumps run in the package build pipeline.
-Verify: cmd `git apply --check -p1` expect exit 0
+Adaptation: Follow GitLab 19 (https://gitlab.com/gitlab-org/gitlab-foss/-/commit/1d622aeef067af01274e9569ac3760c8c15c7e1d) for the two-argument OTP callback, the existing database read-only handling, and byte-based OTP secret and backup-code lengths. Port the Devise initializer setting from GitLab 19.6.3 (https://gitlab.com/gitlab-org/gitlab-foss/-/blob/63db19389776693ce816494b3ddf14d5ecfb4780/config/initializers/8_devise.rb#L15-19) so the OTP secret remains 32 Base32 characters and both recovery-code generators still produce 16 hex characters. Port the GitLab 19.6.3 combined strategy (https://gitlab.com/gitlab-org/gitlab-foss/-/blob/63db19389776693ce816494b3ddf14d5ecfb4780/lib/gitlab/auth/devise/strategies/combined_two_factor_authenticatable.rb#L14-31) and model persistence changes (https://gitlab.com/gitlab-org/gitlab-foss/-/blob/63db19389776693ce816494b3ddf14d5ecfb4780/app/models/user.rb#L1433-1451) so the model owns the read-only guard and persists consumption once. Backup-code hashing and verification are unchanged. Lockfile updates run in the package build pipeline.
+Verify: sbom pkg:gem/devise@5.0.4
 Forwarded: not-needed (security rebuild on published GitLab 18 line)
 Drop-When: never: widenings track the maintained GitLab 18.x line in this package
 
 diff --git a/Gemfile b/Gemfile
 --- a/Gemfile
 +++ b/Gemfile
-@@ -92,12 +92,12 @@
+@@ -89,15 +89,15 @@
+ # Authentication libraries
+-gem 'devise', '~> 4.9.3', feature_category: :system_access
++gem 'devise', '~> 5.0', feature_category: :system_access
+ gem 'devise-pbkdf2-encryptable', '~> 0.0.0', path: 'vendor/gems/devise-pbkdf2-encryptable',
    feature_category: :system_access
  gem 'bcrypt', '~> 3.1', '>= 3.1.14', feature_category: :system_access
  gem 'doorkeeper', '~> 5.8', '>= 5.8.1', feature_category: :system_access
@@ -31,6 +38,12 @@ diff --git a/Gemfile b/Gemfile
  gem 'omniauth-auth0', '~> 3.1', feature_category: :system_access
  gem 'omniauth-azure-activedirectory-v2', '~> 2.0', feature_category: :system_access
  gem 'omniauth-alicloud', '~> 3.0.0', feature_category: :system_access
+@@ -131,4 +131,4 @@
+ # Two-factor authentication
+-gem 'devise-two-factor', '~> 5.1.0', feature_category: :system_access
++gem 'devise-two-factor', '~> 6.4.0', feature_category: :system_access
+ gem 'rqrcode', '~> 2.2', feature_category: :system_access
+ gem 'webauthn', '~> 3.0', feature_category: :system_access
 @@ -276,7 +276,7 @@
  gem 'unicode-emoji', '~> 4.0', feature_category: :markdown
 
@@ -79,3 +92,158 @@ diff --git a/lib/gitlab/patch/sidekiq_cron_poller.rb b/lib/gitlab/patch/sidekiq_
    raise 'New version of sidekiq-cron detected, please remove or update this patch'
  end
  
+diff --git a/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec b/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
+--- a/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
++++ b/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
+@@ -19,6 +19,6 @@
+   spec.version = '0.0.0'
+ 
+-  spec.add_runtime_dependency 'devise', '~> 4.0'
+-  spec.add_runtime_dependency 'devise-two-factor', '~> 5.1.0'
++  spec.add_runtime_dependency 'devise', '>= 4.0', '< 6'
++  spec.add_runtime_dependency 'devise-two-factor', '~> 6.4'
+ 
+   spec.add_development_dependency 'activemodel', '~> 7.0', '< 8'
+diff --git a/config/initializers/8_devise.rb b/config/initializers/8_devise.rb
+--- a/config/initializers/8_devise.rb
++++ b/config/initializers/8_devise.rb
+@@ -5,6 +5,12 @@
+ # Use this hook to configure devise mailer, warden hooks and so forth. The first
+ # four configuration values can also be set straight in your models.
+ Devise.setup do |config|
++  # devise-two-factor v6 changed otp_backup_code_length to be a byte count
++  # rather than a character count. Set it to 8 bytes so that backup codes
++  # remain 16 hex characters long (SecureRandom.hex(8) == 16 chars), matching
++  # the codes already stored for existing users and the QA expectations.
++  config.otp_backup_code_length = 8
++
+   config.warden do |manager|
+     user_scoped_strategies = manager.default_strategies(scope: :user)
+     user_scoped_strategies.delete :two_factor_backupable
+diff --git a/config/initializers/devise_dynamic_password_length_validation.rb b/config/initializers/devise_dynamic_password_length_validation.rb
+deleted file mode 100644
+--- a/config/initializers/devise_dynamic_password_length_validation.rb
++++ /dev/null
+@@ -1,39 +0,0 @@
+-# frozen_string_literal: true
+-
+-# Discard the default Devise length validation from the `User` model.
+-
+-# This needs to be discarded because the length validation provided by Devise does not
+-# support dynamically checking for min and max lengths.
+-
+-# A new length validation has been added to the User model instead, to keep supporting
+-# dynamic password length validations, like:
+-
+-# validates :password, length: { maximum: proc { password_length.max }, minimum: proc { password_length.min } }, allow_blank: true
+-
+-def length_validator_supports_dynamic_length_checks?(validator)
+-  validator.options[:minimum].is_a?(Proc) &&
+-    validator.options[:maximum].is_a?(Proc)
+-end
+-
+-# Get the in-built Devise validator on password length.
+-password_length_validator = User.validators_on(:password).find do |validator|
+-  validator.kind == :length
+-end
+-
+-# This initializer can be removed as soon as https://github.com/plataformatec/devise/pull/5166
+-# is merged into Devise.
+-
+-# TODO: Update Devise. Issue: https://gitlab.com/gitlab-org/gitlab/issues/118450
+-if length_validator_supports_dynamic_length_checks?(password_length_validator)
+-  raise "Devise now supports dynamic length checks, please remove the monkey patch in #{__FILE__}"
+-else
+-  # discard the in-built length validator by always returning true
+-  def password_length_validator.validate(*_)
+-    true
+-  end
+-
+-  # add a custom password length validator with support for dynamic length validation.
+-  User.class_eval do
+-    validates :password, length: { maximum: proc { password_length.max }, minimum: proc { password_length.min } }, allow_blank: true
+-  end
+-end
+diff --git a/app/models/user.rb b/app/models/user.rb
+--- a/app/models/user.rb
++++ b/app/models/user.rb
+@@ -1367,7 +1367,13 @@
++  # Recovery-code authentication requires a write to consume the code.
++  # Reject it on read-only replicas before modifying the in-memory codes.
+   def invalidate_otp_backup_code!(code)
++    return false if Gitlab::Database.read_only?
++
+     if Gitlab::FIPS.enabled? && pbkdf2?
+-      invalidate_otp_backup_code_pdkdf2!(code)
++      result = invalidate_otp_backup_code_pdkdf2!(code)
++      save!(validate: false) if result
++      result
+     else
+       super(code)
+     end
+   end
+@@ -1520,5 +1526,6 @@
+ 
+   def update_otp_secret!
+-    self.otp_secret = User.generate_otp_secret(OTP_SECRET_LENGTH)
++    # Devise Two-Factor 6 takes a byte count, not the Base32 character count.
++    self.otp_secret = User.generate_otp_secret(OTP_SECRET_LENGTH * 5 / 8)
+     self.otp_secret_expires_at = Time.current + OTP_SECRET_TTL
+   end
+@@ -2985,8 +2992,13 @@
+-  def consume_otp!
+-    if self.consumed_timestep != current_otp_timestep
+-      self.consumed_timestep = current_otp_timestep
+-      return Gitlab::Database.read_only? ? true : save(validate: false)
++  def consume_otp!(otp, timestamp)
++    timestep = timestamp / otp.interval
++
++    if self.consumed_timestep != timestep
++      self.consumed_timestep = timestep
++      return true if Gitlab::Database.read_only?
++
++      save!(validate: false)
++      return true
+     end
+ 
+     false
+   end
+diff --git a/lib/gitlab/auth/devise/strategies/combined_two_factor_authenticatable.rb b/lib/gitlab/auth/devise/strategies/combined_two_factor_authenticatable.rb
+--- a/lib/gitlab/auth/devise/strategies/combined_two_factor_authenticatable.rb
++++ b/lib/gitlab/auth/devise/strategies/combined_two_factor_authenticatable.rb
+@@ -14,18 +14,15 @@
+           def authenticate!
+             resource = mapping.to.find_for_database_authentication(authentication_hash)
+ 
+-            # We check the OTP / backup code, then defer to DatabaseAuthenticatable
++            # We check the OTP / backup code, then defer to DatabaseAuthenticatable.
++            # Since devise-two-factor v6.0.0, both validate_and_consume_otp! and
++            # invalidate_otp_backup_code! persist changes internally via save!, so
++            # no explicit save! is needed here.
+             is_valid = validate(resource) do
+               validate_otp(resource) || resource.invalidate_otp_backup_code!(params[scope]['otp_attempt'])
+             end
+ 
+-            if is_valid
+-              # Devise fails to authenticate invalidated resources, but if we've
+-              # gotten here, the object changed (Since we deleted a recovery code)
+-              resource.save!
+-
+-              super
+-            end
++            super if is_valid
+ 
+             fail(::Devise.paranoid ? :invalid : :not_found_in_database) unless resource # rubocop: disable Style/SignalException
+ 
+diff --git a/vendor/gems/devise-pbkdf2-encryptable/lib/devise/models/two_factor_backupable_pbkdf2.rb b/vendor/gems/devise-pbkdf2-encryptable/lib/devise/models/two_factor_backupable_pbkdf2.rb
+--- a/vendor/gems/devise-pbkdf2-encryptable/lib/devise/models/two_factor_backupable_pbkdf2.rb
++++ b/vendor/gems/devise-pbkdf2-encryptable/lib/devise/models/two_factor_backupable_pbkdf2.rb
+@@ -14,7 +14,7 @@
+         code_length     = self.class.otp_backup_code_length
+ 
+         number_of_codes.times do
+-          codes << SecureRandom.hex(code_length / 2) # Hexstring has length 2*n
++          codes << SecureRandom.hex(code_length)
+         end
+ 
+         hashed_codes = codes.map do |code|
