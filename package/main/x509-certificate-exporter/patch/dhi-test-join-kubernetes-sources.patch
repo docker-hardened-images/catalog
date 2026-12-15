@@ -1,0 +1,123 @@
+Subject: Join Kubernetes test sources before reusing informer names
+Origin: DHI-internal (DHI build harness)
+Base-Tree: git https://github.com/enix/x509-certificate-exporter.git 537f100cf182c82e74b934c4c2d2e862ac6814c9
+Verify: test pkg/source/k8s/k8s_test.go::TestConfigMapsWatchHandlesDelete
+Forwarded: no
+Drop-When: never: remove when upstream waits for test sources to release their informer names
+
+The watch tests reuse informer names. Canceling a context does not wait
+for Source.Run to return and release its name, so the next source can
+fail to start before emitting any events. Join each source in test
+cleanup and report unexpected errors from Run.
+
+diff --git a/pkg/source/k8s/k8s_test.go b/pkg/source/k8s/k8s_test.go
+--- a/pkg/source/k8s/k8s_test.go
++++ b/pkg/source/k8s/k8s_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"crypto/x509"
+ 	"crypto/x509/pkix"
+ 	encpem "encoding/pem"
++	"errors"
+ 	"io"
+ 	"log/slog"
+ 	"math/big"
+@@ -76,6 +77,22 @@ func waitFor(t *testing.T, cond func() bool, msg string) {
+ 	t.Fatalf("timeout waiting for: %s", msg)
+ }
+ 
++// Stop and join the source so it releases its informer name before another
++// test can reuse it.
++func runTestSource(t *testing.T, src *Source, sink cert.Sink) context.Context {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	done := make(chan error, 1)
++	go func() { done <- src.Run(ctx, sink) }()
++	t.Cleanup(func() {
++		cancel()
++		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
++			t.Errorf("run source: %v", err)
++		}
++	})
++	return ctx
++}
++
+ func TestSecretsWatchEmits(t *testing.T) {
+ 	pemData := makeCertPEM(t)
+ 	sec := &corev1.Secret{
+@@ -92,9 +109,7 @@ func TestSecretsWatchEmits(t *testing.T) {
+ 		ExposedSecretLabels: []string{"app"},
+ 	}, nopLogger())
+ 	sink := &fakeSink{}
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer cancel()
+-	go func() { _ = src.Run(ctx, sink) }()
++	runTestSource(t, src, sink)
+ 
+ 	waitFor(t, func() bool {
+ 		sink.mu.Lock()
+@@ -131,9 +146,7 @@ func TestSecretsWatchHandlesDelete(t *testing.T) {
+ 		}},
+ 	}, nopLogger())
+ 	sink := &fakeSink{}
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer cancel()
+-	go func() { _ = src.Run(ctx, sink) }()
++	ctx := runTestSource(t, src, sink)
+ 	waitFor(t, func() bool {
+ 		sink.mu.Lock()
+ 		defer sink.mu.Unlock()
+@@ -171,9 +184,7 @@ func TestSecretRotationReplacesUpsert(t *testing.T) {
+ 		}},
+ 	}, nopLogger())
+ 	sink := &fakeSink{}
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer cancel()
+-	go func() { _ = src.Run(ctx, sink) }()
++	ctx := runTestSource(t, src, sink)
+ 
+ 	waitFor(t, func() bool {
+ 		sink.mu.Lock()
+@@ -241,9 +252,7 @@ func TestSecretAndConfigMapSameNameDisambiguated(t *testing.T) {
+ 		ConfigMapRules: []SecretTypeRule{{KeyRe: regexp.MustCompile(`\.crt$`), Parser: pem.New()}},
+ 	}, nopLogger())
+ 	sink := &fakeSink{}
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer cancel()
+-	go func() { _ = src.Run(ctx, sink) }()
++	runTestSource(t, src, sink)
+ 
+ 	waitFor(t, func() bool {
+ 		sink.mu.Lock()
+@@ -277,9 +286,7 @@ func TestConfigMapsWatchEmits(t *testing.T) {
+ 		ConfigMapRules: []SecretTypeRule{{KeyRe: regexp.MustCompile(`\.crt$`), Parser: pem.New()}},
+ 	}, nopLogger())
+ 	sink := &fakeSink{}
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer cancel()
+-	go func() { _ = src.Run(ctx, sink) }()
++	runTestSource(t, src, sink)
+ 	waitFor(t, func() bool {
+ 		sink.mu.Lock()
+ 		defer sink.mu.Unlock()
+@@ -314,9 +321,7 @@ func TestSecretFilterExclude(t *testing.T) {
+ 		SecretFilter: SecretFilter{ExcludeNames: []string{"bad"}},
+ 	}, nopLogger())
+ 	sink := &fakeSink{}
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer cancel()
+-	go func() { _ = src.Run(ctx, sink) }()
++	runTestSource(t, src, sink)
+ 	waitFor(t, func() bool {
+ 		sink.mu.Lock()
+ 		defer sink.mu.Unlock()
+@@ -350,9 +355,7 @@ func TestConfigMapsWatchHandlesDelete(t *testing.T) {
+ 		ConfigMapRules: []SecretTypeRule{{KeyRe: regexp.MustCompile(`\.crt$`), Parser: pem.New()}},
+ 	}, nopLogger())
+ 	sink := &fakeSink{}
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer cancel()
+-	go func() { _ = src.Run(ctx, sink) }()
++	ctx := runTestSource(t, src, sink)
+ 	waitFor(t, func() bool {
+ 		sink.mu.Lock()
+ 		defer sink.mu.Unlock()

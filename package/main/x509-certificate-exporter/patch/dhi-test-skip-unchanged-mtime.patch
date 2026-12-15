@@ -1,0 +1,100 @@
+Subject: Set explicit modification times in file cache tests
+Origin: DHI-internal (DHI build harness)
+Base-Tree: git https://github.com/enix/x509-certificate-exporter.git 6a100f33857cddb70bfd80328aabd26b4b269b55
+Verify: test pkg/source/file/file_test.go
+Forwarded: no
+Drop-When: never: remove when upstream sets distinct fixture timestamps without relying on write timing
+
+The filesystem can store explicit subsecond timestamps but still assign
+identical modification times to consecutive writes. Set distinct fixture
+timestamps so the existing cache-invalidation assertions do not depend on
+the timing of those writes or the length of the generated PEM. Use
+equal-size PEM fixtures for the symlink target rewrite and read-error
+transition so neither test relies on a size change to provoke a reread.
+
+diff --git a/pkg/source/file/file_test.go b/pkg/source/file/file_test.go
+--- a/pkg/source/file/file_test.go
++++ b/pkg/source/file/file_test.go
+@@ -148,6 +148,10 @@ func TestSkipUnchanged(t *testing.T) {
+ 	dir := t.TempDir()
+ 	a := filepath.Join(dir, "a.pem")
+ 	writePEM(t, a, "a")
++	initialMtime := time.Unix(1_700_000_000, 0)
++	if err := os.Chtimes(a, initialMtime, initialMtime); err != nil {
++		t.Fatal(err)
++	}
+ 	pat, _ := fileglob.Compile(filepath.Join(dir, "*.pem"))
+ 	src := New(Options{
+ 		Name: "x", Patterns: []fileglob.Pattern{pat},
+@@ -167,16 +171,13 @@ func TestSkipUnchanged(t *testing.T) {
+ 		t.Fatalf("second run with no change should skip: %d", len(sink2.upsert))
+ 	}
+ 
+-	// Rewrite the file with a fresh certificate; the (mtime, size) cache key
+-	// must invalidate and the bundle must be re-emitted. On filesystems that
+-	// round mtime to 1 s the back-to-back rewrite can collide with the stamp
+-	// captured during sink1 — sleep past the second boundary to guarantee a
+-	// distinct mtime there. Size may or may not differ across two random
+-	// ECDSA-P256 PEMs, so mtime is the only branch we can rely on here.
+-	if !fsHasSubSecondMtime(t, dir) {
+-		time.Sleep(1100 * time.Millisecond)
+-	}
++	// The filesystem can give consecutive writes identical mtimes despite
++	// supporting subsecond timestamps. Force a distinct cache stamp.
+ 	writePEM(t, a, "a2")
++	editedMtime := initialMtime.Add(2 * time.Second)
++	if err := os.Chtimes(a, editedMtime, editedMtime); err != nil {
++		t.Fatal(err)
++	}
+ 	sink3 := &fakeSink{}
+ 	src.runOnce(context.Background(), sink3, false)
+ 	if len(sink3.upsert) != 1 {
+@@ -399,7 +400,9 @@ func TestSkipUnchangedIntermediateSymlinkSwap(t *testing.T) {
+ func TestSkipUnchangedTargetRewrittenInPlace(t *testing.T) {
+ 	dir := t.TempDir()
+ 	target := filepath.Join(dir, "cert.pem")
+-	writePEM(t, target, "v1")
++	v1, v2 := pemPairSameSize(t)
++	mtime := time.Unix(1_700_000_000, 0)
++	writeFileAt(t, target, v1, mtime)
+ 	live := filepath.Join(dir, "live.pem")
+ 	if err := os.Symlink("cert.pem", live); err != nil {
+ 		t.Fatal(err)
+@@ -427,10 +430,8 @@ func TestSkipUnchangedTargetRewrittenInPlace(t *testing.T) {
+ 		t.Fatalf("second run with no change should skip: %d", len(sink2.upsert))
+ 	}
+ 
+-	if !fsHasSubSecondMtime(t, dir) {
+-		time.Sleep(1100 * time.Millisecond)
+-	}
+-	writePEM(t, target, "v2") // truncates and rewrites the same inode
++	// Rewrite the same inode with the same size, changing only its mtime.
++	writeFileAt(t, target, v2, mtime.Add(2*time.Second))
+ 
+ 	sink3 := &fakeSink{}
+ 	src.runOnce(context.Background(), sink3, false)
+@@ -779,7 +780,9 @@ func TestReadErrorBundleDeletedWithPath(t *testing.T) {
+ 		t.Run(tc.name, func(t *testing.T) {
+ 			dir := t.TempDir()
+ 			p := filepath.Join(dir, "ca.pem")
+-			writePEM(t, p, "v1")
++			v1, v2 := pemPairSameSize(t)
++			mtime := time.Unix(1_700_000_000, 0)
++			writeFileAt(t, p, v1, mtime)
+ 
+ 			reader := &toggleReader{fail: !tc.readableOnce}
+ 			pat, _ := fileglob.Compile(p)
+@@ -794,11 +797,8 @@ func TestReadErrorBundleDeletedWithPath(t *testing.T) {
+ 
+ 			src.runOnce(context.Background(), &fakeSink{}, true)
+ 			if tc.readableOnce {
+-				// Rewrite so the next poll reads again, and fail that read.
+-				if !fsHasSubSecondMtime(t, dir) {
+-					time.Sleep(1100 * time.Millisecond)
+-				}
+-				writePEM(t, p, "v2")
++				// Change the cache stamp so the next poll attempts the failing read.
++				writeFileAt(t, p, v2, mtime.Add(2*time.Second))
+ 				reader.fail = true
+ 				sink := &fakeSink{}
+ 				src.runOnce(context.Background(), sink, false)
