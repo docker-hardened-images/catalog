@@ -22,6 +22,32 @@ VENV_PY="${VENV}/bin/$(basename "${PYTHON_BIN}")"
 "${PYTHON_BIN}" -m pip --python "${VENV_PY}" install --no-cache-dir \
   -r requirements.txt
 
+# Keep the SPDX entries in both distro definitions in sync with the installed Yarn bundle.
+"${VENV_PY}" - <<'PY'
+import json
+from importlib.metadata import distribution
+
+builder = distribution("jupyter-builder")
+bundle = builder.locate_file("jupyter_builder/yarn.js")
+if not bundle.is_file():
+    raise SystemExit(f"Missing packaged Yarn bundle: {bundle}")
+manifest = builder.read_text("licenses/THIRD_PARTY_LICENSES/yarn.js.third-party-licenses.json")
+if manifest is None:
+    raise SystemExit("Missing Yarn bundle license manifest")
+for name, version, license_id in (
+    ("cross-spawn", "7.0.3", "MIT"),
+    ("js-yaml", "3.14.1", "MIT"),
+    ("tar", "6.1.11", "ISC"),
+):
+    entries = {
+        (pkg["versionInfo"], pkg["licenseId"])
+        for pkg in json.loads(manifest)["packages"]
+        if pkg["name"] == name
+    }
+    if entries != {(version, license_id)}:
+        raise SystemExit(f"{name}: Yarn bundle records {sorted(entries)}, expected {(version, license_id)}; update its SPDX entry")
+PY
+
 "${PYTHON_BIN}" -m pip --python "${VENV_PY}" uninstall -y pip setuptools wheel
 
 find "${VENV}" \( -type d \( -name test -o -name tests -o -name __pycache__ \) -prune -exec rm -rf {} + \)
