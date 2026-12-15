@@ -1,8 +1,7 @@
-## About Azul Platform Prime
+## About Azul
 
-Azul Platform Prime is a high-performance Java virtual machine (JVM) designed for modern cloud-based enterprises,
-offering features like the Azul C4 pauseless garbage collector and Falcon JIT compiler to optimize Java code execution.
-It aims to deliver faster code execution, reduced latency, and consistent performance, even under heavy loads.
+Azul Zulu is Azul's build of OpenJDK: a certified, production-ready Java Development Kit (JDK) that is compatible with
+the Java SE standard and works with the standard HotSpot garbage collectors, JIT compiler and JVM options.
 
 For more details, visit https://docs.azul.com/.
 
@@ -19,6 +18,6 @@ existing Docker workflows.
 
 ## Trademarks
 
-Azul®, Azul Systems®, the Azul Systems logo, Azul Platform Prime® are either registered trademarks or trademarks of Azul
-Systems, registered in the U.S. and elsewhere. Any use by Docker is for referential purposes only and does not indicate
+Azul®, Azul Systems®, the Azul Systems logo, and Zulu® are either registered trademarks or trademarks of Azul Systems,
+registered in the U.S. and elsewhere. Any use by Docker is for referential purposes only and does not indicate
 sponsorship, endorsement, or affiliation.
