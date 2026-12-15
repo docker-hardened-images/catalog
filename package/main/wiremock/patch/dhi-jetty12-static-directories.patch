@@ -1,0 +1,105 @@
+Subject: Preserve slashless static directory responses on Jetty 12
+Origin: DHI-internal (WireMock standalone compatibility)
+Base-Tree: git https://github.com/wiremock/wiremock 88587aa13b4899da080538e1b21bec0da105491e
+Verify: test StaticDirectoryTest.java
+Forwarded: no (standalone packaging compatibility)
+Drop-When: never: remove once upstream's Jetty 12 standalone serves slashless static directories without a redirect
+
+Jetty 12 sends directory redirects below the servlet response filter. Forward
+only requests that Jetty resolves to static directories, keeping its ordinary
+resource lookup, alias checks, welcome file selection and listing policy.
+
+diff --git a/wiremock-jetty12/src/main/java/com/github/tomakehurst/wiremock/jetty12/Jetty12HttpServer.java b/wiremock-jetty12/src/main/java/com/github/tomakehurst/wiremock/jetty12/Jetty12HttpServer.java
+--- a/wiremock-jetty12/src/main/java/com/github/tomakehurst/wiremock/jetty12/Jetty12HttpServer.java
++++ b/wiremock-jetty12/src/main/java/com/github/tomakehurst/wiremock/jetty12/Jetty12HttpServer.java
+@@ -44,23 +44,31 @@
+ import com.github.tomakehurst.wiremock.servlet.TrailingSlashFilter;
+ import com.github.tomakehurst.wiremock.servlet.WireMockHandlerDispatchingServlet;
+ import jakarta.servlet.DispatcherType;
++import jakarta.servlet.RequestDispatcher;
++import jakarta.servlet.ServletException;
++import jakarta.servlet.http.HttpServletRequest;
++import jakarta.servlet.http.HttpServletResponse;
++import java.io.IOException;
++import java.nio.file.InvalidPathException;
+ import java.util.*;
+ import java.util.stream.Stream;
+ import org.eclipse.jetty.alpn.server.ALPNServerConnectionFactory;
+ import org.eclipse.jetty.ee10.servlet.DefaultServlet;
+ import org.eclipse.jetty.ee10.servlet.FilterHolder;
+ import org.eclipse.jetty.ee10.servlet.ServletContextHandler;
+ import org.eclipse.jetty.ee10.servlet.ServletContextRequest;
+ import org.eclipse.jetty.ee10.servlet.ServletHolder;
+ import org.eclipse.jetty.ee10.servlets.CrossOriginFilter;
+ import org.eclipse.jetty.http.HttpVersion;
+ import org.eclipse.jetty.http.MimeTypes;
++import org.eclipse.jetty.http.content.HttpContent;
+ import org.eclipse.jetty.http2.server.HTTP2CServerConnectionFactory;
+ import org.eclipse.jetty.http2.server.HTTP2ServerConnectionFactory;
+ import org.eclipse.jetty.io.NetworkTrafficListener;
+ import org.eclipse.jetty.server.*;
+ import org.eclipse.jetty.server.handler.gzip.GzipHandler;
+ import org.eclipse.jetty.util.Callback;
++import org.eclipse.jetty.util.URIUtil;
+ import org.eclipse.jetty.util.ssl.SslContextFactory;
+ 
+ public class Jetty12HttpServer extends JettyHttpServer {
+@@ -328,7 +336,7 @@
+         "org.eclipse.jetty.servlet.Default.resourceBase", fileSource.getPath());
+     mockServiceContext.setInitParameter("org.eclipse.jetty.servlet.Default.dirAllowed", "false");
+ 
+-    mockServiceContext.addServlet(DefaultServlet.class, FILES_URL_MATCH);
++    mockServiceContext.addServlet(StaticFilesServlet.class, FILES_URL_MATCH);
+ 
+     final Jetty12HttpUtils utils = new Jetty12HttpUtils();
+     mockServiceContext.setAttribute(JettyHttpUtils.class.getName(), utils);
+@@ -391,6 +399,49 @@
+     return mockServiceContext;
+   }
+ 
++  public static class StaticFilesServlet extends DefaultServlet {
++    @Override
++    protected void doGet(HttpServletRequest request, HttpServletResponse response)
++        throws IOException, ServletException {
++      if (request.getDispatcherType() == DispatcherType.REQUEST
++          || request.getDispatcherType() == DispatcherType.FORWARD) {
++        // An exact /__files request has no path info but resolves to the static root.
++        String path = Objects.toString(getEncodedPathInContext(request, false), "");
++        if (!path.endsWith("/") && isDirectory(request, path.isEmpty() ? "/" : path)) {
++          // Keep the dispatch under the static mapping. Stub matching has already run
++          // for requests forwarded here, and Jetty still serves the welcome resource.
++          RequestDispatcher dispatcher =
++              getServletContext()
++                  .getRequestDispatcher(URIUtil.encodePath(request.getServletPath()) + path + "/");
++          if (dispatcher != null) {
++            dispatcher.forward(request, response);
++            return;
++          }
++        }
++      }
++      super.doGet(request, response);
++    }
++
++    private boolean isDirectory(HttpServletRequest request, String path) throws IOException {
++      HttpContent content;
++      try {
++        content =
++            getResourceService()
++                .getContent(path, ServletContextRequest.getServletContextRequest(request));
++      } catch (InvalidPathException e) {
++        return false; // Let the default servlet handle invalid paths.
++      }
++      if (content == null) {
++        return false;
++      }
++      try {
++        return content.getResource().isDirectory();
++      } finally {
++        content.release();
++      }
++    }
++  }
++
+   protected void decorateMockServiceContextBeforeConfig(ServletContextHandler mockServiceContext) {}
+ 
+   protected void decorateMockServiceContextAfterConfig(ServletContextHandler mockServiceContext) {}

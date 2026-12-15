@@ -13,11 +13,18 @@
 //   commons-lang3 3.12.0 -> 3.19.0 fixes CVE-2025-48924
 //   httpcore5 5.3.6 -> 5.4.3 fixes CVE-2026-54399
 //   httpclient5 5.5.1 -> 5.6.3 fixes CVE-2026-64607
-// jetty stays at 11.0.26 (the last version published to Maven Central for the
-// 11.0.x line): Scout's fixed versions (11.0.29+, 11.0.31) are not on Central
-// yet; CVE-2024-6763 needs Jetty 12.0.12+. A Jetty 12 upgrade is a jakarta.servlet
-// namespace migration wiremock's 3.x branch has not adopted. Image-line VEX owns
-// those findings for the published pkg-wiremock artifact.
+//
+// Jetty: the standalone runs on the Jetty 12 flavor of wiremock, the upstream
+// `wiremock-jetty12` module (ee10 servlet API; the org.eclipse.jetty modules are
+// resolved at 12.0.36, see gradle.projectsEvaluated below), instead of the
+// Jetty 11.0.26 classpath that the root build.gradle declares. That module
+// excludes the org.eclipse.jetty group from its dependency on the root project
+// and registers Jetty12HttpServerFactory through the Extension SPI, which
+// HttpServerFactoryLoader prefers over the built-in Jetty 11 factory. The shadow
+// jar and the SBOM copy below therefore use the wiremock-jetty12 runtime
+// classpath, minus the root project's own jar, plus the wiremock-jetty12 jar
+// (the service registration lives in that jar, and a project's own output is
+// not part of its runtimeClasspath configuration).
 allprojects {
   configurations.all {
     resolutionStrategy {
@@ -39,24 +46,60 @@ allprojects {
   }
 }
 
-// wiremock's shadowJar shades project.configurations.runtimeClasspath into the
-// wiremock-standalone jar and relocates the merged classes (see
-// `shadowJar { configurations = [project.configurations.runtimeClasspath] }`
-// and the `relocate(...)` calls in build.gradle), which strips the
-// per-dependency META-INF/maven/*/pom.properties metadata that Syft's default
-// java-archive cataloger relies on to identify bundled libraries. This task
-// copies the same, unshaded runtime classpath jars into a plain directory so
-// `sbom@v1` + `extra-scanners: java-archive-cataloger` can see the real
-// dependency set (Jetty, Jackson, Guava, Apache HttpClient, json-smart,
-// jayway JsonPath, XMLUnit, Handlebars, jakarta.servlet, Hamcrest, etc.)
-// that actually ships inside wiremock-standalone.jar.
-rootProject {
-  afterEvaluate { project ->
-    project.tasks.register('dhiCopyRuntimeDeps', Copy) {
-      from(project.configurations.getByName('runtimeClasspath')) {
-        include '*.jar'
+// The shadow jar shades the standalone classpath and relocates the merged
+// classes (see `shadowJar { ... }` and the `relocate(...)` calls in build.gradle),
+// which strips the per-dependency META-INF/maven/*/pom.properties metadata that
+// Syft's default java-archive cataloger relies on to identify bundled libraries.
+// The dhiCopyRuntimeDeps task copies the same, unshaded standalone classpath jars
+// into a plain directory so `sbom@v1` + `extra-scanners: java-archive-cataloger`
+// can see the real bundled dependency set (Jetty 12, Jackson, Guava, Apache
+// HttpClient, json-smart, jayway JsonPath, XMLUnit, Handlebars, jakarta.servlet,
+// Hamcrest, etc.).
+gradle.projectsEvaluated {
+  def root = gradle.rootProject
+  def jetty12 = root.project(':wiremock-jetty12')
+
+  // wiremock-jetty12 pins Jetty 12.0.30, which is inside the affected ranges of
+  // CVE-2026-2332, CVE-2026-10050, CVE-2025-11143, CVE-2026-6790, CVE-2026-1605,
+  // CVE-2026-10051 and CVE-2026-8384. 12.0.36 is the first release that fixes all
+  // of them. Applied to the wiremock-jetty12 configurations only: the root project
+  // still compiles against the Jetty 11 API.
+  jetty12.configurations.all {
+    resolutionStrategy.eachDependency { details ->
+      if (details.requested.group.startsWith('org.eclipse.jetty')) {
+        details.useVersion('12.0.36')
       }
-      into "${project.projectDir}/build/dhi-runtime-deps"
     }
+  }
+
+  def jetty12Runtime = jetty12.configurations.getByName('runtimeClasspath')
+  def jetty12JarTask = jetty12.tasks.named('jar')
+  def jetty12JarFile = jetty12JarTask.get().archiveFile.get().asFile
+  def rootJarName = root.tasks.named('jar').get().archiveFileName.get()
+
+  root.tasks.named('shadowJar') {
+    configurations = [jetty12Runtime]
+    dependsOn jetty12JarTask
+    // The wiremock-jetty12 jar carries the Jetty12HttpServerFactory service
+    // registration. A project's own output is not part of its runtimeClasspath,
+    // so unpack that jar here (its manifest stays the root standalone manifest).
+    from(root.zipTree(jetty12JarFile)) {
+      exclude 'META-INF/MANIFEST.MF'
+    }
+    dependencies {
+      // The root project is on jetty12's runtimeClasspath as a project dependency;
+      // its classes already come from the shadow source set.
+      exclude(dependency('org.wiremock:wiremock'))
+    }
+  }
+
+  root.tasks.register('dhiCopyRuntimeDeps', Copy) {
+    dependsOn jetty12JarTask
+    from(jetty12Runtime) {
+      include '*.jar'
+      exclude { it.name == rootJarName }
+    }
+    from(jetty12JarFile)
+    into "${root.projectDir}/build/dhi-runtime-deps"
   }
 }
