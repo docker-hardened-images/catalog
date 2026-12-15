@@ -1,0 +1,36 @@
+Subject: Let the runtime BPF compile fall back to a link-time compiler name
+
+Origin: DHI-internal (package/main/microsoft-retina-agent build)
+Description: The controller compiles packetforward, dropreason and packetparser at runtime by running clang from PATH. The Alpine 3.23 clang22 package installs only clang-22 there, while 3.24 and Debian install clang. The patch adds fallbackCompiler, set with -X at link time, which the loader runs only when clang is not on PATH, so clang stays the first choice everywhere.
+Base-Tree: git https://github.com/microsoft/retina.git 95ccc69ebb719be662fd0bfc6d3415325e40fcfe
+Verify: cmd `dhi def test package/main/microsoft-retina-agent/alpine-3.24/1.yaml` expect "the apk-3.23 closure controllers compile packetforward with /usr/bin/clang-22"
+Forwarded: not-needed (DHI packaging for an Alpine release without an unversioned clang)
+Drop-When: never: Alpine 3.23 clang22 ships no unversioned clang (drop once this leaf stops publishing Alpine 3.23 APKs)
+
+diff --git a/pkg/loader/compile.go b/pkg/loader/compile.go
+index 006de63..945ec2d 100644
+--- a/pkg/loader/compile.go
++++ b/pkg/loader/compile.go
+@@ -11,6 +11,9 @@ import (
+ 
+ var compiler string = "clang"
+ 
++// fallbackCompiler, when set at link time, is run instead of compiler when compiler is not on PATH.
++var fallbackCompiler string
++
+ func runCmd(cmd *exec.Cmd) error {
+ 	l := log.Logger().Named(string("run-command"))
+ 
+@@ -31,7 +34,11 @@ func runCmd(cmd *exec.Cmd) error {
+ }
+ 
+ func CompileEbpf(ctx context.Context, args ...string) error {
+-	cmd := exec.CommandContext(ctx, compiler, args...)
++	name := compiler
++	if _, err := exec.LookPath(name); err != nil && fallbackCompiler != "" {
++		name = fallbackCompiler
++	}
++	cmd := exec.CommandContext(ctx, name, args...)
+ 	err := runCmd(cmd)
+ 	if err != nil {
+ 		return err

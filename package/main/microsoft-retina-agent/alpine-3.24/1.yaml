@@ -1,0 +1,610 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-microsoft-retina-agent
+variant: runtime
+tags:
+  - 1.3.4-alpine3.24
+  - 1.3.4-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 95ccc69ebb719be662fd0bfc6d3415325e40fcfe
+  GOLANG_VERSION: 1.27.5-r2
+  PACKAGE_NAME: retina-agent-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.3"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.3.4
+  VERSION: 1.3.4
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: retina-agent-1
+      work-dir: /go/src/github.com/microsoft/retina
+      environment:
+        CGO_ENABLED: "0"
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - clang22
+          - coreutils
+          - diffutils
+          - findutils
+          - grep
+          - llvm
+          - patch
+          - sed
+          - golang-1.27=1.27.5-r2
+          - golang-1.27-oci-config=1.27.5-r2
+        files:
+          - url: git+https://github.com/microsoft/retina.git#v1.3.4
+            checksum: 95ccc69ebb719be662fd0bfc6d3415325e40fcfe
+            path: /go/src/github.com/microsoft/retina
+            spdx:
+              name: retina
+              version: 1.3.4
+              packages:
+                - name: retina
+                  purl: pkg:golang/github.com/microsoft/retina@v1.3.4
+                  license: MIT
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/libbpf/libbpf/v1.5.0/LICENSE.LGPL-2.1
+            checksum: sha256:0b9a4febcdee6de55872501d5c1a8f5d8b0d1650cd4d5351995ceb22e889f8ca
+            path: ${source.dir}/licenses/LGPL-2.1.txt
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/libbpf/libbpf/v1.5.0/LICENSE.BSD-2-Clause
+            checksum: sha256:e1638b9a0c68ca90fad3df1d6b4e430804d2fbdc15e58d02cffddfae38953bbf
+            path: ${source.dir}/licenses/BSD-2-Clause.txt
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/torvalds/linux/v6.12/LICENSES/preferred/GPL-2.0
+            checksum: sha256:f6b78c087c3ebdf0f3c13415070dd480a3f35d8fc76f3d02180a407c1c812f79
+            path: ${source.dir}/licenses/GPL-2.0.txt
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/torvalds/linux/v6.12/LICENSES/exceptions/Linux-syscall-note
+            checksum: sha256:8e378ab93586eb55135d3bc119cce787f7324f48394777d00c34fa3d0be3303f
+            path: ${source.dir}/licenses/Linux-syscall-note.txt
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/torvalds/linux/v6.12/LICENSES/preferred/BSD-3-Clause
+            checksum: sha256:7a83b1aeb460458db9a4bd521d7f237c45b1650f6e60ea5ffc71e49472454de3
+            path: ${source.dir}/licenses/BSD-3-Clause.txt
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/inspektor-gadget/inspektor-gadget/v0.49.1/LICENSE
+            checksum: sha256:c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
+            path: ${source.dir}/licenses/Apache-2.0.txt
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: pin bpf2go in the go:generate directives
+          uses: patch@v1
+          with:
+            options: -p1
+            patch: ${source.dir}/patch/pin-bpf2go.patch
+        - name: let the runtime BPF compile fall back to clang-22
+          uses: patch@v1
+          with:
+            options: -p1
+            patch: ${source.dir}/patch/clang-fallback.patch
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - go.etcd.io/etcd/client/pkg/v3@v3.6.14
+              - github.com/google/cel-go@v0.30.0
+        - name: pin fixed network and yaml modules
+          uses: go/bump@v3
+          with:
+            deps:
+              - github.com/go-openapi/swag/yamlutils@v0.27.1
+              - golang.org/x/net@v0.64.0
+            download: true
+            pin-only: true
+        - name: generate eBPF objects
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            export PATH="/usr/lib/llvm22/bin:$PATH"
+            clang --version
+            llvm-strip --version
+
+            for v in v0.11.0 v0.18.0; do
+              go -C "${source.dir}/bpf2go/$v" build -mod=readonly -o "/usr/local/bin/bpf2go-$v" github.com/cilium/ebpf/cmd/bpf2go
+              go version -m "/usr/local/bin/bpf2go-$v" > "/tmp/bpf2go-$v.buildinfo"
+              cat "/tmp/bpf2go-$v.buildinfo"
+            done
+            grep -Eq '^[[:space:]]+(mod|dep)[[:space:]]+github\.com/cilium/ebpf[[:space:]]+v0\.11\.0[[:space:]]+h1:V8gS/bTCCjX9uUnkUFUpPsksM8n1lXBAvHcpiFk1X2Y=$' /tmp/bpf2go-v0.11.0.buildinfo
+            grep -Eq '^[[:space:]]+(mod|dep)[[:space:]]+github\.com/cilium/ebpf[[:space:]]+v0\.18\.0[[:space:]]+h1:OsSwqS4y\+gQHxaKgg2U/\+Fev834kdnsQbtzRnbVC6Gs=$' /tmp/bpf2go-v0.18.0.buildinfo
+
+            rc=0
+            grep -rn 'bpf2go@master' pkg/plugin || rc=$?
+            test "$rc" -eq 1
+            rc=0
+            grep -rn 'bpf2go@' pkg/plugin || rc=$?
+            test "$rc" -eq 1
+            test "$(grep -rh 'go:generate bpf2go-v0\.11\.0 ' pkg/plugin | wc -l)" -eq 5
+            test "$(grep -rh 'go:generate bpf2go-v0\.18\.0 ' pkg/plugin | wc -l)" -eq 2
+
+            goarch=$(go env GOARCH)
+            case "$goarch" in
+              amd64)
+                bpf_arch=x86
+                other_arch=arm64
+                ;;
+              arm64)
+                bpf_arch=arm64
+                other_arch=x86
+                ;;
+              *)
+                echo "unsupported GOARCH $goarch" >&2
+                exit 1
+                ;;
+            esac
+
+            baseline=/tmp/bpf-baseline
+            mkdir -p "$baseline/files"
+            find pkg/plugin -type f -name '*_bpfel*' | LC_ALL=C sort > "$baseline/list"
+            test "$(wc -l < "$baseline/list")" -eq 28
+            grep '\.go$' "$baseline/list" | while IFS= read -r f; do
+              install -D -m 0644 "$f" "$baseline/files/$f"
+            done
+
+            GOARCH="$goarch" go generate -skip mockgen ./pkg/plugin/...
+
+            find pkg/plugin -type f -name '*_bpfel*' | LC_ALL=C sort > /tmp/bpf-generated.list
+            diff -u "$baseline/list" /tmp/bpf-generated.list
+            grep '\.go$' "$baseline/list" | while IFS= read -r f; do
+              cmp "$baseline/files/$f" "$f"
+            done
+
+            find pkg/plugin -type f \( -name "*_bpfel_$bpf_arch.o" -o -name "*_${bpf_arch}_bpfel.o" \) | LC_ALL=C sort > /tmp/bpf-native.list
+            find pkg/plugin -type f \( -name "*_bpfel_$other_arch.o" -o -name "*_${other_arch}_bpfel.o" \) | LC_ALL=C sort > /tmp/bpf-other.list
+            cat /tmp/bpf-native.list
+            test "$(wc -l < /tmp/bpf-native.list)" -eq 7
+            test "$(wc -l < /tmp/bpf-other.list)" -eq 7
+            while IFS= read -r o; do
+              test -s "$o"
+            done < /tmp/bpf-native.list
+            while IFS= read -r o; do
+              test ! -s "$o"
+            done < /tmp/bpf-other.list
+
+            cilium_version=$(go list -m -f '{{.Version}}' github.com/cilium/cilium)
+            test -n "$cilium_version"
+            printf '%s\n' "$cilium_version" > /tmp/cilium-version
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            if [ "false" = "true" ]; then
+              export GODEBUG=fips140=on
+            fi
+
+            go test -count=1 -timeout 15m ./pkg/config/... ./pkg/capture/...
+        - uses: go/hermetic@v1
+        - name: build retina-controller
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/microsoft/retina/internal/buildinfo.Version=v1.3.4
+              - -X github.com/microsoft/retina/pkg/loader.fallbackCompiler=clang-22
+            output: ${target.dir}/usr/bin/retina-controller
+            packages: ./controller
+            strip: false
+        - name: build retina-captureworkload
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/microsoft/retina/internal/buildinfo.Version=v1.3.4
+            output: ${target.dir}/usr/bin/retina-captureworkload
+            packages: ./captureworkload
+            strip: false
+        - name: build hubble
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s -w
+              - -X github.com/microsoft/retina/internal/buildinfo.Version=v1.3.4
+              - -X github.com/cilium/cilium/hubble/pkg.Version=$(cat /tmp/cilium-version)
+            output: ${target.dir}/usr/lib/retina-agent/bin/hubble
+            packages: ./cmd/hubble-cli
+            tags: osusergo
+        - name: build hubble dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/microsoft/retina/internal/buildinfo.Version=v1.3.4
+              - -X github.com/cilium/cilium/hubble/pkg.Version=$(cat /tmp/cilium-version)
+            output: ${target.dir}/dev/usr/lib/retina-agent/bin/hubble
+            packages: ./cmd/hubble-cli
+            strip: false
+            tags: osusergo
+        - name: drop the symbol table from the dev hubble
+          runs: |
+            set -eux -o pipefail
+
+            export PATH="/usr/lib/llvm22/bin:$PATH"
+            hubble="${target.dir}/dev/usr/lib/retina-agent/bin/hubble"
+            llvm-objcopy --remove-section=.symtab --remove-section=.strtab "$hubble"
+            llvm-readelf -SW "$hubble" > /tmp/dev-hubble.sections
+            grep -F '.debug_info' /tmp/dev-hubble.sections
+            if grep -F '.symtab' /tmp/dev-hubble.sections; then
+              echo "dev hubble still has a symbol table" >&2
+              exit 1
+            fi
+            "$hubble" version
+        - name: verify binaries
+          runs: |
+            set -eux -o pipefail
+
+            cilium_version=$(cat /tmp/cilium-version)
+            test -n "$cilium_version"
+
+            modver() {
+              go version -m "$1" | awk -v m="$2" '
+                $1 == "dep" { cur = $2; if (cur == m) { v = $3; found = 1 }; next }
+                $1 == "=>" && cur == m { v = $3 }
+                { cur = "" }
+                END { if (found) print v }'
+            }
+
+            for bin in usr/bin/retina-controller usr/bin/retina-captureworkload; do
+              test -x "${target.dir}/$bin"
+              info=$(go version -m "${target.dir}/$bin")
+              printf '%s\n' "$info" | grep -F -- 'CGO_ENABLED=0'
+              if printf '%s\n' "$info" | grep -F -- '-trimpath=true'; then
+                echo "$bin must not be built with -trimpath" >&2
+                exit 1
+              fi
+              ldflags=$(printf '%s\n' "$info" | grep -F -- '-ldflags=')
+              printf '%s\n' "$ldflags" | grep -F -- "buildinfo.Version=v1.3.4"
+              if printf '%s\n' "$ldflags" | grep -F -- 'ApplicationInsightsID'; then
+                echo "$bin must not set ApplicationInsightsID" >&2
+                exit 1
+              fi
+              if printf '%s\n' "$ldflags" | grep -Eq '(^|[[:space:]="])-(s|w)([[:space:]"]|$)'; then
+                echo "$bin must not use -s or -w" >&2
+                exit 1
+              fi
+            done
+            grep -aqF /go/src/github.com/microsoft/retina/pkg/plugin/packetforward "${target.dir}/usr/bin/retina-controller"
+            go version -m "${target.dir}/usr/bin/retina-controller" | grep -F -- '-X github.com/microsoft/retina/pkg/loader.fallbackCompiler=clang-22'
+            command -v clang-22
+
+            for root in "${target.dir}" "${target.dir}/dev"; do
+              test -x "$root/usr/lib/retina-agent/bin/hubble"
+              hubble_info=$(go version -m "$root/usr/lib/retina-agent/bin/hubble")
+              printf '%s\n' "$hubble_info" | grep -F -- "hubble/pkg.Version=$cilium_version"
+              printf '%s\n' "$hubble_info" | grep -F -- '-ldflags=' | grep -F -- "-X github.com/microsoft/retina/internal/buildinfo.Version=v1.3.4 -X github.com/cilium/cilium/hubble/pkg.Version="
+              if [ "$root" = "${target.dir}" ]; then
+                printf '%s\n' "$hubble_info" | grep -F -- '-trimpath=true'
+                printf '%s\n' "$hubble_info" | grep -F -- '-ldflags=' | grep -Eq '(^|[[:space:]="])-s([[:space:]"]|$)'
+                printf '%s\n' "$hubble_info" | grep -F -- '-ldflags=' | grep -Eq '(^|[[:space:]="])-w([[:space:]"]|$)'
+              elif printf '%s\n' "$hubble_info" | grep -Eq -- '-trimpath=true|(^|[[:space:]="])-(s|w)([[:space:]"]|$)'; then
+                echo "dev hubble must not use -trimpath, -s or -w" >&2
+                exit 1
+              fi
+
+              test "$(modver "$root/usr/lib/retina-agent/bin/hubble" go.etcd.io/etcd/client/pkg/v3)" = v3.6.14
+              test "$(modver "$root/usr/lib/retina-agent/bin/hubble" github.com/google/cel-go)" = v0.30.0
+            done
+
+            test "$(modver "${target.dir}/usr/bin/retina-controller" go.etcd.io/etcd/client/pkg/v3)" = v3.6.14
+            test "$(modver "${target.dir}/usr/bin/retina-controller" github.com/google/cel-go)" = v0.30.0
+            test "$(modver "${target.dir}/usr/bin/retina-captureworkload" go.etcd.io/etcd/client/pkg/v3)" = v3.6.14
+            test -z "$(modver "${target.dir}/usr/bin/retina-captureworkload" github.com/google/cel-go)"
+
+            for bin in "${target.dir}/usr/bin/retina-controller" "${target.dir}/usr/bin/retina-captureworkload" "${target.dir}/usr/lib/retina-agent/bin/hubble" "${target.dir}/dev/usr/lib/retina-agent/bin/hubble"; do
+              go version "$bin"
+              yamlutils_version=$(modver "$bin" github.com/go-openapi/swag/yamlutils)
+              x_net_version=$(modver "$bin" golang.org/x/net)
+              printf '%s: yamlutils=%s x/net=%s\n' "$bin" "$yamlutils_version" "$x_net_version"
+              test "$yamlutils_version" = v0.27.1
+              test "$x_net_version" = v0.64.0
+              if go version -m "$bin" | awk '$1 == "dep" || $1 == "=>" { print $2 }' | grep -E '^(go\.etcd\.io/etcd/client/pkg|github\.com/google/cel-go)' | grep -Evx 'go\.etcd\.io/etcd/client/pkg/v3|github\.com/google/cel-go'; then
+                echo "$bin links another path of a bumped module" >&2
+                exit 1
+              fi
+              if [ "false" = "true" ]; then
+                grep -aqF 'crypto/internal/fips140/v' "$bin"
+              elif grep -aqF 'crypto/internal/fips140/v' "$bin"; then
+                echo "$bin must not link the Go FIPS module" >&2
+                exit 1
+              fi
+            done
+        - name: copy binaries into the dev root
+          runs: |
+            set -eux -o pipefail
+
+            for bin in retina-controller retina-captureworkload; do
+              install -D -m 0755 "${target.dir}/usr/bin/$bin" "${target.dir}/dev/usr/bin/$bin"
+            done
+        - name: binary sbom
+          uses: sbom@v1
+          with:
+            prefix: retina-agent
+            source: ${target.dir}/usr
+        - name: dev binary sbom
+          uses: sbom@v1
+          with:
+            prefix: retina-agent-dev
+            source: ${target.dir}/dev/usr
+        - uses: spdx@v1
+          with:
+            license: (LGPL-2.1-only OR BSD-2-Clause) AND GPL-2.0-only
+            name: libbpf
+            purl: pkg:generic/libbpf@1.5
+            version: "1.5"
+        - uses: spdx@v1
+          with:
+            license: (GPL-2.0-only WITH Linux-syscall-note) AND ((GPL-2.0-only WITH Linux-syscall-note) OR BSD-3-Clause)
+            name: linux-uapi-headers
+            purl: pkg:generic/linux-uapi-headers
+            version: NOASSERTION
+        - uses: spdx@v1
+          with:
+            license: GPL-2.0-only
+            name: linux-vmlinux-btf-header
+            purl: pkg:generic/linux-vmlinux-btf-header
+            version: NOASSERTION
+        - uses: spdx@v1
+          with:
+            license: MIT AND Apache-2.0
+            name: inspektor-gadget-trace-dns
+            purl: pkg:generic/inspektor-gadget-trace-dns
+            version: NOASSERTION
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: retina-ebpfwindows
+            purl: pkg:generic/retina-ebpfwindows@1.3.4
+            version: 1.3.4
+        - name: stage payload
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/microsoft/retina
+            licenses=${source.dir}/licenses
+            cilium_dir="$(go env GOMODCACHE)/github.com/cilium/cilium@$(cat /tmp/cilium-version)"
+            test -s "$src/LICENSE"
+            test -s "$src/NOTICE.txt"
+            grep -q 'MIT License' "$src/LICENSE"
+            test -s "$cilium_dir/LICENSE"
+            grep -q 'Apache License' "$cilium_dir/LICENSE"
+            grep -q 'Apache License' "$licenses/Apache-2.0.txt"
+            grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$licenses/LGPL-2.1.txt"
+            grep -q 'GNU GENERAL PUBLIC LICENSE' "$licenses/GPL-2.0.txt"
+            grep -q 'Linux-syscall-note' "$licenses/Linux-syscall-note.txt"
+            grep -q 'BSD-2-Clause' "$licenses/BSD-2-Clause.txt"
+            grep -q 'BSD-3-Clause' "$licenses/BSD-3-Clause.txt"
+            ls -la /opt/docker/sbom
+            components="retina libbpf linux-uapi-headers linux-vmlinux-btf-header inspektor-gadget-trace-dns retina-ebpfwindows"
+            for name in retina-agent retina-agent-dev $components; do
+              test -s "/opt/docker/sbom/$name/.spdx.$name.json"
+            done
+
+            for root in "${target.dir}" "${target.dir}/dev"; do
+              binary_sbom=retina-agent
+              if [ "$root" = "${target.dir}/dev" ]; then
+                binary_sbom=retina-agent-dev
+              fi
+              share="$root/usr/share/retina-agent"
+              install -D -m 0644 "$src/LICENSE" "$share/LICENSE"
+              install -D -m 0644 "$src/NOTICE.txt" "$share/NOTICE.txt"
+              install -D -m 0644 "$cilium_dir/LICENSE" "$share/licenses/cilium-LICENSE"
+              if [ -e "$cilium_dir/NOTICE" ]; then
+                install -D -m 0644 "$cilium_dir/NOTICE" "$share/licenses/cilium-NOTICE"
+              fi
+              {
+                printf '%s\n' 'Applies to pkg/plugin/dns/_cprog/dns.c, adapted from the Inspektor Gadget trace_dns gadget,'
+                printf '%s\n' 'Copyright (c) The Inspektor Gadget authors, and to pkg/plugin/ebpfwindows/*_windows.go,'
+                printf '%s\n' 'Copyright Authors of Cilium and Authors of Hubble.'
+                printf '\n'
+                cat "$licenses/Apache-2.0.txt"
+              } > "$share/licenses/Apache-2.0.txt"
+              chmod 0644 "$share/licenses/Apache-2.0.txt"
+              for f in LGPL-2.1.txt BSD-2-Clause.txt BSD-3-Clause.txt GPL-2.0.txt Linux-syscall-note.txt; do
+                install -D -m 0644 "$licenses/$f" "$share/licenses/$f"
+              done
+
+              install -d "$root/go/src/github.com/microsoft/retina/pkg"
+              cp -a "$src/pkg/plugin" "$root/go/src/github.com/microsoft/retina/pkg/"
+
+              install -d "$root/opt/docker/sbom"
+              for name in "$binary_sbom" $components; do
+                cp -a "/opt/docker/sbom/$name" "$root/opt/docker/sbom/"
+              done
+            done
+        - name: check license inventory
+          runs: |
+            set -eux -o pipefail
+
+            inventory=${source.dir}/license-inventory.txt
+            grep -v '^#' "$inventory" | cut -f1,2 > /tmp/license-inventory.expected
+            awk -F '\t' '!/^#/ && (NF != 3 || $3 == "" || $3 ~ /UNASSIGNED/) { print; bad = 1 } END { exit bad }' "$inventory"
+
+            for root in "${target.dir}" "${target.dir}/dev"; do
+              plugin="$root/go/src/github.com/microsoft/retina/pkg/plugin"
+              (
+                cd "$plugin"
+                find . -type f | sed 's#^\./##' | LC_ALL=C sort | while IFS= read -r f; do
+                  case "$f" in
+                    *.o) grant= ;;
+                    *) grant=$(sed -n -e '/SPDX-License-Identifier:/{' -e 's/.*SPDX-License-Identifier:[[:space:]]*//' -e 's#[[:space:]]*\*/[[:space:]]*$##' -e 's/[[:space:]]*$//' -e p -e q -e '}' "$f") ;;
+                  esac
+                  printf '%s\t%s\n' "$f" "${grant:--}"
+                done
+              ) > /tmp/license-inventory.actual
+              diff -u /tmp/license-inventory.expected /tmp/license-inventory.actual
+
+              for f in LICENSE NOTICE.txt licenses/cilium-LICENSE licenses/Apache-2.0.txt licenses/LGPL-2.1.txt licenses/BSD-2-Clause.txt licenses/BSD-3-Clause.txt licenses/GPL-2.0.txt licenses/Linux-syscall-note.txt; do
+                test -s "$root/usr/share/retina-agent/$f"
+              done
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - clang22
+                - coreutils
+                - iproute2
+                - iptables
+                - iptables-legacy
+                - tcpdump
+                - '!retina-agent-1-dev'
+                - '!retina-agent-1-fips'
+                - '!retina-agent-1-fips-dev'
+            conflicts:
+              - retina-agent-1-dev
+              - retina-agent-1-fips
+              - retina-agent-1-fips-dev
+            deb:
+              depends:
+                - clang
+                - coreutils
+                - iproute2
+                - iptables
+                - tcpdump
+            depends:
+              - ca-certificates-bundle
+            description: Retina eBPF network observability agent, packet capture workload and Hubble CLI
+            files:
+              - usr/bin/retina-controller
+              - usr/bin/retina-captureworkload
+              - usr/lib/retina-agent/bin/hubble
+              - go/src/github.com/microsoft/retina/pkg/plugin
+              - usr/share/retina-agent
+              - opt/docker/sbom/retina-agent
+              - opt/docker/sbom/retina
+              - opt/docker/sbom/libbpf
+              - opt/docker/sbom/linux-uapi-headers
+              - opt/docker/sbom/linux-vmlinux-btf-header
+              - opt/docker/sbom/inspektor-gadget-trace-dns
+              - opt/docker/sbom/retina-ebpfwindows
+            license: MIT
+            name: retina-agent-1
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - clang22
+                    - coreutils
+                    - iproute2
+                    - iptables
+                    - iptables-legacy
+                    - tcpdump
+                    - '!retina-agent-1'
+                    - '!retina-agent-1-fips'
+                    - '!retina-agent-1-fips-dev'
+                conflicts:
+                  - retina-agent-1
+                  - retina-agent-1-fips
+                  - retina-agent-1-fips-dev
+                deb:
+                  depends:
+                    - clang
+                    - coreutils
+                    - iproute2
+                    - iptables
+                    - tcpdump
+                depends:
+                  - ca-certificates-bundle
+                files:
+                  - path: usr/bin/retina-controller
+                    source: dev/usr/bin/retina-controller
+                  - path: usr/bin/retina-captureworkload
+                    source: dev/usr/bin/retina-captureworkload
+                  - path: usr/lib/retina-agent/bin/hubble
+                    source: dev/usr/lib/retina-agent/bin/hubble
+                  - path: go/src/github.com/microsoft/retina/pkg/plugin
+                    source: dev/go/src/github.com/microsoft/retina/pkg/plugin
+                  - path: usr/share/retina-agent
+                    source: dev/usr/share/retina-agent
+                  - path: opt/docker/sbom/retina-agent-dev
+                    source: dev/opt/docker/sbom/retina-agent-dev
+                  - path: opt/docker/sbom/retina
+                    source: dev/opt/docker/sbom/retina
+                  - path: opt/docker/sbom/libbpf
+                    source: dev/opt/docker/sbom/libbpf
+                  - path: opt/docker/sbom/linux-uapi-headers
+                    source: dev/opt/docker/sbom/linux-uapi-headers
+                  - path: opt/docker/sbom/linux-vmlinux-btf-header
+                    source: dev/opt/docker/sbom/linux-vmlinux-btf-header
+                  - path: opt/docker/sbom/inspektor-gadget-trace-dns
+                    source: dev/opt/docker/sbom/inspektor-gadget-trace-dns
+                  - path: opt/docker/sbom/retina-ebpfwindows
+                    source: dev/opt/docker/sbom/retina-ebpfwindows
+                name: retina-agent-1-dev
+            url: https://github.com/microsoft/retina
+            version: 1.3.4
+      paths:
+        - type: file
+          path: ${source.dir}/patch/pin-bpf2go.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/microsoft-retina-agent/patch/pin-bpf2go.patch
+        - type: file
+          path: ${source.dir}/patch/clang-fallback.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/microsoft-retina-agent/patch/clang-fallback.patch
+        - type: file
+          path: ${source.dir}/bpf2go/v0.11.0/go.mod
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/microsoft-retina-agent/bpf2go/v0.11.0/go.mod
+        - type: file
+          path: ${source.dir}/bpf2go/v0.11.0/go.sum
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/microsoft-retina-agent/bpf2go/v0.11.0/go.sum
+        - type: file
+          path: ${source.dir}/bpf2go/v0.18.0/go.mod
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/microsoft-retina-agent/bpf2go/v0.18.0/go.mod
+        - type: file
+          path: ${source.dir}/bpf2go/v0.18.0/go.sum
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/microsoft-retina-agent/bpf2go/v0.18.0/go.sum
+        - type: file
+          path: ${source.dir}/license-inventory.txt
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/microsoft-retina-agent/license-inventory.txt
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
