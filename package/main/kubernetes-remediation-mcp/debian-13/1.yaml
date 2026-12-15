@@ -1,0 +1,348 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-kubernetes-remediation-mcp
+variant: runtime
+tags:
+  - 1.5.1
+  - 1.5.1-r0
+  - 1.5.1-debian13
+  - 1.5.1-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  CAIO_TREE: /tmp/caio
+  CARGO_TREES: /tmp/cargo-trees
+  CARGO_VERSION: 1.100.1-0
+  COMMIT_SHA: ff4c3f70f578418154ec3e4e371ef9309a161af1
+  DOCUTILS_VERSION: 0.22.4
+  KUBECTL_MAJOR_MINOR_VERSION: "1.37"
+  LIB_DIR: /usr/lib/kubernetes-remediation-mcp
+  PACKAGE_NAME: kubernetes-remediation-mcp-1
+  PYDANTIC_CORE_TREE: /tmp/pydantic-core
+  PYTHON_MINOR: "3.13"
+  PYTHON_VERSION: 3.13.18-10
+  REL: "0"
+  RUSTC_VERSION: 1.100.1-0
+  SEMVER_MAJOR_MINOR_VERSION: "1.5"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.5.1
+  UV_VERSION: 0.13.12-0
+  VERSION: 1.5.1
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: kubernetes-remediation-mcp-1
+      work-dir: ${source.dir}
+      environment:
+        CARGO_HOME: /tmp/cargo-home
+      contents:
+        packages:
+          - bash
+          - binutils
+          - build-essential
+          - ca-certificates
+          - coreutils
+          - diffutils
+          - findutils
+          - git
+          - grep
+          - jq
+          - libffi-dev
+          - libssl-dev
+          - libyaml-dev
+          - pkgconf
+          - sed
+          - tar
+          - gzip
+          - uv=0.13.12-0
+          - cargo=1.100.1-0
+          - rustc=1.100.1-0
+          - libcurl4t64
+          - libgcc-s1
+          - libstdc++6
+          - libpython-3.13=3.13.18-10
+          - libpython-3.13-dev=3.13.18-10
+          - libpython-3.13-minimal=3.13.18-10
+          - libpython-3.13-stdlib=3.13.18-10
+          - python-3.13=3.13.18-10
+          - python-3.13-dev=3.13.18-10
+          - python-3.13-minimal=3.13.18-10
+          - libbz2-1.0
+          - libc6
+          - libcrypt1
+          - libdb5.3t64
+          - libexpat1
+          - libffi8
+          - libgdbm-compat4t64
+          - libgdbm6
+          - liblzma5
+          - libncursesw6
+          - libreadline8t64
+          - libsqlite3-0
+          - libtinfo6
+          - libuuid1
+          - libzstd1
+          - zlib1g
+        files:
+          - url: git+https://github.com/robusta-dev/holmes-mcp-integrations.git#ff4c3f70f578418154ec3e4e371ef9309a161af1
+            checksum: ff4c3f70f578418154ec3e4e371ef9309a161af1
+            path: ${source.dir}/holmes-mcp-integrations
+            spdx:
+              name: kubernetes-remediation-mcp
+              version: 1.5.1
+              packages:
+                - name: kubernetes-remediation-mcp
+                  purl: pkg:github/robusta-dev/holmes-mcp-integrations@ff4c3f70f578418154ec3e4e371ef9309a161af1#servers/kubernetes-remediation
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: check version and inputs
+          runs: |
+            set -eux -o pipefail
+
+            echo "1.5.1" | grep -qE '^1\.[0-9]+\.[0-9]+$'
+            config=${source.dir}/holmes-mcp-integrations/servers/kubernetes-remediation/auto-build-config.yaml
+            test -f "$config"
+            declared=$(sed -n 's/^version: *"*\([^" ]*\)"* *$/\1/p' "$config")
+            test "$declared" = "1.5.1"
+            test -n "1.37"
+
+            req=${source.dir}/holmes-mcp-integrations/servers/kubernetes-remediation/requirements.txt
+            test -f "$req"
+            want=$(sed -n 's/^# upstream-requirements-sha256: \([0-9a-f]\{64\}\)$/\1/p' requirements-lock.txt)
+            test -n "$want"
+            got=$(sha256sum "$req" | cut -d' ' -f1)
+            if [ "$got" != "$want" ]; then
+              echo "upstream requirements.txt changed ($got); regenerate requirements-lock.txt and build-constraints.txt with the command in their headers" >&2
+              exit 1
+            fi
+        - name: bump python dependencies
+          uses: python/bump@v1
+          work-dir: ${source.dir}
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/python-bumps.json
+            constraints: build-constraints.txt
+            hashes: require
+            mode: requirements
+            python: /usr/bin/python3.13
+            requirements:
+              - requirements-lock.txt
+        - name: fetch and unpack sdists
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            uv venv /tmp/fetch-venv --python /usr/bin/python3.13
+            uv pip install --python /tmp/fetch-venv/bin/python --no-cache --no-deps --require-hashes \
+              --only-binary :all: -r build-constraints.txt
+            unpack() {
+              name=$1 dest=$2
+              awk -v name="$name" 'index($1, name "==") == 1 { on = 1; print; next } on && /^[a-z0-9]/ { on = 0 } on' \
+                requirements-lock.txt > /tmp/sdist-pin.txt
+              test "$(grep -c '^[a-z0-9]' /tmp/sdist-pin.txt)" -eq 1
+              rm -rf /tmp/sdist
+              PATH="/tmp/fetch-venv/bin:${PATH}" pip download --no-cache-dir --no-deps --no-binary :all: \
+                --no-build-isolation --require-hashes -d /tmp/sdist -r /tmp/sdist-pin.txt
+              test "$(find /tmp/sdist -mindepth 1 | wc -l)" -eq 1
+              sdist=$(find /tmp/sdist -mindepth 1 -name '*.tar.gz')
+              test -f "$sdist"
+              grep -qF "sha256:$(sha256sum "$sdist" | cut -d' ' -f1)" /tmp/sdist-pin.txt
+              mkdir -p "$dest"
+              tar -xzf "$sdist" -C "$dest" --strip-components=1
+            }
+            unpack pydantic-core /tmp/pydantic-core
+            unpack caio /tmp/caio
+            unpack cryptography /tmp/cargo-trees/cryptography
+            unpack rpds-py /tmp/cargo-trees/rpds-py
+            unpack watchfiles /tmp/cargo-trees/watchfiles
+            rm -rf /tmp/fetch-venv /tmp/sdist
+            cp /tmp/pydantic-core/Cargo.lock /tmp/pydantic-core-sdist.Cargo.lock
+            grep -q '^caio==0\.12\.10 ' requirements-lock.txt
+        - name: bump pydantic-core crates
+          uses: cargo/bump@v1
+          work-dir: /tmp/pydantic-core
+          with:
+            deps:
+              - url@2.5.8@2.5.9
+              - serde_json@1.0.151@1.0.157
+        - name: check pydantic-core crates
+          runs: |
+            set -eux -o pipefail
+
+            lock=/tmp/pydantic-core/Cargo.lock
+            locked() {
+              grep -A3 -xF "name = \"$1\"" "$lock" > /tmp/crate.txt
+              test "$(grep -c '^version = ' /tmp/crate.txt)" -eq 1
+              grep -qxF "version = \"$2\"" /tmp/crate.txt
+              grep -qxF "checksum = \"$3\"" /tmp/crate.txt
+            }
+            locked url 2.5.9 f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a
+            locked form_urlencoded 1.2.3 afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e
+            locked serde_json 1.0.157 debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc
+
+            pairs() { awk '/^name = / { n = $3 } /^version = / { print n, $3 }' "$1" | sort; }
+            pairs /tmp/pydantic-core-sdist.Cargo.lock > /tmp/before.txt
+            pairs "$lock" > /tmp/after.txt
+            comm -23 /tmp/before.txt /tmp/after.txt > /tmp/removed.txt
+            comm -13 /tmp/before.txt /tmp/after.txt > /tmp/added.txt
+            printf '%s\n' '"form_urlencoded" "1.2.2"' '"serde_json" "1.0.151"' '"url" "2.5.8"' | cmp - /tmp/removed.txt
+            printf '%s\n' '"form_urlencoded" "1.2.3"' '"serde_json" "1.0.157"' '"url" "2.5.9"' | cmp - /tmp/added.txt
+        - name: build venv at final path and stage it
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR="${source.dir}" \
+              TARGET_DIR="${target.dir}" \
+              PYTHON_BIN=/usr/bin/python3.13 \
+              PACKAGE_NAME="kubernetes-remediation-mcp-1" \
+              PYDANTIC_CORE_TREE="/tmp/pydantic-core" \
+              CAIO_TREE="/tmp/caio" \
+              DOCUTILS_VERSION="0.22.4"
+            bash "${source.dir}/build-venv.sh"
+        - name: write rust crate notices
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            notices=${target.dir}/usr/share/licenses/kubernetes-remediation-mcp-1/third-party/THIRD-PARTY-NOTICES-rust.txt
+            bash "${source.dir}/crate-notices.sh" /tmp/rust-notices.txt /tmp/cargo-locks \
+              cryptography=/tmp/cargo-trees/cryptography \
+              pydantic-core=/tmp/pydantic-core \
+              rpds-py=/tmp/cargo-trees/rpds-py \
+              watchfiles=/tmp/cargo-trees/watchfiles
+            test "$(find /tmp/cargo-locks -name Cargo.lock | wc -l)" -eq 4
+            cmp /tmp/pydantic-core/Cargo.lock /tmp/cargo-locks/pydantic-core/Cargo.lock
+
+            grep -qxF 'Crate: url 2.5.9' /tmp/rust-notices.txt
+            grep -qxF 'Crate: form_urlencoded 1.2.3' /tmp/rust-notices.txt
+            grep -qxF 'Crate: serde_json 1.0.157' /tmp/rust-notices.txt
+            if grep -qxF -e 'Crate: url 2.5.8' -e 'Crate: serde_json 1.0.151' /tmp/rust-notices.txt; then
+              exit 1
+            fi
+            awk '/^Crate: / { on = ($0 == "Crate: serde_json 1.0.157") } on' /tmp/rust-notices.txt > /tmp/serde-json-notice.txt
+            grep -qF 'Permission is hereby granted, free of charge' /tmp/serde-json-notice.txt
+            install -D -m 0644 /tmp/rust-notices.txt "$notices"
+        - name: python sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: python-package-cataloger
+            prefix: kubernetes-remediation-mcp-python
+            source: ${target.dir}/usr/lib/kubernetes-remediation-mcp
+        - name: rust crates sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: rust-cargo-lock-cataloger
+            prefix: kubernetes-remediation-mcp-cargo
+            source: /tmp/cargo-locks
+        - name: docutils sbom
+          uses: spdx@v1
+          with:
+            license: LicenseRef-docutils-public-domain AND BSD-2-Clause
+            name: docutils
+            purl: pkg:pypi/docutils@0.22.4
+            version: 0.22.4
+        - name: threadpool sbom
+          uses: spdx@v1
+          with:
+            license: BSD-2-Clause
+            name: threadpool
+            purl: pkg:github/mbrossard/threadpool
+            version: caio-0.12.10
+        - name: stage sbom documents
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p ${target.dir}/opt/docker/sbom
+            for d in kubernetes-remediation-mcp kubernetes-remediation-mcp-python kubernetes-remediation-mcp-cargo docutils threadpool; do
+              test -d /opt/docker/sbom/$d
+              cp -a /opt/docker/sbom/$d ${target.dir}/opt/docker/sbom/
+            done
+        - name: check runtime dependencies
+          runs: |
+            set -eux -o pipefail
+
+            find ${target.dir}/usr/lib/kubernetes-remediation-mcp -type f -name '*.so' -exec readelf -d {} + > /tmp/dynamic.txt
+            sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' /tmp/dynamic.txt | LC_ALL=C sort -u > /tmp/needed.txt
+            grep -vE '^(libc\.so\.6|ld-linux-.*\.so\.[0-9]+)$' /tmp/needed.txt > /tmp/observed.txt
+            printf '%s\n' libcrypto.so.3 libffi.so.8 libgcc_s.so.1 libssl.so.3 libyaml-0.so.2 | cmp - /tmp/observed.txt
+        - uses: dhi/build-pkg:0
+          with:
+            conflicts: kubernetes-remediation-mcp-1-fips
+            depends:
+              - kubectl-1.37
+              - libffi8
+              - libgcc-s1
+              - libssl3t64
+              - libyaml-0-2
+              - python-3.13
+            description: Kubernetes Remediation MCP server from Robusta's HolmesGPT integrations, which runs policy-checked kubectl commands for MCP clients
+            files:
+              - usr/bin/kubernetes-remediation-mcp
+              - usr/lib/kubernetes-remediation-mcp
+              - usr/share/licenses/kubernetes-remediation-mcp-1
+              - opt/docker/sbom/kubernetes-remediation-mcp
+              - opt/docker/sbom/kubernetes-remediation-mcp-python
+              - opt/docker/sbom/kubernetes-remediation-mcp-cargo
+              - opt/docker/sbom/docutils
+              - opt/docker/sbom/threadpool
+            formats:
+              - deb
+            license: Apache-2.0
+            name: kubernetes-remediation-mcp-1
+            rel: 0
+            url: https://github.com/robusta-dev/holmes-mcp-integrations/tree/master/servers/kubernetes-remediation
+            version: 1.5.1
+      paths:
+        - type: file
+          path: ${source.dir}/build-venv.sh
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/kubernetes-remediation-mcp/build-venv.sh
+        - type: file
+          path: ${source.dir}/crate-notices.sh
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/kubernetes-remediation-mcp/crate-notices.sh
+        - type: file
+          path: ${source.dir}/requirements-lock.txt
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubernetes-remediation-mcp/requirements-lock.txt
+        - type: file
+          path: ${source.dir}/build-constraints.txt
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubernetes-remediation-mcp/build-constraints.txt
+        - type: file
+          path: ${source.dir}/pyyaml-libyaml-compat.h
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubernetes-remediation-mcp/pyyaml-libyaml-compat.h
+        - type: file
+          path: ${source.dir}/patch/python-bumps.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubernetes-remediation-mcp/patch/python-bumps.json
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
