@@ -24,7 +24,10 @@ install_venv() {
 
   "${PYTHON_BIN}" -m venv --without-pip "${VENV}"
   "${PYTHON_BIN}" -m pip --python "${VENV}/bin/python" install --no-cache-dir --upgrade "pip==26.2"
-  "${VENV}/bin/python" -m pip install --no-cache-dir .
+
+  # CVE-2026-97687: reject affected urllib3 versions without downgrading newer releases.
+  printf '%s\n' 'urllib3>=2.8.0' > "${SOURCE_DIR}/python-constraints.txt"
+  "${VENV}/bin/python" -m pip install --no-cache-dir --constraint "${SOURCE_DIR}/python-constraints.txt" .
 }
 
 finalize_venv() {
