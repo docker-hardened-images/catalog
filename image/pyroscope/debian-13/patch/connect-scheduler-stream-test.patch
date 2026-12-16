@@ -1,0 +1,213 @@
+Subject: Verify frontend scheduler stream cleanup across a real disconnect
+Description: Exercise an actual HTTP/2 disconnect and check that the frontend
+ opens exactly one replacement stream. Use Go profiling labels to verify that
+ the old client stream's goroutines exit while the frontend is still running.
+ CI finds zero matches for the private grpc-go stack-frame name even after
+ a successful round trip, and the test server does not close connections by itself.
+Origin: DHI-internal
+Base-Tree: git https://github.com/grafana/pyroscope 57fd58b40bcdfb4209169e1ecd5879b9e1465ed6
+Forwarded: no
+Verify: cmd `go test ./pkg/frontend -run '^TestWithClosingGrpcServer$' -count=1` expect "ok"
+Drop-When: never: no tracked upstream release verifies actual disconnect and stream cleanup without matching grpc-go stack frames
+
+--- a/pkg/frontend/frontend_test.go
++++ b/pkg/frontend/frontend_test.go
+@@ -13,7 +13,7 @@
+ 	"net/http/httptest"
+ 	"net/url"
+ 	"os"
+-	"runtime"
++	"runtime/pprof"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -22,6 +22,7 @@
+ 
+ 	"connectrpc.com/connect"
+ 	"github.com/go-kit/log"
++	"github.com/google/pprof/profile"
+ 	"github.com/gorilla/mux"
+ 	"github.com/grafana/dskit/flagext"
+ 	"github.com/grafana/dskit/services"
+@@ -33,6 +34,8 @@
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ 	"go.uber.org/atomic"
++	"go.uber.org/goleak"
++	"google.golang.org/grpc"
+ 
+ 	"github.com/grafana/pyroscope/api/gen/proto/go/querier/v1/querierv1connect"
+ 	typesv1 "github.com/grafana/pyroscope/api/gen/proto/go/types/v1"
+@@ -73,7 +76,7 @@
+ 	return cfg
+ }
+ 
+-func setupFrontendWithConcurrencyAndServerOptions(t *testing.T, reg prometheus.Registerer, schedulerReplyFunc func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend, concurrency int) (*Frontend, *mockScheduler) {
++func setupFrontendWithConcurrencyAndServerOptions(t *testing.T, reg prometheus.Registerer, schedulerReplyFunc func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend, concurrency int, streamMiddleware ...grpc.StreamClientInterceptor) (*Frontend, *mockScheduler) {
+ 	mux := mux.NewRouter()
+ 	s := httptest.NewUnstartedServer(mux)
+ 	httpserver.EnableHTTP2(s.Config)
+@@ -82,6 +85,7 @@
+ 
+ 	cfg := cfgFromURL(t, s.URL)
+ 	cfg.WorkerConcurrency = concurrency
++	cfg.GRPCClientConfig.StreamMiddleware = streamMiddleware
+ 
+ 	logger := log.NewLogfmtLogger(os.Stdout)
+ 	f, err := NewFrontend(cfg, validation.MockLimits{MaxQueryParallelismValue: 1}, logger, reg)
+@@ -90,6 +94,7 @@
+ 	frontendpbconnect.RegisterFrontendForQuerierHandler(mux, f)
+ 
+ 	ms := newMockScheduler(t, f, schedulerReplyFunc)
++	ms.closeClientConnections = s.CloseClientConnections
+ 
+ 	schedulerpbconnect.RegisterSchedulerForFrontendHandler(mux, ms)
+ 
+@@ -490,9 +495,11 @@
+ 
+ 	replyFunc func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend
+ 
+-	mu           sync.Mutex
+-	frontendAddr map[string]int
+-	msgs         []*schedulerpb.FrontendToScheduler
++	closeClientConnections func()
++	mu                     sync.Mutex
++	frontendAddr           map[string]int
++	msgs                   []*schedulerpb.FrontendToScheduler
++	activeStreams          int
+ 
+ 	schedulerpb.UnimplementedSchedulerForFrontendServer
+ }
+@@ -515,8 +522,14 @@
+ 	}
+ 
+ 	m.mu.Lock()
++	m.activeStreams++
+ 	m.frontendAddr[init.FrontendAddress]++
+ 	m.mu.Unlock()
++	defer func() {
++		m.mu.Lock()
++		defer m.mu.Unlock()
++		m.activeStreams--
++	}()
+ 
+ 	// Ack INIT from frontend.
+ 	if err := frontend.Send(&schedulerpb.SchedulerToFrontend{Status: schedulerpb.SchedulerToFrontendStatus_OK}); err != nil {
+@@ -587,41 +600,80 @@
+ 	// This test is easier with single frontend worker.
+ 	const frontendConcurrency = 1
+ 	const userID = "test"
+-
+-	f, _ := setupFrontendWithConcurrencyAndServerOptions(t, nil, func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
++	const streamLabel = "pyroscope-test-scheduler-stream"
++
++	var attempts atomic.Int64
++	labelStream := func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (stream grpc.ClientStream, err error) {
++		id := strconv.FormatInt(attempts.Inc(), 10)
++		// Goroutines started by the client inherit the attempt's label.
++		pprof.Do(ctx, pprof.Labels(streamLabel, id), func(ctx context.Context) {
++			stream, err = streamer(ctx, desc, cc, method, opts...)
++		})
++		return stream, err
++	}
++
++	streamGoroutines := func() (map[string]int64, error) {
++		var buf bytes.Buffer
++		if err := pprof.Lookup("goroutine").WriteTo(&buf, 0); err != nil {
++			return nil, err
++		}
++		p, err := profile.Parse(&buf)
++		if err != nil {
++			return nil, err
++		}
++		counts := make(map[string]int64)
++		for _, sample := range p.Sample {
++			for _, id := range sample.Label[streamLabel] {
++				counts[id] += sample.Value[0]
++			}
++		}
++		return counts, nil
++	}
++
++	existing := goleak.IgnoreCurrent()
++	t.Cleanup(func() { goleak.VerifyNone(t, existing) })
++	f, scheduler := setupFrontendWithConcurrencyAndServerOptions(t, nil, func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+ 		return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.SchedulerToFrontendStatus_TOO_MANY_REQUESTS_PER_TENANT}
+-	}, frontendConcurrency)
+-
+-	// Connection will be established on the first roundtrip.
+-	resp, err := f.RoundTripGRPC(user.InjectOrgID(context.Background(), userID), &httpgrpc.HTTPRequest{})
+-	require.NoError(t, err)
+-	require.Equal(t, int(resp.Code), http.StatusTooManyRequests)
+-
+-	// Verify that there is one stream open.
+-	require.Equal(t, 1, checkStreamGoroutines())
+-
+-	// Wait a bit, to make sure that server closes connection.
+-	time.Sleep(1 * time.Second)
+-
+-	// Despite server closing connections, stream-related goroutines still exist.
+-	require.Equal(t, 1, checkStreamGoroutines())
+-
+-	// Another request will work as before, because worker will recreate connection.
+-	resp, err = f.RoundTripGRPC(user.InjectOrgID(context.Background(), userID), &httpgrpc.HTTPRequest{})
+-	require.NoError(t, err)
+-	require.Equal(t, int(resp.Code), http.StatusTooManyRequests)
+-
+-	// There should still be only one stream open, and one goroutine created for it.
+-	// Previously frontend leaked goroutine because stream that received "EOF" due to server closing the connection, never stopped its goroutine.
+-	require.Equal(t, 1, checkStreamGoroutines())
+-}
+-
+-func checkStreamGoroutines() int {
+-	const streamGoroutineStackFrameTrailer = "created by google.golang.org/grpc.newClientStreamWithParams"
+-
+-	buf := make([]byte, 1000000)
+-	stacklen := runtime.Stack(buf, true)
+-
+-	goroutineStacks := string(buf[:stacklen])
+-	return strings.Count(goroutineStacks, streamGoroutineStackFrameTrailer)
+-}
++	}, frontendConcurrency, labelStream)
++
++	roundTrip := func() {
++		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++		defer cancel()
++		resp, err := f.RoundTripGRPC(user.InjectOrgID(ctx, userID), &httpgrpc.HTTPRequest{})
++		require.NoError(t, err)
++		require.Equal(t, http.StatusTooManyRequests, int(resp.Code))
++	}
++
++	streams := func() (active, started int) {
++		scheduler.mu.Lock()
++		defer scheduler.mu.Unlock()
++		for _, count := range scheduler.frontendAddr {
++			started += count
++		}
++		return scheduler.activeStreams, started
++	}
++
++	roundTrip()
++	active, started := streams()
++	require.Equal(t, 1, active)
++	require.Equal(t, 1, started)
++	goroutines, err := streamGoroutines()
++	require.NoError(t, err)
++	require.Positive(t, goroutines["1"], "first client stream must have observable goroutines")
++
++	scheduler.closeClientConnections()
++	// The next request observes the broken stream and triggers the retry.
++	roundTrip()
++	require.EventuallyWithT(t, func(c *assert.CollectT) {
++		active, started := streams()
++		assert.Equal(c, 1, active, "only the replacement scheduler stream should remain")
++		assert.Equal(c, 2, started, "the frontend should open exactly one replacement stream")
++		assert.Equal(c, services.Running, f.State(), "the frontend must still be running")
++		assert.EqualValues(c, 2, attempts.Load(), "the client should start exactly two stream attempts")
++		goroutines, err := streamGoroutines()
++		if assert.NoError(c, err) {
++			assert.Zero(c, goroutines["1"], "old client stream goroutines must exit before frontend shutdown")
++			assert.Positive(c, goroutines["2"], "replacement client stream must still be running")
++		}
++	}, 5*time.Second, 10*time.Millisecond)
++}
