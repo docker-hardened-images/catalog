@@ -98,7 +98,7 @@ grep -qxF "import uuid from 'uuid/v4';" packages/director/src/lib/hash.ts
 sed -i "s#^import uuid from 'uuid/v4';#import { v4 as uuid } from 'uuid';#" packages/director/src/lib/hash.ts
 test -z "$(grep -rn "uuid/v4" packages/*/src)"
 
-# mongodb 7.8.0 (CVE-2026-126837 fix) is pinned by patch/yarn-bumps.json. The 7.x API migration of the
+# mongodb 7.9.0 (CVE-2026-126837 and CVE-2026-126835 fix) is pinned by patch/yarn-bumps.json. The 7.x API migration of the
 # mongo and director sources is applied by patch@v1 steps in the pipeline (patch/mongodb-7.patch and
 # patch/run-timeout-sweep.patch) before this script runs, so the source is already migrated here.
 
@@ -114,7 +114,7 @@ test -x node_modules/esbuild/bin/esbuild
 # also stop checking this package's own .d.ts files, so it stays unset. The workspace sources and
 # screenshots/minio/types.d.ts are still fully type-checked.
 test "$(node -p 'require("typescript/package.json").version')" = 5.9.3
-test "$(node -p 'require("mongodb/package.json").version')" = 7.8.0
+test "$(node -p 'require("mongodb/package.json").version')" = 7.9.0
 test "$(node -p 'require("@types/node/package.json").version')" = 18.19.130
 
 yarn workspace @sorry-cypress/common build
