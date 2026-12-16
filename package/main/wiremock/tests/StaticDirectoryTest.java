@@ -25,6 +25,22 @@ class StaticDirectoryTest {
         {"request":{"method":"GET","url":"/json/wire%20&%20mock%20directory?stub"},
          "response":{"status":201,"body":"stub wins"}}
         """);
+    write(
+        root,
+        "mappings/content-type.json",
+        """
+        {"request":{"method":"POST","url":"/content-type",
+                    "headers":{"Content-Type":{"equalTo":"application/json; charset=utf-8"}}},
+         "response":{"status":200,"body":"content type matched"}}
+        """);
+    write(
+        root,
+        "mappings/content-type-unnormalised.json",
+        """
+        {"request":{"method":"POST","url":"/content-type-unnormalised",
+                    "headers":{"Content-Type":{"equalTo":"application/json; charset=UTF-8"}}},
+         "response":{"status":200,"body":"unexpected unnormalised match"}}
+        """);
 
     WireMockServerRunner server = new WireMockServerRunner();
     server.run("--bind-address", "127.0.0.1", "--port", "0", "--root-dir", root.toString());
@@ -49,6 +65,9 @@ class StaticDirectoryTest {
       check(client, base, "/missing", 404, null);
       check(client, base, "/alias", 404, null);
       System.out.println("Static directory compatibility checks passed");
+      checkContentType(client, base, "/content-type", 200, "content type matched");
+      checkContentType(client, base, "/content-type-unnormalised", 404, null);
+      System.out.println("Content-Type charset matching checks passed");
     } finally {
       server.stop();
     }
@@ -64,6 +83,25 @@ class StaticDirectoryTest {
       HttpClient client, URI base, String path, int expectedStatus, String expectedBody)
       throws Exception {
     var request = HttpRequest.newBuilder(base.resolve(path)).timeout(Duration.ofSeconds(5)).build();
+    check(client, request, expectedStatus, expectedBody);
+  }
+
+  private static void checkContentType(
+      HttpClient client, URI base, String path, int expectedStatus, String expectedBody)
+      throws Exception {
+    var request =
+        HttpRequest.newBuilder(base.resolve(path))
+            .timeout(Duration.ofSeconds(5))
+            .version(HttpClient.Version.HTTP_1_1)
+            .header("Content-Type", "application/json; charset=UTF-8")
+            .POST(HttpRequest.BodyPublishers.ofString("{}"))
+            .build();
+    check(client, request, expectedStatus, expectedBody);
+  }
+
+  private static void check(
+      HttpClient client, HttpRequest request, int expectedStatus, String expectedBody)
+      throws Exception {
     var response = client.send(request, HttpResponse.BodyHandlers.ofString());
     if (response.statusCode() != expectedStatus
         || response.headers().firstValue("location").isPresent()
@@ -71,7 +109,7 @@ class StaticDirectoryTest {
       throw new AssertionError(
           "%s: expected %d and no redirect, got %d (Location: %s), body: %s"
               .formatted(
-                  path,
+                  request.uri(),
                   expectedStatus,
                   response.statusCode(),
                   response.headers().firstValue("location"),
