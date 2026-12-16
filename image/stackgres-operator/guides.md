@@ -24,7 +24,7 @@ definitions for its operator version.
 This Docker Hardened StackGres Operator image includes:
 
 - `patronictl-4` — the Patroni 4 command-line client the operator runs to read and control Patroni 4 clusters, installed
-  as `/usr/bin/patronictl-<version>` (for example `/usr/bin/patronictl-4.1.5` in the `1.19.5` tags)
+  as `/usr/bin/patronictl-<version>` (for example `/usr/bin/patronictl-4.1.6` in the `1.19.5` tags)
 - `patronictl-3` — the Patroni 3 command-line client the operator uses for Patroni 3 clusters, installed as
   `/usr/bin/patronictl-<version>` (for example `/usr/bin/patronictl-3.3.11` in the `1.19.5` tags)
 
@@ -34,8 +34,8 @@ SGClusters whose Patroni configuration (`spec.configurations.patroni.initialConf
 To check a client version:
 
 ```bash
-$ docker run --rm --entrypoint /usr/bin/patronictl-4.1.5 dhi.io/stackgres-operator:1.19.5 version
-patronictl version 4.1.5
+$ docker run --rm --entrypoint /usr/bin/patronictl-4.1.6 dhi.io/stackgres-operator:1.19.5 version
+patronictl version 4.1.6
 ```
 
 ## Install StackGres with Helm
@@ -176,7 +176,7 @@ there at startup. Use `--tmpfs /tmp:exec` instead. With a `noexec` `/tmp`, the o
   `/usr/lib/jvm/java-21`, and doesn't carry the UBI-specific environment variables.
 - **Shell and tools:** Runtime variants keep `/bin/sh` for the launcher script (dash on Debian, BusyBox on Alpine) but
   don't include bash, a package manager, or `curl`.
-- **Patroni clients:** The image ships patronictl 4.1.5 and 3.3.11 on Python 3.13 instead of upstream's three clients
+- **Patroni clients:** The image ships patronictl 4.1.6 and 3.3.11 on Python 3.13 instead of upstream's three clients
   (3.2.2, 3.3.3, and 4.1.4). Patroni 3 clusters, including those on 3.2.2, use the 3.3 client.
 - **FIPS variants:** FIPS variants set `JAVA_TOOL_OPTIONS` and `JDK_JAVA_OPTIONS` to run Java with the Bouncy Castle
   FIPS provider in approved-only mode. Keep both variables when you add JVM options; add options through `JAVA_OPTS` or
