@@ -1,0 +1,90 @@
+Subject: Use AES-GCM with Go-generated nonces for cookies and sessions in strict FIPS mode
+
+Go rejects both CFB and caller-supplied GCM nonces under GODEBUG=fips140=only.
+Use the same GCM helper for CSRF cookies, session cookies and Redis tickets.
+Go prepends the nonce just as the Redis store expects. In the session tests,
+read the configured secret so the file-backed case signs with the real key.
+
+Origin: DHI-internal (strict Go FIPS compatibility)
+Base-Tree: git https://github.com/oauth2-proxy/oauth2-proxy ea755ac07aa200acc22e02f95d25b91de6c9fe20
+Verify: cmd `GODEBUG=fips140=only go test -count=1 ./pkg/cookies ./pkg/sessions/cookie ./pkg/sessions/persistence` expect "ok"
+Forwarded: no (DHI FIPS builds change the cookie format)
+Drop-When: never: remove once upstream supports cookie and Redis session round trips in strict Go FIPS mode
+
+--- a/pkg/cookies/csrf.go
++++ b/pkg/cookies/csrf.go
+@@ -327,3 +327,3 @@ func makeCipher(opts *options.Cookie) (encryption.Cipher, error) {
+ 	}
+-	return encryption.NewCFBCipher(encryption.SecretBytes(secret))
++	return encryption.NewGCMCipher(encryption.SecretBytes(secret))
+ }
+--- a/pkg/encryption/cipher.go
++++ b/pkg/encryption/cipher.go
+@@ -88,3 +88,3 @@ func (c *cfbCipher) Decrypt(ciphertext []byte) ([]byte, error) {
+ type gcmCipher struct {
+-	cipher.Block
++	aead cipher.AEAD
+ }
+@@ -97,8 +97,3 @@ func NewGCMCipher(secret []byte) (Cipher, error) {
+ 	}
+-	return &gcmCipher{Block: c}, err
+-}
+-
+-// Encrypt with AES GCM on raw bytes
+-func (c *gcmCipher) Encrypt(value []byte) ([]byte, error) {
+-	gcm, err := cipher.NewGCM(c.Block)
++	aead, err := cipher.NewGCMWithRandomNonce(c)
+ 	if err != nil {
+@@ -106,10 +101,8 @@ func (c *gcmCipher) Encrypt(value []byte) ([]byte, error) {
+ 	}
+-	nonce := make([]byte, gcm.NonceSize())
+-	if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
+-		return nil, err
+-	}
+-	// Using nonce as Seal's dst argument results in it being the first
+-	// chunk of bytes in the ciphertext. Decrypt retrieves the nonce/IV from this.
+-	ciphertext := gcm.Seal(nonce, nonce, value, nil)
+-	return ciphertext, nil
++	return &gcmCipher{aead: aead}, nil
++}
++
++// Seal generates and prepends the nonce, preserving the Redis session format.
++func (c *gcmCipher) Encrypt(value []byte) ([]byte, error) {
++	return c.aead.Seal(nil, nil, value, nil), nil
+ }
+@@ -118,18 +111,3 @@ func (c *gcmCipher) Encrypt(value []byte) ([]byte, error) {
+ func (c *gcmCipher) Decrypt(ciphertext []byte) ([]byte, error) {
+-	gcm, err := cipher.NewGCM(c.Block)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	nonceSize := gcm.NonceSize()
+-	if len(ciphertext) < nonceSize {
+-		return nil, fmt.Errorf("encrypted value should be at least %d bytes, but is only %d bytes", nonceSize, len(ciphertext))
+-	}
+-	nonce, ciphertext := ciphertext[:nonceSize], ciphertext[nonceSize:]
+-
+-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
+-	if err != nil {
+-		return nil, err
+-	}
+-	return plaintext, nil
++	return c.aead.Open(nil, nil, ciphertext, nil)
+ }
+--- a/pkg/sessions/cookie/session_store.go
++++ b/pkg/sessions/cookie/session_store.go
+@@ -168,3 +168,3 @@ func NewCookieSessionStore(opts *options.SessionOptions, cookieOpts *options.Coo
+ 	}
+-	cipher, err := encryption.NewCFBCipher(encryption.SecretBytes(secret))
++	cipher, err := encryption.NewGCMCipher(encryption.SecretBytes(secret))
+ 	if err != nil {
+--- a/pkg/sessions/tests/session_store_tests.go
++++ b/pkg/sessions/tests/session_store_tests.go
+@@ -422,3 +422,5 @@ func SessionStoreInterfaceTests(in *testInput) {
+ 				broken := "BrokenSessionFromADifferentSessionImplementation"
+-				value, err := encryption.SignedValue(in.cookieOpts.Secret, in.cookieOpts.Name, []byte(broken), time.Now())
++				secret, err := in.cookieOpts.GetSecret()
++				Expect(err).ToNot(HaveOccurred())
++				value, err := encryption.SignedValue(secret, in.cookieOpts.Name, []byte(broken), time.Now())
+ 				Expect(err).ToNot(HaveOccurred())
