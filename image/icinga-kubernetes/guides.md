@@ -12,23 +12,31 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 
 ## Choose a tag
 
-The tags `0`, `0.4`, and `0.4.0` are based on Debian 13. Add `-alpine` for the Alpine 3.24 based image, for example
-`0.4-alpine`. Add `-dev`, `-fips`, or `-fips-dev` for the other variants, for example `0.4-fips` or `0.4-alpine-fips`.
+The tags `0`, `0.5`, and `0.5.0` are based on Debian 13. Add `-alpine` for the Alpine 3.24 based image, for example
+`0.5-alpine`. Add `-dev`, `-fips`, or `-fips-dev` for the other variants, for example `0.5-fips` or `0.5-alpine-fips`.
 
-The `0` tag moves to each new 0.x minor release. At startup, Icinga for Kubernetes compares the schema version stored in
-the `kubernetes_schema` table with the version the release expects. If they differ, it logs `Dropping schema`, drops
-every table in the database, imports the new schema, and synchronizes the cluster again. Only what the cluster still
-holds comes back: favorites and settings saved in Icinga for Kubernetes Web are lost, and the web interface shows
-incomplete data until the sync finishes. The Icinga for Kubernetes Web module must also match the new release. Pin `0.4`
-to avoid an unplanned re-sync, and move to a new minor release together with the web module. Because every table in the
-database is dropped, give Icinga for Kubernetes a database of its own.
+The `0` tag moves to new 0.x minor releases. Pin `0.5` if you want to schedule minor upgrades yourself. Starting with
+0.5, the daemon applies pending database migrations at startup rather than dropping and reimporting the whole schema.
+
+Before upgrading an existing installation, stop every daemon instance that shares the database, then back up the
+database. Start one upgraded instance and wait for its schema migration to finish before starting the others. On MySQL
+or MariaDB, the 0.5.0 migration records `v0.5.0` with `success` set to `y` in `kubernetes_schema` when it finishes. See
+the
+[upstream upgrade procedure](https://github.com/Icinga/icinga-kubernetes/blob/v0.5.0/doc/02-Installation.md#upgrading-an-existing-installation).
+
+Upgrade Icinga for Kubernetes Web to a version that supports the new schema. If you need to roll back, restore the
+pre-upgrade backup before starting 0.4: it drops tables when the schema version differs.
 
 ## Start an Icinga for Kubernetes image
 
 Icinga for Kubernetes is a background daemon and listens on no port. It reads the Kubernetes API with get, list, and
-watch permissions on all resources, and writes what it finds into a MySQL or MariaDB database, where
-[Icinga for Kubernetes Web](https://icinga.com/docs/icinga-kubernetes-web/latest/) reads it. PostgreSQL is not
-supported. On first start, the daemon imports its database schema into the empty database.
+watch permissions on all resources, and writes what it finds into a MySQL, MariaDB, or PostgreSQL database, where
+[Icinga for Kubernetes Web](https://icinga.com/docs/icinga-kubernetes-web/latest/) reads it. On first start, the daemon
+imports its schema into the empty database.
+
+The examples below use MariaDB. To use PostgreSQL, use version 18 or later built with ICU support, create the database
+with UTF-8 encoding, and set `database.type` to `pgsql`. See the
+[upstream PostgreSQL setup](https://github.com/Icinga/icinga-kubernetes/blob/v0.5.0/doc/02-Installation.md#setting-up-a-postgresql-database).
 
 The daemon reads its configuration from `/config.yml` and from `ICINGA_FOR_KUBERNETES_*` environment variables, as with
 the upstream image. For every option, see the
@@ -38,7 +46,7 @@ the upstream image. For every option, see the
 docker run --rm dhi.io/icinga-kubernetes:0 --version
 ```
 
-The first line of the output is `Icinga Kubernetes version: 0.4.0`.
+The first line reports the version, for example `Icinga for Kubernetes version: 0.5.0`.
 
 ### Run with Docker outside the cluster
 
@@ -96,24 +104,24 @@ docker run -d --name icinga-kubernetes --network icinga \
 ```
 
 Set `KUBECONFIG` when you mount the kubeconfig at `/.kube/config`, as the upstream documentation does: without it,
-neither this image nor the upstream image reads that path, and the daemon exits with
-`no configuration provided: set KUBECONFIG environment variable or --kubeconfig CLI flag to a kubeconfig file with cluster access configured`.
-Without `KUBECONFIG` or `--kubeconfig`, both images read `/var/empty/.kube/config`, so a deployment that mounts the
-kubeconfig there keeps its mount path. The file must still be readable by UID 65532: a `0600` kubeconfig owned by
-upstream's UID 1001 stops the daemon with `permission denied`, so give it group 65532 and mode `0640` as shown above.
-The API server address in the kubeconfig must be reachable from the container.
+neither this image nor the upstream image reads that path. After connecting to the database, the daemon reports
+`No configuration provided` if it finds no kubeconfig and is not running inside a cluster. Without `KUBECONFIG` or
+`--kubeconfig`, both images read `/var/empty/.kube/config`, so a deployment that mounts the kubeconfig there keeps its
+mount path. The file must still be readable by UID 65532: a `0600` kubeconfig owned by upstream's UID 1001 stops the
+daemon with `permission denied`, so give it group 65532 and mode `0640` as shown above. The API server address in the
+kubeconfig must be reachable from the container.
 
-`docker logs icinga-kubernetes` shows the start of the sync. `Conntected` is how the daemon spells it:
+`docker logs icinga-kubernetes` shows the connection and schema import on first start:
 
 ```text
-Starting Icinga for Kubernetes (0.4.0)
-Conntected to https://<your-api-server>
+Starting Icinga for Kubernetes
 Connecting to database
-Importing schema
+Using Kubernetes API server
+Importing initial database schema
 ```
 
-Without a Prometheus server, the log also shows `cannot auto-detect prometheus: no Prometheus service found`. The daemon
-keeps running and skips the metrics sync; to enable it, set `url` in the `prometheus` section of `config.yml`.
+Without a Prometheus server, the log may also show `Cannot auto-detect prometheus`. The daemon keeps running and skips
+the metrics sync; to enable it, set `url` in the `prometheus` section of `config.yml`.
 
 Check that the schema was imported and the namespaces were synchronized:
 
@@ -122,8 +130,8 @@ docker exec mariadb-icinga mariadb -uroot -proot-secret kubernetes \
   -e 'SELECT version, success FROM kubernetes_schema; SELECT name FROM namespace;'
 ```
 
-The output lists schema version `0.4.0` with `success` set to `y`, and the namespaces of your cluster, such as `default`
-and `kube-system`.
+The output lists schema version `v0.5.0` with `success` set to `y`, and the namespaces of your cluster, such as
+`default` and `kube-system`.
 
 ### Environment variables
 
@@ -165,7 +173,7 @@ The daemon keeps the existing schema, and `SELECT name FROM cluster` in the data
 
 Upstream's primary deployment runs the daemon in the cluster it monitors, with a service account. This manifest follows
 the upstream
-[sample configuration](https://github.com/Icinga/icinga-kubernetes/blob/v0.4.0/icinga-kubernetes.example.yml) with the
+[sample configuration](https://github.com/Icinga/icinga-kubernetes/blob/v0.5.0/icinga-kubernetes.example.yml) with the
 image changed to `dhi.io/icinga-kubernetes:0`. It reads the database password from a secret instead of the ConfigMap.
 The ConfigMap expects a MySQL or MariaDB server that is reachable as `mysql` from the `icinga` namespace and has the
 `kubernetes` database and user; change `host` and the credentials for your database.
@@ -268,9 +276,10 @@ kubectl -n icinga wait --for=condition=Ready pod/icinga-for-kubernetes --timeout
 kubectl -n icinga logs -f icinga-for-kubernetes
 ```
 
-Inside the cluster, the daemon uses the service account and needs no kubeconfig. The log shows `Conntected to` with the
-address of the cluster's `kubernetes` service, for example `https://10.43.0.1:443`, followed by `Importing schema` on an
-empty database. The daemon writes no files, so `readOnlyRootFilesystem: true` needs no extra volumes.
+Inside the cluster, the daemon uses the service account and needs no kubeconfig. The log shows
+`Using Kubernetes API server` with the address of the cluster's `kubernetes` service, for example
+`https://10.43.0.1:443`, followed by `Importing initial database schema` on an empty database. The daemon writes no
+files, so `readOnlyRootFilesystem: true` needs no extra volumes.
 
 ## Non-hardened images vs. Docker Hardened Images
 
