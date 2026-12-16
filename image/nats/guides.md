@@ -22,6 +22,13 @@ Run the following command and replace `<tag>` with the image variant you want to
 docker run -d --name nats dhi.io/nats:<tag>
 ```
 
+### FIPS server identity and auth callouts
+
+In NATS 2.15.4, both FIPS variants (`-fips` and `-fips-dev`) support the default Ed25519 server identity. The selected
+Go Cryptographic Module cannot generate ML-DSA identities or sign ML-DSA auth callouts. An ML-DSA-only
+`allowed_algorithms` policy causes startup to fail without falling back to Ed25519. Before migrating, check whether your
+deployment requires ML-DSA for either use.
+
 ## Common NATS use cases
 
 ### Creating a NATS cluster
