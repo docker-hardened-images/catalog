@@ -1,0 +1,156 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-keto
+variant: runtime
+tags:
+  - 26.2.0-alpine3.24
+  - 26.2.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: e4393662cd2e744deeb79de77669e07b6ccf51f3
+  GOLANG_MAJOR_MINOR_VERSION: "1.26"
+  GOLANG_VERSION: 1.26.12-r2
+  PACKAGE_NAME: keto
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "26.2"
+  SEMVER_MAJOR_VERSION: "26"
+  SEMVER_VERSION: 26.2.0
+  VERSION: 26.2.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: keto
+      work-dir: /go/src/github.com/ory/keto
+      environment:
+        GOFLAGS: -buildvcs=false
+      contents:
+        packages:
+          - bash
+          - build-base
+          - ca-certificates-bundle
+          - sqlite-dev
+          - golang-1.26=1.26.12-r2
+          - golang-1.26-oci-config=1.26.12-r2
+        files:
+          - url: git+https://github.com/ory/keto.git#v26.2.0
+            checksum: e4393662cd2e744deeb79de77669e07b6ccf51f3
+            path: /go/src/github.com/ory/keto
+            spdx:
+              name: keto
+              version: 26.2.0
+              packages:
+                - name: keto
+                  purl: pkg:golang/github.com/ory/keto@26.2.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/mod@v0.42.0
+              - golang.org/x/text@v0.44.0
+              - golang.org/x/crypto@v0.59.0
+              - golang.org/x/net@v0.62.0
+              - google.golang.org/grpc@v1.83.1
+              - github.com/jackc/pgx/v5@v5.9.2
+              - github.com/nyaruka/phonenumbers@v1.8.1
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.47.0
+              - go.opentelemetry.io/otel/exporters/zipkin@v1.47.0
+            tidy: true
+        - uses: go/hermetic@v1
+        - name: test
+          environment:
+            CGO_ENABLED: "1"
+            GODEBUG: ""
+          runs: |
+            set -eux -o pipefail
+
+            go test -short -count=1 -tags sqlite,libsqlite3 ./...
+        - name: build keto
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -s
+              - -w
+              - -X github.com/ory/keto/internal/driver/config.Version=v26.2.0
+              - -X github.com/ory/keto/internal/driver/config.Commit=e4393662cd2e744deeb79de77669e07b6ccf51f3
+              - -X github.com/ory/keto/internal/driver/config.Date=$(date -u -d @${SOURCE_DATE_EPOCH} +%Y-%m-%dT%H:%M:%SZ)
+            output: ${target.dir}/usr/bin/keto
+            tags: sqlite,libsqlite3
+        - name: build keto dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -X github.com/ory/keto/internal/driver/config.Version=v26.2.0
+              - -X github.com/ory/keto/internal/driver/config.Commit=e4393662cd2e744deeb79de77669e07b6ccf51f3
+              - -X github.com/ory/keto/internal/driver/config.Date=$(date -u -d @${SOURCE_DATE_EPOCH} +%Y-%m-%dT%H:%M:%SZ)
+            output: ${target.dir}/usr/bin/keto-dev
+            strip: false
+            tags: sqlite,libsqlite3
+        - name: verify binaries
+          environment:
+            WANT_FIPS: "false"
+          runs: |
+            set -eux -o pipefail
+
+            for bin in keto keto-dev; do
+              path="${target.dir}/usr/bin/${bin}"
+              "${path}" version | grep -x "Version:[[:space:]]*v26.2.0" > /dev/null
+              readelf -d "${path}" | grep 'NEEDED.*\[libsqlite3\.so\.0\]' > /dev/null
+              if [ "${WANT_FIPS}" = "true" ]; then
+                go version -m "${path}" | grep -E '^[[:space:]]+build[[:space:]]+GOFIPS140=v' > /dev/null
+              elif go version -m "${path}" | grep -E '^[[:space:]]+build[[:space:]]+GOFIPS140=v' > /dev/null; then
+                echo "non-FIPS ${bin} carries a GOFIPS140 setting" >&2
+                exit 1
+              fi
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - musl
+              - sqlite-libs
+            description: Ory Keto permission server, an implementation of Google Zanzibar
+            files:
+              - usr/bin/keto
+            formats:
+              - apk
+            license: Apache-2.0
+            name: keto
+            rel: 0
+            subpackages:
+              - depends:
+                  - musl
+                  - sqlite-libs
+                description: Ory Keto permission server (unstripped binary)
+                files:
+                  - path: usr/bin/keto
+                    source: usr/bin/keto-dev
+                name: keto-dev
+            url: https://github.com/ory/keto
+            version: 26.2.0
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/

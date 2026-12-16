@@ -1,0 +1,171 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-keto
+variant: runtime
+tags:
+  - 26.2.0
+  - 26.2.0-r0
+  - 26.2.0-debian13
+  - 26.2.0-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: e4393662cd2e744deeb79de77669e07b6ccf51f3
+  GOLANG_MAJOR_MINOR_VERSION: "1.26"
+  GOLANG_VERSION: 1.26.12-2
+  PACKAGE_NAME: keto
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "26.2"
+  SEMVER_MAJOR_VERSION: "26"
+  SEMVER_VERSION: 26.2.0
+  VERSION: 26.2.0
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: keto
+      work-dir: /go/src/github.com/ory/keto
+      environment:
+        GOFLAGS: -buildvcs=false
+      contents:
+        packages:
+          - bash
+          - binutils
+          - ca-certificates-bundle
+          - coreutils
+          - gcc
+          - grep
+          - libc6-dev
+          - libsqlite3-dev
+          - golang-1.26=1.26.12-2
+          - golang-1.26-oci-config=1.26.12-2
+        files:
+          - url: git+https://github.com/ory/keto.git#v26.2.0
+            checksum: e4393662cd2e744deeb79de77669e07b6ccf51f3
+            path: /go/src/github.com/ory/keto
+            spdx:
+              name: keto
+              version: 26.2.0
+              packages:
+                - name: keto
+                  purl: pkg:golang/github.com/ory/keto@26.2.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/mod@v0.42.0
+              - golang.org/x/text@v0.44.0
+              - golang.org/x/crypto@v0.59.0
+              - golang.org/x/net@v0.62.0
+              - google.golang.org/grpc@v1.83.1
+              - github.com/jackc/pgx/v5@v5.9.2
+              - github.com/nyaruka/phonenumbers@v1.8.1
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.47.0
+              - go.opentelemetry.io/otel/exporters/zipkin@v1.47.0
+            tidy: true
+        - uses: go/hermetic@v1
+        - name: test
+          environment:
+            CGO_ENABLED: "1"
+            GODEBUG: ""
+          runs: |
+            set -eux -o pipefail
+
+            go test -short -count=1 -tags sqlite,libsqlite3 ./...
+        - name: build keto
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -s
+              - -w
+              - -X github.com/ory/keto/internal/driver/config.Version=v26.2.0
+              - -X github.com/ory/keto/internal/driver/config.Commit=e4393662cd2e744deeb79de77669e07b6ccf51f3
+              - -X github.com/ory/keto/internal/driver/config.Date=$(date -u -d @${SOURCE_DATE_EPOCH} +%Y-%m-%dT%H:%M:%SZ)
+            output: ${target.dir}/usr/bin/keto
+            tags: sqlite,libsqlite3
+        - name: build keto dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -X github.com/ory/keto/internal/driver/config.Version=v26.2.0
+              - -X github.com/ory/keto/internal/driver/config.Commit=e4393662cd2e744deeb79de77669e07b6ccf51f3
+              - -X github.com/ory/keto/internal/driver/config.Date=$(date -u -d @${SOURCE_DATE_EPOCH} +%Y-%m-%dT%H:%M:%SZ)
+            output: ${target.dir}/usr/bin/keto-dev
+            strip: false
+            tags: sqlite,libsqlite3
+        - name: verify binaries
+          environment:
+            WANT_FIPS: "false"
+          runs: |
+            set -eux -o pipefail
+
+            for bin in keto keto-dev; do
+              path="${target.dir}/usr/bin/${bin}"
+              "${path}" version | grep -x "Version:[[:space:]]*v26.2.0" > /dev/null
+              readelf -d "${path}" | grep 'NEEDED.*\[libsqlite3\.so\.0\]' > /dev/null
+              if [ "${WANT_FIPS}" = "true" ]; then
+                go version -m "${path}" | grep -E '^[[:space:]]+build[[:space:]]+GOFIPS140=v' > /dev/null
+              elif go version -m "${path}" | grep -E '^[[:space:]]+build[[:space:]]+GOFIPS140=v' > /dev/null; then
+                echo "non-FIPS ${bin} carries a GOFIPS140 setting" >&2
+                exit 1
+              fi
+            done
+        - name: stage the sbom record
+          runs: |
+            set -eux -o pipefail
+
+            grep -qF '"pkg:golang/github.com/ory/keto@26.2.0"' /opt/docker/sbom/keto/.spdx.keto.json
+            mkdir -p "${target.dir}/opt/docker/sbom" "${target.dir}/opt/docker/sbom-dev"
+            cp -a /opt/docker/sbom/keto "${target.dir}/opt/docker/sbom/"
+            cp -a /opt/docker/sbom/keto "${target.dir}/opt/docker/sbom-dev/"
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - libc6
+              - libsqlite3-0
+            description: Ory Keto permission server, an implementation of Google Zanzibar
+            files:
+              - usr/bin/keto
+              - opt/docker/sbom/keto/.spdx.keto.json
+            formats:
+              - deb
+            license: Apache-2.0
+            name: keto
+            rel: 0
+            subpackages:
+              - depends:
+                  - libc6
+                  - libsqlite3-0
+                description: Ory Keto permission server (unstripped binary)
+                files:
+                  - path: usr/bin/keto
+                    source: usr/bin/keto-dev
+                  - path: opt/docker/sbom/keto/.spdx.keto.json
+                    source: opt/docker/sbom-dev/keto/.spdx.keto.json
+                name: keto-dev
+            url: https://github.com/ory/keto
+            version: 26.2.0
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
