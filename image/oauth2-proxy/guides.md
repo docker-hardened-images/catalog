@@ -12,19 +12,29 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 
 ## Start an OAuth2 Proxy instance
 
-Run the following command and replace `<tag>` with the image variant you want to run.
+Replace `<tag>` with the image variant you want to run and supply your OAuth provider's client ID and secret. For a new
+deployment, generate a cookie secret once and store it securely. Use the same value on every replica and across
+restarts.
+
+```bash
+export OAUTH2_PROXY_COOKIE_SECRET="$(openssl rand -base64 32 | tr '+/' '-_')"
+```
+
+The following example returns HTTP 200 after authentication. Replace `static://200` with the URL of your upstream
+service as seen from the container.
 
 ```
-$ docker run -d -p 4180:4180 dhi.io/oauth2-proxy:<tag> \
+$ docker run -d -p 127.0.0.1:4180:4180 -e OAUTH2_PROXY_COOKIE_SECRET dhi.io/oauth2-proxy:<tag> \
+  --http-address=0.0.0.0:4180 \
   --provider=google \
   --client-id=your-client-id \
   --client-secret=your-client-secret \
-  --cookie-secret=your-cookie-secret \
   --email-domain="*" \
-  --upstream=http://localhost:8080
+  --upstream=static://200
 ```
 
-If your upstream service is running on a different host or port, adjust the `--upstream` flag accordingly.
+Check that the proxy is running at `http://localhost:4180/ping`. Stop the container before trying another example on the
+same port.
 
 ## Common OAuth2 Proxy use cases
 
@@ -33,13 +43,14 @@ If your upstream service is running on a different host or port, adjust the `--u
 You can configure OAuth2 Proxy using environment variables instead of command-line flags:
 
 ```
-$ docker run -d -p 4180:4180 \
+$ docker run -d -p 127.0.0.1:4180:4180 \
   -e OAUTH2_PROXY_CLIENT_ID=your-client-id \
   -e OAUTH2_PROXY_CLIENT_SECRET=your-client-secret \
-  -e OAUTH2_PROXY_COOKIE_SECRET=your-cookie-secret \
+  -e OAUTH2_PROXY_COOKIE_SECRET \
+  -e OAUTH2_PROXY_HTTP_ADDRESS=0.0.0.0:4180 \
   -e OAUTH2_PROXY_PROVIDER=google \
-  -e OAUTH2_PROXY_EMAIL_DOMAINS=* \
-  -e OAUTH2_PROXY_UPSTREAMS=http://localhost:8080 \
+  -e OAUTH2_PROXY_EMAIL_DOMAINS="*" \
+  -e OAUTH2_PROXY_UPSTREAMS=static://200 \
   dhi.io/oauth2-proxy:<tag>
 ```
 
@@ -57,33 +68,25 @@ Key environment variables include:
 Example Docker Compose configuration for OAuth2 Proxy with an upstream service:
 
 ```yaml
-version: '3.8'
-
 services:
   oauth2-proxy:
     image: dhi.io/oauth2-proxy:<tag>
-    container_name: oauth2-proxy
     ports:
-      - "4180:4180"
+      - "127.0.0.1:4180:4180"
     environment:
       OAUTH2_PROXY_CLIENT_ID: your-client-id
       OAUTH2_PROXY_CLIENT_SECRET: your-client-secret
-      OAUTH2_PROXY_COOKIE_SECRET: your-cookie-secret
+      OAUTH2_PROXY_COOKIE_SECRET: ${OAUTH2_PROXY_COOKIE_SECRET:?Set the cookie secret first}
       OAUTH2_PROXY_PROVIDER: google
       OAUTH2_PROXY_EMAIL_DOMAINS: "*"
-      OAUTH2_PROXY_UPSTREAMS: http://upstream:8080
+      OAUTH2_PROXY_UPSTREAMS: http://upstream:80
     command:
       - --http-address=0.0.0.0:4180
-      - --skip-auth-route=^/healthz$
     depends_on:
       - upstream
 
   upstream:
     image: nginx:alpine
-    container_name: upstream
-    ports:
-      - "8080:8080"
-    command: ["nginx", "-g", "daemon off;"]
 ```
 
 ### Configure authentication options
@@ -91,13 +94,12 @@ services:
 OAuth2 Proxy supports multiple configuration options for fine-tuning authentication:
 
 ```
-$ docker run -d -p 4180:4180 dhi.io/oauth2-proxy:<tag> \
+$ docker run -d -p 127.0.0.1:4180:4180 -e OAUTH2_PROXY_COOKIE_SECRET dhi.io/oauth2-proxy:<tag> \
   --provider=github \
   --client-id=your-client-id \
   --client-secret=your-client-secret \
-  --cookie-secret=your-cookie-secret \
   --email-domain="*" \
-  --upstream=http://localhost:8080 \
+  --upstream=static://200 \
   --http-address=0.0.0.0:4180 \
   --skip-auth-route=^/healthz$
 ```
@@ -110,8 +112,19 @@ Key configuration options include:
 - `--cookie-secret`: Secret for cookie encryption
 - `--email-domain`: Allowed email domains
 - `--upstream`: Upstream service(s) to proxy
-- `--http-address`: Address to listen on (default: `0.0.0.0:4180`)
+- `--http-address`: Address to listen on (default `127.0.0.1:4180`)
 - `--skip-auth-route`: Regex for unauthenticated routes (e.g., `^/healthz$`)
+
+### Upgrade FIPS deployments
+
+The FIPS variants use AES-GCM for CSRF and session cookies, including when you set `GODEBUG=fips140=only`. When
+upgrading from a build that used AES-CFB, switch traffic to the new replicas together. Mixing cookie formats can
+interrupt sign-in. Users with cookie-backed sessions must sign in again, and anyone partway through sign-in must restart
+it. Existing Redis sessions remain usable if you keep the same cookie secret and Redis data.
+
+Rotate the cookie secret before it reaches the
+[AES-GCM limit of 2³² messages per key](https://pkg.go.dev/crypto/cipher#NewGCMWithRandomNonce). Count both CSRF and
+session cookies across all replicas that share the secret.
 
 ## Non-hardened images vs Docker Hardened Images
 
@@ -138,7 +151,6 @@ The hardened images intended for runtime don't contain a shell nor any tools for
 applications built with Docker Hardened Images include:
 
 - [Docker Debug](https://docs.docker.com/reference/cli/docker/debug/) to attach to containers
-- Docker's Image Mount feature to mount debugging tools
 - Ecosystem-specific debugging approaches
 
 Docker Debug provides a shell, common debugging tools, and lets you install other tools in an ephemeral, writable layer
@@ -148,14 +160,6 @@ For example, you can use Docker Debug:
 
 ```
 docker debug <image-name>
-```
-
-or mount debugging tools with the Image Mount feature:
-
-```
-docker run --rm -it --pid container:my-image \
-  --mount=type=image,source=dhi.io/busybox,destination=/dbg,ro \
-  dhi.io/oauth2-proxy:<tag> /dbg/bin/sh
 ```
 
 ## Image variants
