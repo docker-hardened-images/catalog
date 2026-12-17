@@ -1,0 +1,249 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-microsoft-retina-init
+variant: runtime
+tags:
+  - 1.3.3-alpine3.24
+  - 1.3.3-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  BPFTOOL_LIBBPF_MAJOR_VERSION: "1"
+  BPFTOOL_LIBBPF_MINOR_VERSION: "8"
+  BPFTOOL_LIBBPF_VERSION: 1.8.0
+  BPFTOOL_SHA256: fed76b7acb54d810cc3982eb6394726010114977542fd146695887a7d904b60c
+  BPFTOOL_VERSION: 7.8.1
+  COMMIT_SHA: 133ada20f2c2ec32d3d2f9da57c9105c1cd70fd1
+  GOLANG_VERSION: 1.26.12-r2
+  PACKAGE_NAME: microsoft-retina-init-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.3"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.3.3
+  VERSION: 1.3.3
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: microsoft-retina-init-1
+      work-dir: /go/src/github.com/microsoft/retina
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - build-base
+          - coreutils
+          - findutils
+          - sed
+          - grep
+          - make
+          - pkgconf
+          - jq
+          - clang22
+          - llvm22
+          - elfutils-dev
+          - zlib-dev
+          - libcap-dev
+          - linux-headers
+          - golang-1.26=1.26.12-r2
+          - golang-1.26-oci-config=1.26.12-r2
+        files:
+          - url: git+https://github.com/microsoft/retina.git#v1.3.3
+            checksum: 133ada20f2c2ec32d3d2f9da57c9105c1cd70fd1
+            path: /go/src/github.com/microsoft/retina
+            spdx:
+              name: microsoft-retina-init
+              version: 1.3.3
+              packages:
+                - name: microsoft-retina
+                  purl: pkg:golang/github.com/microsoft/retina@1.3.3
+                  license: MIT AND (LGPL-2.1-only OR BSD-2-Clause)
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/libbpf/libbpf/v1.5.0/LICENSE
+            checksum: sha256:847f4addbd56e2d5be20c4ea0845e972672fc07b755fadaae5f7abd35d71e349
+            path: ${source.dir}/retina-vendored-libbpf/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/libbpf/libbpf/v1.5.0/LICENSE.BSD-2-Clause
+            checksum: sha256:e1638b9a0c68ca90fad3df1d6b4e430804d2fbdc15e58d02cffddfae38953bbf
+            path: ${source.dir}/retina-vendored-libbpf/LICENSE.BSD-2-Clause
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/libbpf/libbpf/v1.5.0/LICENSE.LGPL-2.1
+            checksum: sha256:0b9a4febcdee6de55872501d5c1a8f5d8b0d1650cd4d5351995ceb22e889f8ca
+            path: ${source.dir}/retina-vendored-libbpf/LICENSE.LGPL-2.1
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - go.etcd.io/etcd/client/pkg/v3@v3.6.14
+              - golang.org/x/net@v0.64.0
+              - github.com/go-openapi/swag/yamlutils@v0.30.1
+            download: true
+        - name: generate filter ebpf object
+          work-dir: /go/src/github.com/microsoft/retina/pkg/plugin/filter
+          environment:
+            GOPACKAGE: filter
+          runs: |
+            set -eux -o pipefail
+
+            grep -qx '#define LIBBPF_MAJOR_VERSION 1' ../lib/common/libbpf/_src/libbpf_version.h
+            grep -qx '#define LIBBPF_MINOR_VERSION 5' ../lib/common/libbpf/_src/libbpf_version.h
+            go tool bpf2go -cc /usr/lib/llvm22/bin/clang -strip /usr/lib/llvm22/bin/llvm-strip \
+              -cflags "-g -O2 -Wall -D__TARGET_ARCH_${target.arch} -Wall" -target ${target.arch} \
+              -type mapKey filter ./_cprog/retina_filter.c -- -I../lib/_${target.arch} -I../lib/common/libbpf/_src
+            set -- filter_*_bpfel.o
+            test "$#" -eq 1
+            test -s "$1"
+        - name: generate conntrack ebpf object
+          work-dir: /go/src/github.com/microsoft/retina/pkg/plugin/conntrack
+          environment:
+            GOPACKAGE: conntrack
+          runs: |
+            set -eux -o pipefail
+
+            go tool bpf2go -cc /usr/lib/llvm22/bin/clang -strip /usr/lib/llvm22/bin/llvm-strip \
+              -cflags "-g -O2 -Wall -D__TARGET_ARCH_${target.arch} -Wall" -target ${target.arch} \
+              -type ct_v4_key conntrack ./_cprog/conntrack.c -- -I../lib/_${target.arch} -I../lib/common/libbpf/_src \
+              -I../lib/common/libbpf/_include/linux -I../lib/common/libbpf/_include/uapi/linux \
+              -I../lib/common/libbpf/_include/asm
+            set -- conntrack_*_bpfel.o
+            test "$#" -eq 1
+            test -s "$1"
+        - name: test
+          environment:
+            CGO_ENABLED: "0"
+          runs: |
+            set -eux -o pipefail
+
+            go list -deps ./init/retina | grep '^github.com/microsoft/retina/' > /tmp/retina-packages.txt
+            test -s /tmp/retina-packages.txt
+            go test -count=1 -skip '^TestGenerateVmlinuxH$' $(cat /tmp/retina-packages.txt)
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/microsoft/retina/internal/buildinfo.Version=v1.3.3
+            output: ${target.dir}/usr/bin/initretina
+            packages: ./init/retina
+        - name: build dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/microsoft/retina/internal/buildinfo.Version=v1.3.3
+            output: ${target.dir}/usr/bin/initretina-dev
+            packages: ./init/retina
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            for bin in ${target.dir}/usr/bin/initretina ${target.dir}/usr/bin/initretina-dev; do
+              test -x "$bin"
+              go version -m "$bin" > /tmp/buildinfo.txt
+              cat /tmp/buildinfo.txt
+              grep -qx "$(printf '\tpath\tgithub.com/microsoft/retina/init/retina')" /tmp/buildinfo.txt
+              grep -qxF "$(printf '\tbuild\tCGO_ENABLED=0')" /tmp/buildinfo.txt
+              grep -aqF "v1.3.3" "$bin"
+              if grep -qF 'ApplicationInsightsID' /tmp/buildinfo.txt; then
+                echo "$bin: telemetry ID must not be set" >&2
+                exit 1
+              fi
+              if grep -qF 'go.etcd.io/etcd/client/pkg/v3' /tmp/buildinfo.txt; then
+                grep -qE "$(printf '^\tdep\tgo.etcd.io/etcd/client/pkg/v3\tv3.6.1[4-9]')" /tmp/buildinfo.txt
+              fi
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=' /tmp/buildinfo.txt
+              elif grep -q 'GOFIPS140' /tmp/buildinfo.txt; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+            done
+            go version -m ${target.dir}/usr/bin/initretina | grep -qxF "$(printf '\tbuild\t-trimpath=true')"
+            go version -m ${target.dir}/usr/bin/initretina-dev | grep -qF "internal/buildinfo.Version=v1.3.3"
+            if go version -m ${target.dir}/usr/bin/initretina-dev | grep -E -- '-trimpath=true|-w( |"|$)'; then
+              echo "initretina-dev must keep symbols and paths" >&2
+              exit 1
+            fi
+        - name: stage sbom and licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/microsoft/retina
+            spdx=/opt/docker/sbom/microsoft-retina-init/.spdx.microsoft-retina-init.json
+            jq -e --arg v '1.3.3' '[.packages[]
+              | select(.name == "microsoft-retina" and .versionInfo == $v
+                and .licenseDeclared == "MIT AND (LGPL-2.1-only OR BSD-2-Clause)"
+                and any(.externalRefs[]?; .referenceLocator == "pkg:golang/github.com/microsoft/retina@" + $v))] | length == 1' "$spdx"
+            grep -qF 'MIT License' "$src/LICENSE"
+            grep -qF 'Copyright (c) Microsoft Corporation.' "$src/LICENSE"
+            test -s "$src/NOTICE.txt"
+            install -d ${target.dir}/opt/docker/sbom ${target.dir}/opt/docker/sbom-dev
+            cp -a /opt/docker/sbom/microsoft-retina-init ${target.dir}/opt/docker/sbom/
+            cp -a /opt/docker/sbom/microsoft-retina-init ${target.dir}/opt/docker/sbom-dev/
+            for out in microsoft-retina-init-1 microsoft-retina-init-1-dev; do
+              install -D -m 0644 "$src/LICENSE" ${target.dir}/usr/share/licenses/$out/LICENSE
+              install -D -m 0644 "$src/NOTICE.txt" ${target.dir}/usr/share/licenses/$out/NOTICE.txt
+              for f in LICENSE LICENSE.BSD-2-Clause LICENSE.LGPL-2.1; do
+                test -s ${source.dir}/retina-vendored-libbpf/$f
+                install -D -m 0644 ${source.dir}/retina-vendored-libbpf/$f \
+                  ${target.dir}/usr/share/licenses/$out/retina-vendored-libbpf/$f
+              done
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - bpftool
+              - '!microsoft-retina-init-1-dev'
+              - '!microsoft-retina-init-1-fips'
+              - '!microsoft-retina-init-1-fips-dev'
+            description: Retina init container binary that prepares the BPF filesystem, maps and vmlinux.h
+            files:
+              - usr/bin/initretina
+              - opt/docker/sbom/microsoft-retina-init
+              - usr/share/licenses/microsoft-retina-init-1
+            formats:
+              - apk
+            license: MIT AND (LGPL-2.1-only OR BSD-2-Clause)
+            name: microsoft-retina-init-1
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - bpftool
+                    - '!microsoft-retina-init-1'
+                    - '!microsoft-retina-init-1-fips'
+                    - '!microsoft-retina-init-1-fips-dev'
+                files:
+                  - path: usr/bin/initretina
+                    source: usr/bin/initretina-dev
+                  - path: opt/docker/sbom/microsoft-retina-init
+                    source: opt/docker/sbom-dev/microsoft-retina-init
+                  - usr/share/licenses/microsoft-retina-init-1-dev
+                name: microsoft-retina-init-1-dev
+            url: https://github.com/microsoft/retina
+            version: 1.3.3
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/

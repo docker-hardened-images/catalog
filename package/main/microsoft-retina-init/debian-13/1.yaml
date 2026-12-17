@@ -1,0 +1,372 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-microsoft-retina-init
+variant: runtime
+tags:
+  - 1.3.3
+  - 1.3.3-r0
+  - 1.3.3-debian13
+  - 1.3.3-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  BPFTOOL_LIBBPF_MAJOR_VERSION: "1"
+  BPFTOOL_LIBBPF_MINOR_VERSION: "8"
+  BPFTOOL_LIBBPF_VERSION: 1.8.0
+  BPFTOOL_SHA256: fed76b7acb54d810cc3982eb6394726010114977542fd146695887a7d904b60c
+  BPFTOOL_VERSION: 7.8.1
+  COMMIT_SHA: 133ada20f2c2ec32d3d2f9da57c9105c1cd70fd1
+  GOLANG_MAJOR_MINOR_VERSION: "1.26"
+  GOLANG_VERSION: 1.26.12-2
+  PACKAGE_NAME: microsoft-retina-init-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.3"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.3.3
+  VERSION: 1.3.3
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: microsoft-retina-init-1
+      work-dir: /go/src/github.com/microsoft/retina
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - diffutils
+          - findutils
+          - sed
+          - grep
+          - tar
+          - gzip
+          - make
+          - gcc
+          - libc6-dev
+          - binutils
+          - pkgconf
+          - jq
+          - clang-19
+          - llvm-19
+          - libelf-dev
+          - zlib1g-dev
+          - libcap-dev
+          - golang-1.26=1.26.12-2
+          - golang-1.26-oci-config=1.26.12-2
+        files:
+          - url: git+https://github.com/microsoft/retina.git#v1.3.3
+            checksum: 133ada20f2c2ec32d3d2f9da57c9105c1cd70fd1
+            path: /go/src/github.com/microsoft/retina
+            spdx:
+              name: microsoft-retina-init
+              version: 1.3.3
+              packages:
+                - name: microsoft-retina
+                  purl: pkg:golang/github.com/microsoft/retina@1.3.3
+                  license: MIT AND (LGPL-2.1-only OR BSD-2-Clause)
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/libbpf/libbpf/v1.5.0/LICENSE
+            checksum: sha256:847f4addbd56e2d5be20c4ea0845e972672fc07b755fadaae5f7abd35d71e349
+            path: ${source.dir}/retina-vendored-libbpf/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/libbpf/libbpf/v1.5.0/LICENSE.BSD-2-Clause
+            checksum: sha256:e1638b9a0c68ca90fad3df1d6b4e430804d2fbdc15e58d02cffddfae38953bbf
+            path: ${source.dir}/retina-vendored-libbpf/LICENSE.BSD-2-Clause
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/libbpf/libbpf/v1.5.0/LICENSE.LGPL-2.1
+            checksum: sha256:0b9a4febcdee6de55872501d5c1a8f5d8b0d1650cd4d5351995ceb22e889f8ca
+            path: ${source.dir}/retina-vendored-libbpf/LICENSE.LGPL-2.1
+            uid: 0
+            gid: 0
+          - url: https://github.com/libbpf/bpftool/releases/download/v7.8.1/bpftool-libbpf-v7.8.1-sources.tar.gz
+            checksum: sha256:fed76b7acb54d810cc3982eb6394726010114977542fd146695887a7d904b60c
+            path: ${source.dir}/bpftool-sources.tar.gz
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - go.etcd.io/etcd/client/pkg/v3@v3.6.14
+              - golang.org/x/net@v0.64.0
+              - github.com/go-openapi/swag/yamlutils@v0.30.1
+            download: true
+        - name: generate filter ebpf object
+          work-dir: /go/src/github.com/microsoft/retina/pkg/plugin/filter
+          environment:
+            GOPACKAGE: filter
+          runs: |
+            set -eux -o pipefail
+
+            grep -qx '#define LIBBPF_MAJOR_VERSION 1' ../lib/common/libbpf/_src/libbpf_version.h
+            grep -qx '#define LIBBPF_MINOR_VERSION 5' ../lib/common/libbpf/_src/libbpf_version.h
+            go tool bpf2go -cc /usr/lib/llvm-19/bin/clang -strip /usr/lib/llvm-19/bin/llvm-strip \
+              -cflags "-g -O2 -Wall -D__TARGET_ARCH_${target.arch} -Wall" -target ${target.arch} \
+              -type mapKey filter ./_cprog/retina_filter.c -- -I../lib/_${target.arch} -I../lib/common/libbpf/_src
+            set -- filter_*_bpfel.o
+            test "$#" -eq 1
+            test -s "$1"
+        - name: generate conntrack ebpf object
+          work-dir: /go/src/github.com/microsoft/retina/pkg/plugin/conntrack
+          environment:
+            GOPACKAGE: conntrack
+          runs: |
+            set -eux -o pipefail
+
+            go tool bpf2go -cc /usr/lib/llvm-19/bin/clang -strip /usr/lib/llvm-19/bin/llvm-strip \
+              -cflags "-g -O2 -Wall -D__TARGET_ARCH_${target.arch} -Wall" -target ${target.arch} \
+              -type ct_v4_key conntrack ./_cprog/conntrack.c -- -I../lib/_${target.arch} -I../lib/common/libbpf/_src \
+              -I../lib/common/libbpf/_include/linux -I../lib/common/libbpf/_include/uapi/linux \
+              -I../lib/common/libbpf/_include/asm
+            set -- conntrack_*_bpfel.o
+            test "$#" -eq 1
+            test -s "$1"
+        - name: test
+          environment:
+            CGO_ENABLED: "0"
+          runs: |
+            set -eux -o pipefail
+
+            go list -deps ./init/retina | grep '^github.com/microsoft/retina/' > /tmp/retina-packages.txt
+            test -s /tmp/retina-packages.txt
+            go test -count=1 -skip '^TestGenerateVmlinuxH$' $(cat /tmp/retina-packages.txt)
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/microsoft/retina/internal/buildinfo.Version=v1.3.3
+            output: ${target.dir}/usr/bin/initretina
+            packages: ./init/retina
+        - name: build dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/microsoft/retina/internal/buildinfo.Version=v1.3.3
+            output: ${target.dir}/usr/bin/initretina-dev
+            packages: ./init/retina
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            for bin in ${target.dir}/usr/bin/initretina ${target.dir}/usr/bin/initretina-dev; do
+              test -x "$bin"
+              go version -m "$bin" > /tmp/buildinfo.txt
+              cat /tmp/buildinfo.txt
+              grep -qx "$(printf '\tpath\tgithub.com/microsoft/retina/init/retina')" /tmp/buildinfo.txt
+              grep -qxF "$(printf '\tbuild\tCGO_ENABLED=0')" /tmp/buildinfo.txt
+              grep -aqF "v1.3.3" "$bin"
+              if grep -qF 'ApplicationInsightsID' /tmp/buildinfo.txt; then
+                echo "$bin: telemetry ID must not be set" >&2
+                exit 1
+              fi
+              if grep -qF 'go.etcd.io/etcd/client/pkg/v3' /tmp/buildinfo.txt; then
+                grep -qE "$(printf '^\tdep\tgo.etcd.io/etcd/client/pkg/v3\tv3.6.1[4-9]')" /tmp/buildinfo.txt
+              fi
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=' /tmp/buildinfo.txt
+              elif grep -q 'GOFIPS140' /tmp/buildinfo.txt; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+            done
+            go version -m ${target.dir}/usr/bin/initretina | grep -qxF "$(printf '\tbuild\t-trimpath=true')"
+            go version -m ${target.dir}/usr/bin/initretina-dev | grep -qF "internal/buildinfo.Version=v1.3.3"
+            if go version -m ${target.dir}/usr/bin/initretina-dev | grep -E -- '-trimpath=true|-w( |"|$)'; then
+              echo "initretina-dev must keep symbols and paths" >&2
+              exit 1
+            fi
+        - name: extract bpftool sources
+          runs: |
+            set -eux -o pipefail
+
+            install -d ${source.dir}/bpftool
+            tar -xzf ${source.dir}/bpftool-sources.tar.gz -C ${source.dir}/bpftool --strip-components=1
+            test -f ${source.dir}/bpftool/src/Makefile
+        - name: build bpftool
+          work-dir: ${source.dir}/bpftool/src
+          runs: |
+            set -eux -o pipefail
+
+            make -j"$(nproc)" SKIP_LLVM=1 SKIP_LIBBFD=1 SKIP_CRYPTO=1 CLANG=/nonexistent/clang \
+              LLVM_STRIP=/nonexistent/llvm-strip VMLINUX_BTF= prefix=/usr
+
+            grep -qx "#define LIBBPF_MAJOR_VERSION 1" ../libbpf/src/libbpf_version.h
+            grep -qx "#define LIBBPF_MINOR_VERSION 8" ../libbpf/src/libbpf_version.h
+
+            ./bpftool version > /tmp/bpftool-version.txt
+            cat /tmp/bpftool-version.txt
+            grep -qx "bpftool v7.8.1" /tmp/bpftool-version.txt
+            grep -qx "using libbpf v1.8" /tmp/bpftool-version.txt
+            grep -qE '^features:' /tmp/bpftool-version.txt
+            if grep -E '^features:.*(crypto|llvm|libbfd|skeletons)' /tmp/bpftool-version.txt; then
+              echo "bpftool must be built without crypto, disassembler or skeleton support" >&2
+              exit 1
+            fi
+
+            readelf -d bpftool | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort > /tmp/bpftool-needed.txt
+            printf '%s\n' libc.so.6 libcap.so.2 libelf.so.1 libz.so.1 | sort > /tmp/bpftool-expected.txt
+            diff -u /tmp/bpftool-expected.txt /tmp/bpftool-needed.txt
+
+            install -d /tmp/sign
+            printf '%s\n' \
+              '__attribute__((section("socket"), used)) int probe(void *ctx) { return 0; }' \
+              'char LICENSE[] __attribute__((section("license"), used)) = "GPL";' > /tmp/sign/probe.c
+            /usr/lib/llvm-19/bin/clang -g -O2 -target bpf -c /tmp/sign/probe.c -o /tmp/sign/probe.o
+            printf 'unused\n' > /tmp/sign/key.pem
+            printf 'unused\n' > /tmp/sign/cert.pem
+            if ./bpftool gen skeleton -L -S -k /tmp/sign/key.pem -i /tmp/sign/cert.pem /tmp/sign/probe.o name probe \
+              > /tmp/sign/signed.h 2> /tmp/sign/signed.err; then
+              echo "bpftool signed a program; it must be built without signing support" >&2
+              exit 1
+            fi
+            cat /tmp/sign/signed.err
+            grep -qF 'bpftool was built without signing support' /tmp/sign/signed.err
+
+            install -D -m 0755 bpftool ${target.dir}/usr/sbin/bpftool
+            install -D -m 0755 bpftool ${target.dir}/usr/sbin/bpftool-dev
+            for out in microsoft-retina-init-1 microsoft-retina-init-1-dev; do
+              for f in LICENSE LICENSE.BSD-2-Clause LICENSE.GPL-2.0; do
+                test -s ../$f
+                install -D -m 0644 ../$f ${target.dir}/usr/share/licenses/$out/bpftool/$f
+              done
+              for f in LICENSE LICENSE.BSD-2-Clause LICENSE.LGPL-2.1-only; do
+                test -s ../libbpf/$f
+                install -D -m 0644 ../libbpf/$f ${target.dir}/usr/share/licenses/$out/libbpf/$f
+              done
+            done
+        - uses: spdx@v1
+          with:
+            license: (GPL-2.0-only OR BSD-2-Clause) AND (GPL-2.0-or-later OR BSD-2-Clause) AND GPL-2.0-only WITH Linux-syscall-note
+            name: microsoft-retina-init-bpftool
+            purl: pkg:github/libbpf/bpftool@v7.8.1
+            version: 7.8.1
+        - uses: spdx@v1
+          with:
+            license: LGPL-2.1-only OR BSD-2-Clause
+            name: microsoft-retina-init-libbpf
+            purl: pkg:github/libbpf/libbpf@v1.8.0
+            version: 1.8.0
+        - name: stage bpftool sbom
+          runs: |
+            set -eux -o pipefail
+
+            jq -e --arg v '7.8.1' '[.packages[]
+              | select(.name == "microsoft-retina-init-bpftool" and .versionInfo == $v
+                and .licenseDeclared == "(GPL-2.0-only OR BSD-2-Clause) AND (GPL-2.0-or-later OR BSD-2-Clause) AND GPL-2.0-only WITH Linux-syscall-note"
+                and any(.externalRefs[]?; .referenceLocator == "pkg:github/libbpf/bpftool@v" + $v))] | length == 1' \
+              /opt/docker/sbom/microsoft-retina-init-bpftool/.spdx.microsoft-retina-init-bpftool.json
+            jq -e --arg v '1.8.0' '[.packages[]
+              | select(.name == "microsoft-retina-init-libbpf" and .versionInfo == $v
+                and .licenseDeclared == "LGPL-2.1-only OR BSD-2-Clause"
+                and any(.externalRefs[]?; .referenceLocator == "pkg:github/libbpf/libbpf@v" + $v))] | length == 1' \
+              /opt/docker/sbom/microsoft-retina-init-libbpf/.spdx.microsoft-retina-init-libbpf.json
+            install -d ${target.dir}/opt/docker/sbom ${target.dir}/opt/docker/sbom-dev
+            for name in microsoft-retina-init-bpftool microsoft-retina-init-libbpf; do
+              cp -a /opt/docker/sbom/$name ${target.dir}/opt/docker/sbom/
+              cp -a /opt/docker/sbom/$name ${target.dir}/opt/docker/sbom-dev/
+            done
+        - name: stage sbom and licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/microsoft/retina
+            spdx=/opt/docker/sbom/microsoft-retina-init/.spdx.microsoft-retina-init.json
+            jq -e --arg v '1.3.3' '[.packages[]
+              | select(.name == "microsoft-retina" and .versionInfo == $v
+                and .licenseDeclared == "MIT AND (LGPL-2.1-only OR BSD-2-Clause)"
+                and any(.externalRefs[]?; .referenceLocator == "pkg:golang/github.com/microsoft/retina@" + $v))] | length == 1' "$spdx"
+            grep -qF 'MIT License' "$src/LICENSE"
+            grep -qF 'Copyright (c) Microsoft Corporation.' "$src/LICENSE"
+            test -s "$src/NOTICE.txt"
+            install -d ${target.dir}/opt/docker/sbom ${target.dir}/opt/docker/sbom-dev
+            cp -a /opt/docker/sbom/microsoft-retina-init ${target.dir}/opt/docker/sbom/
+            cp -a /opt/docker/sbom/microsoft-retina-init ${target.dir}/opt/docker/sbom-dev/
+            for out in microsoft-retina-init-1 microsoft-retina-init-1-dev; do
+              install -D -m 0644 "$src/LICENSE" ${target.dir}/usr/share/licenses/$out/LICENSE
+              install -D -m 0644 "$src/NOTICE.txt" ${target.dir}/usr/share/licenses/$out/NOTICE.txt
+              for f in LICENSE LICENSE.BSD-2-Clause LICENSE.LGPL-2.1; do
+                test -s ${source.dir}/retina-vendored-libbpf/$f
+                install -D -m 0644 ${source.dir}/retina-vendored-libbpf/$f \
+                  ${target.dir}/usr/share/licenses/$out/retina-vendored-libbpf/$f
+              done
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            deb:
+              conflicts:
+                - microsoft-retina-init-1-dev
+                - microsoft-retina-init-1-fips
+                - microsoft-retina-init-1-fips-dev
+                - bpftool
+              depends:
+                - libc6
+                - libelf1t64
+                - zlib1g
+                - libcap2
+              replaces:
+                - bpftool
+            description: Retina init container binary that prepares the BPF filesystem, maps and vmlinux.h
+            files:
+              - usr/bin/initretina
+              - usr/sbin/bpftool
+              - opt/docker/sbom/microsoft-retina-init
+              - opt/docker/sbom/microsoft-retina-init-bpftool
+              - opt/docker/sbom/microsoft-retina-init-libbpf
+              - usr/share/licenses/microsoft-retina-init-1
+            formats:
+              - deb
+            license: MIT AND (LGPL-2.1-only OR BSD-2-Clause) AND (GPL-2.0-only OR BSD-2-Clause) AND (GPL-2.0-or-later OR BSD-2-Clause) AND GPL-2.0-only WITH Linux-syscall-note
+            name: microsoft-retina-init-1
+            rel: 0
+            subpackages:
+              - deb:
+                  conflicts:
+                    - microsoft-retina-init-1
+                    - microsoft-retina-init-1-fips
+                    - microsoft-retina-init-1-fips-dev
+                    - bpftool
+                  depends:
+                    - libc6
+                    - libelf1t64
+                    - zlib1g
+                    - libcap2
+                  replaces:
+                    - bpftool
+                files:
+                  - path: usr/bin/initretina
+                    source: usr/bin/initretina-dev
+                  - path: usr/sbin/bpftool
+                    source: usr/sbin/bpftool-dev
+                  - path: opt/docker/sbom/microsoft-retina-init
+                    source: opt/docker/sbom-dev/microsoft-retina-init
+                  - path: opt/docker/sbom/microsoft-retina-init-bpftool
+                    source: opt/docker/sbom-dev/microsoft-retina-init-bpftool
+                  - path: opt/docker/sbom/microsoft-retina-init-libbpf
+                    source: opt/docker/sbom-dev/microsoft-retina-init-libbpf
+                  - usr/share/licenses/microsoft-retina-init-1-dev
+                name: microsoft-retina-init-1-dev
+            url: https://github.com/microsoft/retina
+            version: 1.3.3
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
