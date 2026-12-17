@@ -8,7 +8,7 @@ operations.
 
 - **Complete toolkit**: All essential Temporal administrative tools in one image
 - **Database management**: Tools for both Cassandra and SQL database backends
-- **Modern and legacy**: Includes both the new `temporal` CLI and legacy `tctl`
+- **Temporal CLI**: Includes the `temporal` CLI
 - **Debugging capabilities**: Built-in debugging tools for troubleshooting
 - **Security hardened**: Runs as non-root user with minimal attack surface
 
@@ -17,10 +17,9 @@ operations.
 The admin tools image is built using shared components with the Temporal server image, ensuring consistency and reducing
 duplication. It includes:
 
-- Administrative CLIs (`tctl`, `temporal`)
+- The `temporal` CLI
 - Database schema management tools
 - Debugging utilities
-- Authorization plugins
 - Configuration templates
 
 ### Use Cases

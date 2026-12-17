@@ -24,54 +24,143 @@ $ docker pull dhi.io/temporalio-admin-tools:<tag>
 The admin tools image is designed to work alongside the Temporal server and can be used for management tasks.
 
 To test locally use a `docker-compose.yml` file like the following, based on the temporal.io examples:
-https://github.com/temporalio/docker-compose. This example is for versions up to 1.29.
+https://github.com/temporalio/docker-compose. This example is for versions 1.30 and later: the server starts from a
+mounted configuration file, and the admin tools image creates the database schemas before the server starts.
 
 ```yaml
 services:
+# ─── Elasticsearch ─────────────────────────────────────────────────────────
   elasticsearch:
     container_name: temporal-elasticsearch
     environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false   # no auth for local dev
+      - ES_JAVA_OPTS=-Xms256m -Xmx256m
       - cluster.routing.allocation.disk.threshold_enabled=true
       - cluster.routing.allocation.disk.watermark.low=512mb
       - cluster.routing.allocation.disk.watermark.high=256mb
       - cluster.routing.allocation.disk.watermark.flood_stage=128mb
-      - discovery.type=single-node
-      - ES_JAVA_OPTS=-Xms256m -Xmx256m
-      - xpack.security.enabled=false
-    image: elasticsearch:${ELASTICSEARCH_VERSION}
+    image: ${ELASTICSEARCH_IMAGE}:${ELASTICSEARCH_VERSION}
+    ports:
+      - "9200:9200"
     networks:
       - temporal-network
-    expose:
-      - 9200
-      - 9300
-    ports:
-      - 9200:9200
-      - 9300:9300
     volumes:
+      # - elasticsearch-data:/usr/share/elasticsearch/data
       - /var/lib/elasticsearch/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
-      interval: 30s
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
       timeout: 10s
-      retries: 5
+      retries: 10
+      start_period: 30s
+
+  # ─── PostgreSQL ────────────────────────────────────────────────────────────
   postgresql:
     container_name: temporal-postgresql
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_INITDB_ARGS: ${POSTGRES_INITDB_ARGS}
     image: ${POSTGRES_IMAGE}:${POSTGRES_VERSION}
     networks:
       - temporal-network
-    expose:
-      - 5432
+    ports:
+      - "5432:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgresql-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U temporal"]
       interval: 10s
       timeout: 5s
       retries: 5
+
+# ── Schema init (runs once then exits) ────────────────────────────────────
+  schema-setup:
+    container_name: temporal-schema-setup
+    image: ${TEMPORAL_ADMIN_TOOLS_IMAGE}:${TEMPORAL_ADMIN_TOOLS_VERSION}
+    depends_on:
+      postgresql:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    networks:
+      - temporal-network
+    environment:
+      - TEMPORAL_HOME=/etc/temporal
+      - GODEBUG=${GODEBUG:-}
+    # Each command:
+    #   1. Create + migrate the main temporal DB
+    #   2. Create + migrate the visibility DB
+    #   3. Set up the Elasticsearch index using temporal-elasticsearch-tool
+    entrypoint: []
+    command: |
+      sh -c '
+        echo "==> Setting up temporal database..." &&
+        temporal-sql-tool \
+          --plugin postgres12_pgx \
+          --ep postgresql \
+          -p 5432 \
+          -u ${POSTGRES_USER} \
+          --pw ${POSTGRES_PASSWORD} \
+          --db temporal \
+          create-database &&
+        temporal-sql-tool \
+          --plugin postgres12_pgx \
+          --ep postgresql \
+          -p 5432 \
+          -u ${POSTGRES_USER} \
+          --pw ${POSTGRES_PASSWORD} \
+          --db temporal \
+          setup-schema -v 0.0 &&
+        temporal-sql-tool \
+          --plugin postgres12_pgx \
+          --ep postgresql \
+          -p 5432 \
+          -u ${POSTGRES_USER} \
+          --pw ${POSTGRES_PASSWORD} \
+          --db temporal \
+          update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned &&
+
+        echo "==> Setting up temporal_visibility database..." &&
+        temporal-sql-tool \
+          --plugin postgres12_pgx \
+          --ep postgresql \
+          -p 5432 \
+          -u ${POSTGRES_USER} \
+          --pw ${POSTGRES_PASSWORD} \
+          --db temporal_visibility \
+          create-database &&
+        temporal-sql-tool \
+          --plugin postgres12_pgx \
+          --ep postgresql \
+          -p 5432 \
+          -u ${POSTGRES_USER} \
+          --pw ${POSTGRES_PASSWORD} \
+          --db temporal_visibility \
+          setup-schema -v 0.0 &&
+        temporal-sql-tool \
+          --plugin postgres12_pgx \
+          --ep postgresql \
+          -p 5432 \
+          -u ${POSTGRES_USER} \
+          --pw ${POSTGRES_PASSWORD} \
+          --db temporal_visibility \
+          update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned &&
+
+        echo "==> Setting up Elasticsearch index..." &&
+        temporal-elasticsearch-tool \
+          --ep http://elasticsearch:9200 \
+          setup-schema &&
+        temporal-elasticsearch-tool \
+          --ep http://elasticsearch:9200 \
+          create-index \
+          --index temporal_visibility &&
+
+        echo "==> Schema setup complete."
+      '
+    restart: "no"
+
+  # ── Temporal Server ────────────────────────────────────────────────────────
   temporal:
     container_name: temporal
     depends_on:
@@ -79,72 +168,172 @@ services:
         condition: service_healthy
       elasticsearch:
         condition: service_healthy
-    environment:
-      - DB=postgres12
-      - DB_PORT=5432
-      - POSTGRES_USER=${POSTGRES_USER}
-      - POSTGRES_PWD=${POSTGRES_PASSWORD}  # NOTE: env var ends in _PWD not _PASSWORD like on the server.
-      - POSTGRES_SEEDS=${POSTGRES_SEEDS}
-      - DYNAMIC_CONFIG_FILE_PATH=/etc/temporal/config/dynamicconfig/development-sql.yaml
-      - ENABLE_ES=true
-      - ES_SEEDS=elasticsearch
-      - ES_VERSION=v7
-      - SKIP_SCHEMA_SETUP=false # DHI does this independently to keep vulnerable tools off the server
-      - TEMPORAL_ADDRESS=temporal:7233
-      - TEMPORAL_CLI_ADDRESS=temporal:7233
-    image: ${TEMPORAL_IMAGE}:${TEMPORAL_VERSION}
+      schema-setup:
+        condition: service_completed_successfully
     networks:
       - temporal-network
     ports:
-      - 7233:7233
+      - "7233:7233"
+    environment:
+      - TEMPORAL_SERVER_CONFIG_FILE_PATH=/etc/temporal/config/config.yaml
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PWD=${POSTGRES_PASSWORD}  # NOTE: env var ends in _PWD not _PASSWORD like on the server.
+    image: ${TEMPORAL_IMAGE}:${TEMPORAL_VERSION}
     volumes:
+      - ./config/config.yaml:/etc/temporal/config/config.yaml
       - ./dynamicconfig:/etc/temporal/config/dynamicconfig
-    entrypoint: "/etc/temporal/entrypoint.sh autosetup"
     healthcheck:
-      test: ["CMD-SHELL", "tctl cluster health | grep -q SERVING || exit 1"]
-      interval: 30s
+      # Test if port 7233 is listening (Port 7233 decimal = 1C41 hex, and state 0A = LISTEN)
+      test: ["CMD", "sh", "-c", "{ read; while read l; do case $$l in *:1C41*) exit 0;;esac;done;} < /proc/net/tcp;exit 1"]
+      interval: 10s
       timeout: 10s
-      retries: 10
-      start_period: 60s
+      retries: 15
+      start_period: 20s
+
+  # ── Admin Tools (stays running for CLI access) ─────────────────────────────
   temporal-admin-tools:
     container_name: temporal-admin-tools
     depends_on:
       temporal:
         condition: service_healthy
-    environment:
-      - TEMPORAL_ADDRESS=temporal:7233
-      - TEMPORAL_CLI_ADDRESS=temporal:7233
-    image: ${TEMPORAL_ADMIN_TOOLS_IMAGE}:${TEMPORAL_ADMIN_TOOLS_VERSION}
     networks:
       - temporal-network
-    stdin_open: true
-    tty: true
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - GODEBUG=${GODEBUG:-}
+    image: ${TEMPORAL_ADMIN_TOOLS_IMAGE}:${TEMPORAL_ADMIN_TOOLS_VERSION}
+    # Create the default namespace then keep running for interactive use
+    entrypoint: []
+    command: |
+      sh -c '
+        until temporal operator namespace create default --retention 1d 2>&1; do
+          sleep 2
+        done
+        sleep infinity
+      '
+
+# ── Temporal Web UI ────────────────────────────────────────────────────────
   temporal-ui:
     container_name: temporal-ui
     depends_on:
       temporal:
         condition: service_healthy
-    environment:
-      - TEMPORAL_ADDRESS=temporal:7233
-      - TEMPORAL_CORS_ORIGINS=http://localhost:3000
-    image: ${TEMPORAL_UI_IMAGE}:${TEMPORAL_UI_VERSION}
     networks:
       - temporal-network
     ports:
-      - 8080:8080
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
+      - "8080:8080"
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+    image: ${TEMPORAL_UI_IMAGE}:${TEMPORAL_UI_VERSION}
 
 networks:
   temporal-network:
     driver: bridge
-    name: temporal-network
 
 volumes:
-  postgres_data:
+  postgresql-data:
+  elasticsearch-data:
+```
+
+Create a `config` directory and the server configuration file:
+
+```bash
+mkdir -p config
+```
+
+Create `config/config.yaml` with the following content:
+
+```yaml
+# enable-template
+log:
+  stdout: true
+  level: info
+
+persistence:
+  numHistoryShards: 512
+  defaultStore: default
+  visibilityStore: es-visibility
+  datastores:
+    default:
+      sql:
+        pluginName: postgres12_pgx
+        databaseName: temporal
+        connectAddr: "postgresql:5432"
+        connectProtocol: tcp
+        user: "{{ env "POSTGRES_USER" }}"
+        password: "{{ env "POSTGRES_PWD" }}"
+        maxConns: 20
+        maxIdleConns: 20
+        maxConnLifetime: 1h
+
+    es-visibility:
+      elasticsearch:
+        version: v8
+        logLevel: error
+        url:
+          scheme: http
+          host: elasticsearch:9200
+        indices:
+          visibility: temporal_visibility
+        closeIdleConnectionsInterval: 15s
+
+global:
+  membership:
+    maxJoinDuration: 30s
+    broadcastAddress: "0.0.0.0"
+  metrics:
+    prometheus:
+      framework: tally
+      listenAddress: "0.0.0.0:9090"
+
+services:
+  frontend:
+    rpc:
+      grpcPort: 7233
+      membershipPort: 6933
+      bindOnIP: "0.0.0.0"
+  history:
+    rpc:
+      grpcPort: 7234
+      membershipPort: 6934
+      bindOnIP: "0.0.0.0"
+  matching:
+    rpc:
+      grpcPort: 7235
+      membershipPort: 6935
+      bindOnIP: "0.0.0.0"
+  worker:
+    rpc:
+      grpcPort: 7239
+      membershipPort: 6939
+      bindOnIP: "0.0.0.0"
+
+clusterMetadata:
+  enableGlobalNamespace: false
+  failoverVersionIncrement: 10
+  masterClusterName: active
+  currentClusterName: active
+  clusterInformation:
+    active:
+      enabled: true
+      initialFailoverVersion: 1
+      rpcAddress: "127.0.0.1:7233"
+
+dcRedirectionPolicy:
+  policy: noop
+
+archival:
+  history:
+    state: disabled
+  visibility:
+    state: disabled
+
+namespaceDefaults:
+  archival:
+    history:
+      state: disabled
+    visibility:
+      state: disabled
 ```
 
 Create a `dynamicconfig` directory and the required configuration file:
@@ -153,15 +342,11 @@ Create a `dynamicconfig` directory and the required configuration file:
 mkdir -p dynamicconfig
 ```
 
-Create `dynamicconfig/development-sql.yaml` with the following content:
+Create `dynamicconfig/development-es.yaml` with the following content:
 
 ```yaml
-limit.maxIDLength:
-  - value: 255
-    constraints: {}
-
-system.forceSearchAttributesCacheRefreshOnRead:
-  - value: true # Dev setup only. Please don't turn this on in production.
+system.enableAdvancedVisibility:
+  - value: true
     constraints: {}
 ```
 
@@ -174,23 +359,17 @@ TEMPORAL_IMAGE=dhi.io/temporalio-server
 TEMPORAL_UI_IMAGE=dhi.io/temporalio-ui
 TEMPORAL_ADMIN_TOOLS_IMAGE=dhi.io/temporalio-admin-tools
 POSTGRES_IMAGE=postgres
+ELASTICSEARCH_IMAGE=elasticsearch
 
-TEMPORAL_VERSION=1.28
-TEMPORAL_UI_VERSION=2.39.0
-TEMPORAL_ADMIN_TOOLS_VERSION=1.28.1-tctl-1.18.2-cli-1.3.0
 POSTGRES_VERSION=17
+ELASTICSEARCH_VERSION=8.17.4
 
-COMPOSE_PROJECT_NAME=temporal
-CASSANDRA_VERSION=3.11.9
-ELASTICSEARCH_VERSION=7.17.27
-MYSQL_VERSION=8
 POSTGRES_PASSWORD=hobbinnobbinsipsytipsyapplecartonrippledoven
 POSTGRES_USER=temporal
-POSTGRES_DEFAULT_PORT=5432
-POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256
-POSTGRES_SEEDS=postgresql
-OPENSEARCH_VERSION=2.5.0
-TEMPORAL_NETWORK=temporal-test_temporal-network
+
+TEMPORAL_VERSION=1.32
+TEMPORAL_UI_VERSION=2.61
+TEMPORAL_ADMIN_TOOLS_VERSION=1.32
 ```
 
 **For hardened images that are FIPS and STIG compliant (env-dhi-fips):**
@@ -200,23 +379,20 @@ TEMPORAL_IMAGE=dhi.io/temporalio-server
 TEMPORAL_UI_IMAGE=dhi.io/temporalio-ui
 TEMPORAL_ADMIN_TOOLS_IMAGE=dhi.io/temporalio-admin-tools
 POSTGRES_IMAGE=postgres
+ELASTICSEARCH_IMAGE=elasticsearch
 
-TEMPORAL_VERSION=1.28-fips
-TEMPORAL_UI_VERSION=2.39.0-fips
-TEMPORAL_ADMIN_TOOLS_VERSION=1.28.1-tctl-1.18.2-cli-1.3.0-fips
 POSTGRES_VERSION=17
+ELASTICSEARCH_VERSION=8.17.4
 
-COMPOSE_PROJECT_NAME=temporal
-CASSANDRA_VERSION=3.11.9
-ELASTICSEARCH_VERSION=7.17.27
-MYSQL_VERSION=8
 POSTGRES_PASSWORD=hobbinnobbinsipsytipsyapplecartonrippledoven
 POSTGRES_USER=temporal
-POSTGRES_DEFAULT_PORT=5432
-POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256
-POSTGRES_SEEDS=postgresql
-OPENSEARCH_VERSION=2.5.0
-TEMPORAL_NETWORK=temporal-test_temporal-network
+
+TEMPORAL_VERSION=1.32-fips
+TEMPORAL_UI_VERSION=2.61-fips
+TEMPORAL_ADMIN_TOOLS_VERSION=1.32-fips
+
+# Used by the image tests for the FIPS admin tools
+GODEBUG=fips140=on,tlsmlkem=0
 ```
 
 Start the services:
@@ -314,7 +490,7 @@ spec:
     spec:
       containers:
       - name: admin-tools
-        image: dhi.io/temporalio-admin-tools:1.28
+        image: dhi.io/temporalio-admin-tools:1.32
         env:
         - name: TEMPORAL_ADDRESS
           value: "temporal-frontend:7233"
@@ -357,10 +533,11 @@ The server has the following exposed ports:
 
 The image includes these administrative tools:
 
-- `temporal`: Modern Temporal CLI for all operations
-- `tctl`: Legacy Temporal CLI (for backwards compatibility)
-- `temporal-sql-tool`: Database schema management
+- `temporal`: Temporal CLI for all operations
+- `temporal-sql-tool`: Database schema management for SQL databases
 - `temporal-cassandra-tool`: Cassandra-specific database operations
+- `temporal-elasticsearch-tool`: Elasticsearch visibility index setup
+- `tdbg`: Temporal debugging tool
 
 ## Image variants
 
