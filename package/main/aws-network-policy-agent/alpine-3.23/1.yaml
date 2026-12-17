@@ -4,7 +4,7 @@ image: dhi.io/pkg-aws-network-policy-agent
 variant: runtime
 tags:
   - 1.6.0-alpine3.23
-  - 1.6.0-r3-alpine3.23
+  - 1.6.0-r4-alpine3.23
 platforms:
   - linux/amd64
   - linux/arm64
@@ -15,7 +15,7 @@ vars:
   COMMIT_SHA: 055b962fb7f5da43410c3821f05556adbb7cbc52
   GOLANG_MAJOR_MINOR_VERSION: "1.27"
   GOLANG_VERSION: 1.27.5-r2
-  REL: "3"
+  REL: "4"
   SEMVER_MAJOR_MINOR_VERSION: "1.6"
   SEMVER_MAJOR_VERSION: "1"
   SEMVER_VERSION: 1.6.0
@@ -104,22 +104,26 @@ contents:
             ARCH=$(uname -m | sed 's/x86_64/amd64/g; s/aarch64/arm64/g')
             EBPF_DIR=./pkg/ebpf/c
             CLANG_INCLUDE="-I../../."
-            CLANG_FLAGS="${CLANG_INCLUDE} -g -O2 -Wall -fpie -target bpf -DCORE -D__BPF_TRACING__"
+            # Alpine clang22 rejects upstream's redundant -march=bpf; -target bpf already selects it.
+            CLANG_FLAGS="${CLANG_INCLUDE} -DBPF_NO_KFUNC_PROTOTYPES -g -O2 -Wall -fpie -target bpf -DCORE -D__BPF_TRACING__"
 
             clang-22 ${CLANG_FLAGS} -D__TARGET_ARCH_x86 -c ${EBPF_DIR}/v4events.bpf.c -o ${EBPF_DIR}/v4events.bpf.o
             clang-22 ${CLANG_FLAGS} -D__TARGET_ARCH_x86 -c ${EBPF_DIR}/v6events.bpf.c -o ${EBPF_DIR}/v6events.bpf.o
 
+            clang-22 ${CLANG_FLAGS} -D__TARGET_ARCH_${ARCH} -c ${EBPF_DIR}/tc.shared.bpf.c -o ${EBPF_DIR}/tc.shared.bpf.o
             clang-22 ${CLANG_FLAGS} -D__TARGET_ARCH_${ARCH} -c ${EBPF_DIR}/tc.v4ingress.bpf.c -o ${EBPF_DIR}/tc.v4ingress.bpf.o
             clang-22 ${CLANG_FLAGS} -D__TARGET_ARCH_${ARCH} -c ${EBPF_DIR}/tc.v4egress.bpf.c -o ${EBPF_DIR}/tc.v4egress.bpf.o
             clang-22 ${CLANG_FLAGS} -D__TARGET_ARCH_${ARCH} -c ${EBPF_DIR}/tc.v6ingress.bpf.c -o ${EBPF_DIR}/tc.v6ingress.bpf.o
             clang-22 ${CLANG_FLAGS} -D__TARGET_ARCH_${ARCH} -c ${EBPF_DIR}/tc.v6egress.bpf.c -o ${EBPF_DIR}/tc.v6egress.bpf.o
+            clang-22 ${CLANG_FLAGS} -DNPA_CT_SHORTEN_ON_DENY -D__TARGET_ARCH_${ARCH} -c ${EBPF_DIR}/tc.v4ingress.bpf.c -o ${EBPF_DIR}/tc.v4ingress.ctdeny.bpf.o
+            clang-22 ${CLANG_FLAGS} -DNPA_CT_SHORTEN_ON_DENY -D__TARGET_ARCH_${ARCH} -c ${EBPF_DIR}/tc.v6ingress.bpf.c -o ${EBPF_DIR}/tc.v6ingress.ctdeny.bpf.o
         - name: stage ebpf object files for packaging
           runs: |
             set -eux -o pipefail
 
             EBPF_DIR=./pkg/ebpf/c
             STAGE_DIR="${target.dir}/usr/lib/aws-network-policy-agent"
-            for obj in tc.v4ingress.bpf.o tc.v4egress.bpf.o tc.v6ingress.bpf.o tc.v6egress.bpf.o v4events.bpf.o v6events.bpf.o; do
+            for obj in tc.shared.bpf.o tc.v4ingress.bpf.o tc.v4ingress.ctdeny.bpf.o tc.v4egress.bpf.o tc.v6ingress.bpf.o tc.v6ingress.ctdeny.bpf.o tc.v6egress.bpf.o v4events.bpf.o v6events.bpf.o; do
               install -Dm644 "${EBPF_DIR}/${obj}" "${STAGE_DIR}/${obj}"
             done
         - name: build aws-network-policy-agent
@@ -173,7 +177,7 @@ contents:
 
             SRC="${target.dir}/usr/lib/aws-network-policy-agent"
             DST="${target.dir}/usr/lib/aws-network-policy-agent-dev-bpf"
-            for obj in tc.v4ingress.bpf.o tc.v4egress.bpf.o tc.v6ingress.bpf.o tc.v6egress.bpf.o v4events.bpf.o v6events.bpf.o; do
+            for obj in tc.shared.bpf.o tc.v4ingress.bpf.o tc.v4ingress.ctdeny.bpf.o tc.v4egress.bpf.o tc.v6ingress.bpf.o tc.v6ingress.ctdeny.bpf.o tc.v6egress.bpf.o v4events.bpf.o v6events.bpf.o; do
               install -Dm644 "${SRC}/${obj}" "${DST}/${obj}"
             done
         - uses: dhi/build-pkg:0
@@ -181,15 +185,18 @@ contents:
             description: Aws-network-policy-agent binaries
             files:
               - usr/bin/aws-network-policy-agent
+              - usr/lib/aws-network-policy-agent/tc.shared.bpf.o
               - usr/lib/aws-network-policy-agent/tc.v4ingress.bpf.o
+              - usr/lib/aws-network-policy-agent/tc.v4ingress.ctdeny.bpf.o
               - usr/lib/aws-network-policy-agent/tc.v4egress.bpf.o
               - usr/lib/aws-network-policy-agent/tc.v6ingress.bpf.o
+              - usr/lib/aws-network-policy-agent/tc.v6ingress.ctdeny.bpf.o
               - usr/lib/aws-network-policy-agent/tc.v6egress.bpf.o
               - usr/lib/aws-network-policy-agent/v4events.bpf.o
               - usr/lib/aws-network-policy-agent/v6events.bpf.o
             license: Apache-2.0
             name: aws-network-policy-agent
-            rel: 3
+            rel: 4
             subpackages:
               - files:
                   - path: usr/bin/cliv6
@@ -200,12 +207,18 @@ contents:
               - files:
                   - path: usr/bin/aws-network-policy-agent
                     source: usr/bin/aws-network-policy-agent-dev
+                  - path: usr/lib/aws-network-policy-agent/tc.shared.bpf.o
+                    source: usr/lib/aws-network-policy-agent-dev-bpf/tc.shared.bpf.o
                   - path: usr/lib/aws-network-policy-agent/tc.v4ingress.bpf.o
                     source: usr/lib/aws-network-policy-agent-dev-bpf/tc.v4ingress.bpf.o
+                  - path: usr/lib/aws-network-policy-agent/tc.v4ingress.ctdeny.bpf.o
+                    source: usr/lib/aws-network-policy-agent-dev-bpf/tc.v4ingress.ctdeny.bpf.o
                   - path: usr/lib/aws-network-policy-agent/tc.v4egress.bpf.o
                     source: usr/lib/aws-network-policy-agent-dev-bpf/tc.v4egress.bpf.o
                   - path: usr/lib/aws-network-policy-agent/tc.v6ingress.bpf.o
                     source: usr/lib/aws-network-policy-agent-dev-bpf/tc.v6ingress.bpf.o
+                  - path: usr/lib/aws-network-policy-agent/tc.v6ingress.ctdeny.bpf.o
+                    source: usr/lib/aws-network-policy-agent-dev-bpf/tc.v6ingress.ctdeny.bpf.o
                   - path: usr/lib/aws-network-policy-agent/tc.v6egress.bpf.o
                     source: usr/lib/aws-network-policy-agent-dev-bpf/tc.v6egress.bpf.o
                   - path: usr/lib/aws-network-policy-agent/v4events.bpf.o
