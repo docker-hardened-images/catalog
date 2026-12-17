@@ -1,0 +1,400 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-kai-scheduler-resourcereservation
+variant: runtime
+tags:
+  - 0.19.2
+  - 0.19.2-r0
+  - 0.19.2-debian13
+  - 0.19.2-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-11-11"
+vars:
+  COMMIT_SHA: cfccba799ed8b5e1f79052694ca9854c0f791041
+  GO_LICENSE_SHA256: 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  GO_NVML_VERSION: v0.13.0-1
+  GO_PATENTS_SHA256: 96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+  GO_UPSTREAM_VERSION: 1.26.12
+  GOLANG_VERSION: 1.26.12-2
+  KAI_MODULE: github.com/kai-scheduler/KAI-scheduler
+  NVML_HEADER_SHA256: 2d047fe07e92e038714674fe578ae76d9ec1eca55f17e09b81fb412d67adab99
+  NVML_HEADER_VERSION: 13.0.39
+  PACKAGE_NAME: kai-scheduler-resourcereservation-0.19
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.19"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.19.2
+  VERSION: 0.19.2
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: kai-scheduler-resourcereservation-0.19
+      work-dir: /go/src/github.com/kai-scheduler/KAI-scheduler
+      contents:
+        packages:
+          - bash
+          - binutils
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - gcc
+          - grep
+          - jq
+          - libc6-dev
+          - mawk
+          - sed
+          - golang-1.26=1.26.12-2
+          - golang-1.26-oci-config=1.26.12-2
+        files:
+          - url: git+https://github.com/kai-scheduler/KAI-scheduler.git#v0.19.2
+            checksum: cfccba799ed8b5e1f79052694ca9854c0f791041
+            path: /go/src/github.com/kai-scheduler/KAI-scheduler
+            spdx:
+              name: kai-scheduler-resourcereservation
+              version: 0.19.2
+              packages:
+                - name: kai-scheduler-resourcereservation
+                  purl: pkg:golang/github.com/kai-scheduler/KAI-scheduler@v0.19.2
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.12/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.12/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          environment:
+            CGO_ENABLED: "1"
+          runs: |
+            set -eux -o pipefail
+
+            go test -count=1 ./cmd/resourcereservation/... ./pkg/resourcereservation/...
+        - name: build
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -w
+            output: ${target.dir}/usr/bin/kai-scheduler-resourcereservation
+            packages: ./cmd/resourcereservation
+        - name: build dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -w=false
+            output: ${target.dir}/usr/bin/kai-scheduler-resourcereservation-dev
+            packages: ./cmd/resourcereservation
+            strip: false
+        - name: verify build
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/kai-scheduler-resourcereservation
+            devbin=${target.dir}/usr/bin/kai-scheduler-resourcereservation-dev
+            test -x "$runtime"
+            test -x "$devbin"
+
+            case "$(uname -m)" in
+              x86_64) interp=/lib64/ld-linux-x86-64.so.2 ;;
+              aarch64) interp=/lib/ld-linux-aarch64.so.1 ;;
+              *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+            esac
+
+            gomod_nvml=$(go list -m -f '{{.Version}}' github.com/NVIDIA/go-nvml)
+            for bin in "$runtime" "$devbin"; do
+              readelf -SW "$bin" > /tmp/sections.txt
+              readelf -dW "$bin" > /tmp/dynamic.txt
+              readelf -lW "$bin" > /tmp/program.txt
+              grep -qE '[[:space:]]\.symtab[[:space:]]' /tmp/sections.txt
+              test "$(grep -c '(NEEDED)' /tmp/dynamic.txt)" -eq 1
+              grep -qE '\(NEEDED\)[[:space:]]+Shared library: \[libc\.so\.6\]' /tmp/dynamic.txt
+              grep -qF "[Requesting program interpreter: $interp]" /tmp/program.txt
+
+              go version -m "$bin" > /tmp/buildinfo.txt
+              grep -qE '^[[:space:]]build[[:space:]]CGO_ENABLED=1$' /tmp/buildinfo.txt
+              grep -qE "^[[:space:]]mod[[:space:]]github.com/kai-scheduler/KAI-scheduler[[:space:]]" /tmp/buildinfo.txt
+              grep -qE '^[[:space:]]dep[[:space:]]golang\.org/x/net[[:space:]]v0\.64\.0[[:space:]]' /tmp/buildinfo.txt
+              grep -qE "^[[:space:]]dep[[:space:]]github\.com/NVIDIA/go-nvml[[:space:]]${gomod_nvml}[[:space:]]" /tmp/buildinfo.txt
+
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]build[[:space:]]GOFIPS140=v1\.0\.0-c2097c7c$' /tmp/buildinfo.txt
+                grep -qE '^[[:space:]]build[[:space:]]-tags=fips140v1\.0$' /tmp/buildinfo.txt
+                grep -qE '^[[:space:]]build[[:space:]]DefaultGODEBUG=(.*,)?fips140=on(,|$)' /tmp/buildinfo.txt
+                grep -qaF 'crypto/internal/fips140/v1.0.0-c2097c7c' "$bin"
+              elif grep -F 'fips140' /tmp/buildinfo.txt; then
+                echo "the non-FIPS build must carry no fips140 setting" >&2
+                exit 1
+              fi
+            done
+
+            readelf -SW "$runtime" > /tmp/sections.txt
+            if grep -qF '.debug_info' /tmp/sections.txt; then
+              echo "the runtime build must drop DWARF" >&2
+              exit 1
+            fi
+            readelf -SW "$devbin" > /tmp/sections.txt
+            grep -qF '.debug_info' /tmp/sections.txt
+
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+            grep -qE '^[[:space:]]build[[:space:]]-trimpath=true$' /tmp/runtime-buildinfo.txt
+            if grep -F -- '-trimpath' /tmp/dev-buildinfo.txt; then
+              echo "the -dev build must not trim paths" >&2
+              exit 1
+            fi
+            grep -qE '^[[:space:]]build[[:space:]]-ldflags=-w=false$' /tmp/dev-buildinfo.txt
+
+            if [ "false" = "true" ]; then
+              echo "daf3614e0406f67ae6323c902db3f953a1effb199142362a039e7526dfb9368b  $(go env GOROOT)/lib/fips140/v1.0.0-c2097c7c.zip" | sha256sum -c -
+            fi
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/kai-scheduler/KAI-scheduler
+            runtime=${target.dir}/usr/bin/kai-scheduler-resourcereservation
+            devbin=${target.dir}/usr/bin/kai-scheduler-resourcereservation-dev
+            lic=${target.dir}/usr/share/licenses/kai-scheduler-resourcereservation
+            devlic=${target.dir}/usr/share/licenses/kai-scheduler-resourcereservation-dev
+
+            binmods() {
+              go version -m "$1" | awk '
+                $1 == "dep" { n++; path[n] = $2; ver[n] = $3; next }
+                $1 == "=>" {
+                  if ($2 != path[n]) { print "path-changing replace: " path[n] " => " $2 > "/dev/stderr"; bad = 1 }
+                  ver[n] = $3
+                  next
+                }
+                END { for (i = 1; i <= n; i++) print path[i], ver[i]; exit bad }
+              ' | sort -u
+            }
+            same() {
+              only=$(comm -3 "$1" "$2")
+              [ -z "$only" ] || {
+                echo "module lists differ:" >&2
+                echo "$only" >&2
+                return 1
+              }
+            }
+            binmods "$runtime" > /tmp/bin-mods.txt
+            binmods "$devbin" > /tmp/dev-mods.txt
+            test -s /tmp/bin-mods.txt
+            same /tmp/bin-mods.txt /tmp/dev-mods.txt
+
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{with .Replace}}{{.Path}} {{.Version}} {{.Dir}}{{else}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}{{end}}' ./cmd/resourcereservation \
+              | awk 'NF' | sort -u > /tmp/dep-mods-raw.txt
+            awk '$1 != $2 { print "path-changing replace: " $1 " => " $2 > "/dev/stderr"; bad = 1 } END { exit bad }' /tmp/dep-mods-raw.txt
+            awk '{ print $1, $3, $4 }' /tmp/dep-mods-raw.txt > /tmp/dep-mods-dirs.txt
+            awk '{ print $1, $2 }' /tmp/dep-mods-dirs.txt | sort -u > /tmp/dep-mods.txt
+            same /tmp/bin-mods.txt /tmp/dep-mods.txt
+
+            test -s "$src/LICENSE"
+            grep -q 'Apache License' "$src/LICENSE"
+            test -s "$src/NOTICE"
+            install -d "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 "$src/NOTICE" "$lic/NOTICE"
+            case "0.19" in
+              0.12 | 0.14 | 0.16 | 0.18)
+                test ! -e "$src/COPYRIGHT"
+                ;;
+              *)
+                test -s "$src/COPYRIGHT"
+                install -m 0644 "$src/COPYRIGHT" "$lic/COPYRIGHT"
+                ;;
+            esac
+
+            test "$(go env GOVERSION)" = "go1.26.12"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+            test -s /go/src/go-license/PATENTS
+            install -m 0644 /go/src/go-license/LICENSE "$lic/third_party/go/LICENSE"
+            install -m 0644 /go/src/go-license/PATENTS "$lic/third_party/go/PATENTS"
+
+            while read -r path version dir; do
+              test -n "$dir"
+              test -d "$dir"
+              dest="$lic/third_party/$path"
+              found=$(find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) | wc -l)
+              if [ "$found" -lt 1 ]; then
+                echo "no license files for $path $version" >&2
+                exit 1
+              fi
+              install -d "$dest"
+              find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) \
+                -exec install -m 0644 {} "$dest/" \;
+            done < /tmp/dep-mods-dirs.txt
+
+            cp /tmp/bin-mods.txt "$lic/third_party/MODULES.txt"
+            test -s "$lic/LICENSE"
+            test -s "$lic/third_party/MODULES.txt"
+            while read -r path version; do
+              test -n "$(ls -A "$lic/third_party/$path")"
+            done < "$lic/third_party/MODULES.txt"
+        - name: stage nvml header notice
+          runs: |
+            set -eux -o pipefail
+
+            lic=${target.dir}/usr/share/licenses/kai-scheduler-resourcereservation
+            test "$(go list -m -f '{{.Version}}' github.com/NVIDIA/go-nvml)" = "v0.13.0-1"
+            grep -qE "^[[:space:]]+github\.com/NVIDIA/go-nvml[[:space:]]+v0.13.0-1$" go.mod
+            grep -qxF "github.com/NVIDIA/go-nvml v0.13.0-1" "$lic/third_party/MODULES.txt"
+
+            header="$(go list -m -f '{{.Dir}}' github.com/NVIDIA/go-nvml)/pkg/nvml/nvml.h"
+            test "$(sed -n 1p "$header")" = "/*** NVML VERSION: 13.0.39 ***/"
+            echo "2d047fe07e92e038714674fe578ae76d9ec1eca55f17e09b81fb412d67adab99  $header" | sha256sum -c -
+
+            sed -n '3,36p' "$header" > /tmp/nvml-notice.txt
+            test "$(sed -n 1p /tmp/nvml-notice.txt)" = "/*"
+            test "$(sed -n '$p' /tmp/nvml-notice.txt)" = " */"
+            grep -q '^ \* Copyright 1993-[0-9]* NVIDIA Corporation\.' /tmp/nvml-notice.txt
+            grep -qF 'NOTICE TO USER' /tmp/nvml-notice.txt
+            grep -qF 'NVIDIA MAKES NO REPRESENTATION ABOUT THE SUITABILITY OF THIS SOURCE' /tmp/nvml-notice.txt
+            grep -qF 'U.S. Government End Users.' /tmp/nvml-notice.txt
+            grep -qF 'the above Disclaimer and U.S. Government End Users Notice.' /tmp/nvml-notice.txt
+
+            dest="$lic/third_party/github.com/NVIDIA/go-nvml/NVML-HEADER-NOTICE"
+            {
+              sed -n 1p "$header"
+              cat /tmp/nvml-notice.txt
+            } > "$dest"
+            chmod 0644 "$dest"
+
+            cp -a "$lic" "${target.dir}/usr/share/licenses/kai-scheduler-resourcereservation-dev"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/kai-scheduler-resourcereservation/.spdx.kai-scheduler-resourcereservation.json
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/kai-scheduler-resourcereservation "${target.dir}/opt/docker/sbom/"
+            cp -a "${target.dir}/opt/docker/sbom/kai-scheduler-resourcereservation" "${target.dir}/opt/docker/sbom/kai-scheduler-resourcereservation-dev"
+            test -s "${target.dir}/opt/docker/sbom/kai-scheduler-resourcereservation/.spdx.kai-scheduler-resourcereservation.json"
+            test -s "${target.dir}/opt/docker/sbom/kai-scheduler-resourcereservation-dev/.spdx.kai-scheduler-resourcereservation.json"
+        - name: write nvml header sbom
+          runs: |
+            set -eux -o pipefail
+
+            header="$(go list -m -f '{{.Dir}}' github.com/NVIDIA/go-nvml)/pkg/nvml/nvml.h"
+            echo "2d047fe07e92e038714674fe578ae76d9ec1eca55f17e09b81fb412d67adab99  $header" | sha256sum -c -
+            notice=${target.dir}/usr/share/licenses/kai-scheduler-resourcereservation/third_party/github.com/NVIDIA/go-nvml/NVML-HEADER-NOTICE
+            copyright=$(sed -n 's/^ \* \(Copyright 1993-[0-9]* NVIDIA Corporation\.\).*$/\1/p' "$notice")
+            test -n "$copyright"
+
+            for pkg in kai-scheduler-resourcereservation-0.19 kai-scheduler-resourcereservation-0.19-dev; do
+              name="$pkg-nvml-api-header"
+              dir=${target.dir}/opt/docker/sbom/$name
+              install -d "$dir"
+              tail -n +2 "$notice" | jq -Rs \
+                --arg name "$name" \
+                --arg version "13.0.39" \
+                --arg gonvml "v0.13.0-1" \
+                --arg sha "2d047fe07e92e038714674fe578ae76d9ec1eca55f17e09b81fb412d67adab99" \
+                --arg copyright "$copyright" '
+                {
+                  spdxVersion: "SPDX-2.3",
+                  dataLicense: "CC0-1.0",
+                  SPDXID: "SPDXRef-DOCUMENT",
+                  name: $name,
+                  creationInfo: {
+                    created: "1970-01-01T00:00:00Z",
+                    creators: ["Organization: Docker, Inc.", "Tool: dhi/build"]
+                  },
+                  packages: [{
+                    SPDXID: "SPDXRef-Package-nvml-api-header",
+                    name: "nvml-api-header",
+                    versionInfo: $version,
+                    supplier: "Organization: NVIDIA Corporation",
+                    downloadLocation: ("git+https://github.com/NVIDIA/go-nvml@" + $gonvml + "#pkg/nvml/nvml.h"),
+                    filesAnalyzed: false,
+                    checksums: [{algorithm: "SHA256", checksumValue: $sha}],
+                    licenseConcluded: "NOASSERTION",
+                    licenseDeclared: "LicenseRef-NVIDIA-NVML-Header",
+                    copyrightText: $copyright,
+                    comment: ("NVML API header (declarations and constants) compiled via cgo from github.com/NVIDIA/go-nvml " + $gonvml + ". The NVIDIA driver and libnvidia-ml are not shipped."),
+                    externalRefs: [{
+                      referenceCategory: "PACKAGE-MANAGER",
+                      referenceType: "purl",
+                      referenceLocator: ("pkg:generic/nvidia/nvml-api-header@" + $version)
+                    }]
+                  }],
+                  hasExtractedLicensingInfos: [{
+                    licenseId: "LicenseRef-NVIDIA-NVML-Header",
+                    name: "NVIDIA NVML API header notice",
+                    extractedText: .
+                  }],
+                  relationships: [{
+                    spdxElementId: "SPDXRef-DOCUMENT",
+                    relationshipType: "DESCRIBES",
+                    relatedSpdxElement: "SPDXRef-Package-nvml-api-header"
+                  }]
+                }' | jq -cS . > /tmp/nvml-doc.json
+              digest=$(sha256sum /tmp/nvml-doc.json | cut -d' ' -f1)
+              jq -cS --arg namespace "https://dhi.docker.com/spdx/$name-13.0.39-$digest" \
+                '.documentNamespace = $namespace' /tmp/nvml-doc.json > "$dir/.spdx.$name.json"
+              test "$(jq -r '.packages | length' "$dir/.spdx.$name.json")" = 1
+              test "$(jq -r '.hasExtractedLicensingInfos[0].extractedText' "$dir/.spdx.$name.json")" = "$(tail -n +2 "$notice")"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            commit: cfccba799ed8b5e1f79052694ca9854c0f791041
+            depends:
+              - libc6
+            description: KAI Scheduler resource reservation, reserves a GPU for a fractional-GPU group by annotating its placeholder pod with the device UUID
+            files:
+              - usr/bin/kai-scheduler-resourcereservation
+              - usr/share/licenses/kai-scheduler-resourcereservation
+              - opt/docker/sbom/kai-scheduler-resourcereservation
+              - opt/docker/sbom/kai-scheduler-resourcereservation-0.19-nvml-api-header
+            formats:
+              - deb
+            license: Apache-2.0 AND LicenseRef-NVIDIA-NVML-Header
+            name: kai-scheduler-resourcereservation-0.19
+            rel: 0
+            subpackages:
+              - depends:
+                  - libc6
+                description: KAI Scheduler resource reservation debug build with DWARF symbols
+                files:
+                  - path: usr/bin/kai-scheduler-resourcereservation
+                    source: usr/bin/kai-scheduler-resourcereservation-dev
+                  - path: usr/share/licenses/kai-scheduler-resourcereservation
+                    source: usr/share/licenses/kai-scheduler-resourcereservation-dev
+                  - path: opt/docker/sbom/kai-scheduler-resourcereservation
+                    source: opt/docker/sbom/kai-scheduler-resourcereservation-dev
+                  - path: opt/docker/sbom/kai-scheduler-resourcereservation-0.19-dev-nvml-api-header
+                name: kai-scheduler-resourcereservation-0.19-dev
+            url: https://github.com/kai-scheduler/KAI-scheduler
+            version: 0.19.2
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
