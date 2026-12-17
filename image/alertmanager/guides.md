@@ -233,19 +233,22 @@ Example attestation output:
 [
   {
     "name": "OpenSSL FIPS Provider",
-    "package": "pkg:dhi/openssl-provider-fips@3.1.2",
+    "package": "pkg:dhi/openssl-provider-fips@3.5.9",
     "standard": "FIPS 140-3",
     "status": "active",
-    "certification": "CMVP #4985",
-    "certificationUrl": "https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4985",
-    "sunsetDate": "2030-03-10",
-    "version": "3.1.2"
+    "certification": "CMVP #5586",
+    "certificationUrl": "https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5586",
+    "sunsetDate": "2031-11-12",
+    "version": "3.5.9"
   },
   {
     "name": "Go Cryptographic Module",
     "package": "pkg:golang/golang.org/x/crypto@1.0.0#crypto/internal/fips140",
     "standard": "FIPS 140-3",
-    "status": "in process",
+    "status": "active",
+    "certification": "CMVP #5247",
+    "certificationUrl": "https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5247",
+    "sunsetDate": "2031-04-26",
     "version": "1.0.0"
   }
 ]
@@ -265,8 +268,8 @@ non-approved cipher suites, and webhook receivers requiring older TLS versions.
 
 Compared to the standard runtime variant:
 
-- **Cryptographic modules**: OpenSSL FIPS Provider 3.1.2 (CMVP #4985, active) and the Go FIPS 140-3 crypto module are
-  used for all cryptographic operations.
+- **Cryptographic modules**: The image ships OpenSSL FIPS Provider 3.5.9 (CMVP #5586) and the Go Cryptographic Module
+  1.0.0 (CMVP #5247).
 - **Available algorithms**: only FIPS 140-approved algorithms are available. Non-approved algorithms fail at runtime
   rather than silently falling back.
 - **Image size**: slightly larger due to the FIPS provider module.
