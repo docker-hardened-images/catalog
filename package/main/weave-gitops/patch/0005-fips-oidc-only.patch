@@ -1,0 +1,136 @@
+Subject: Require OIDC authentication in FIPS server builds
+Origin: DHI-internal
+Base-Tree: git https://github.com/weaveworks/weave-gitops.git 693dafd494f1027c4bc740be9ffef98e21cdcfb6
+Verify: cmd `go test ./image/weave-gitops/tests -run TestOIDC` expect "ok"
+Forwarded: no (DHI FIPS flavor policy)
+Drop-When: never: this upstream release has no compile-time OIDC-only server flavor
+
+The local password route uses bcrypt outside the validated module. Require OIDC for FIPS variants and refuse local requests before reading the password secret. Use SHA-256 for the in-memory principal cache key.
+
+diff --git a/pkg/server/auth/auth.go b/pkg/server/auth/auth.go
+index 086b76f..88f776e 100644
+--- a/pkg/server/auth/auth.go
++++ b/pkg/server/auth/auth.go
+@@ -2,8 +2,8 @@ package auth
+ 
+ import (
+ 	"context"
+-	"crypto/md5"
+ 	"crypto/rand"
++	"crypto/sha256"
+ 	"encoding/base64"
+ 	"encoding/hex"
+ 	"fmt"
+@@ -105,7 +105,7 @@ func (p *UserPrincipal) String() string {
+ 
+ // Hash returns a unique string using user id,token and groups.
+ func (p *UserPrincipal) Hash() string {
+-	hash := md5.Sum([]byte(fmt.Sprintf("%s/%s/%v", p.ID, p.Token(), p.Groups)))
++	hash := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%v", p.ID, p.Token(), p.Groups)))
+ 	return hex.EncodeToString(hash[:])
+ }
+ 
+diff --git a/pkg/server/auth/auth_method_type.go b/pkg/server/auth/auth_method_type.go
+index cbe6ef0..c8b0f9a 100644
+--- a/pkg/server/auth/auth_method_type.go
++++ b/pkg/server/auth/auth_method_type.go
+@@ -22,8 +22,14 @@ const (
+ 	Anonymous
+ )
+ 
++// oidcOnly is set by the FIPS package linker for both server binaries.
++var oidcOnly = "false"
++
+ // This is a function to mimic a const slice
+ func DefaultAuthMethods() []AuthMethod {
++	if oidcOnly == "true" {
++		return []AuthMethod{OIDC}
++	}
+ 	return []AuthMethod{UserAccount, OIDC}
+ }
+ 
+@@ -31,6 +37,9 @@ func DefaultAuthMethods() []AuthMethod {
+ // auth-methods flag. `Anonymous` is not included as it is configured via another
+ // --insecure-no-auth flag
+ func AllUserAuthMethods() []string {
++	if oidcOnly == "true" {
++		return DefaultAuthMethodStrings()
++	}
+ 	allUserAuthMethods := []AuthMethod{UserAccount, OIDC, TokenPassthrough}
+ 	res := []string{}
+ 	for _, method := range allUserAuthMethods {
+diff --git a/pkg/server/auth/init.go b/pkg/server/auth/init.go
+index d945998..db22870 100644
+--- a/pkg/server/auth/init.go
++++ b/pkg/server/auth/init.go
+@@ -34,6 +34,14 @@ func InitAuthServer(ctx context.Context, log logr.Logger, rawKubernetesClient ct
+ 		return nil, err
+ 	}
+ 
++	if oidcOnly == "true" {
++		if len(authMethods) != 1 || !authMethods[OIDC] || authParams.NoAuthUser != "" {
++			return nil, fmt.Errorf("FIPS builds require --auth-methods=oidc and authenticated requests")
++		}
++		featureflags.SetBoolean(FeatureFlagAnonymousAuth, false)
++		featureflags.SetBoolean(FeatureFlagOIDCPassthrough, false)
++	}
++
+ 	if authParams.NoAuthUser != "" {
+ 		log.V(logger.LogLevelWarn).Info("Anonymous mode enabled", "noAuthUser", authParams.NoAuthUser)
+ 		authMethods = map[AuthMethod]bool{Anonymous: true}
+@@ -83,9 +91,16 @@ func InitAuthServer(ctx context.Context, log logr.Logger, rawKubernetesClient ct
+ 			)
+ 		}
+ 
++		if oidcOnly == "true" && (oidcConfig.IssuerURL == "" || oidcConfig.ClientID == "" || oidcConfig.RedirectURL == "" || oidcConfig.ClaimsConfig == nil) {
++			return nil, fmt.Errorf("FIPS builds require an OIDC issuer, client ID, redirect URL and claims configuration")
++		}
+-		if _, err := url.Parse(oidcConfig.IssuerURL); err != nil {
++		issuer, err := url.Parse(oidcConfig.IssuerURL)
++		if err != nil {
+ 			return nil, fmt.Errorf("invalid issuer URL: %w", err)
+ 		}
++		if oidcOnly == "true" && (issuer.Scheme != "https" || issuer.Hostname() == "") {
++			return nil, fmt.Errorf("FIPS builds require an HTTPS OIDC issuer")
++		}
+ 
+ 		if _, err := url.Parse(oidcConfig.RedirectURL); err != nil {
+ 			return nil, fmt.Errorf("invalid redirect URL: %w", err)
+@@ -101,7 +116,7 @@ func InitAuthServer(ctx context.Context, log logr.Logger, rawKubernetesClient ct
+ 		return nil, fmt.Errorf("could not create HMAC token signer: %w", err)
+ 	}
+ 
+-	if featureflags.IsSet("WEAVE_GITOPS_FEATURE_DEV_MODE") {
++	if oidcOnly != "true" && featureflags.IsSet("WEAVE_GITOPS_FEATURE_DEV_MODE") {
+ 		log.V(logger.LogLevelWarn).Info("Dev-mode is enabled. This should be used for local work only.")
+ 		tsv.SetDevMode(true)
+ 	}
+diff --git a/pkg/server/auth/server.go b/pkg/server/auth/server.go
+index 9b78390..e899149 100644
+--- a/pkg/server/auth/server.go
++++ b/pkg/server/auth/server.go
+@@ -252,7 +252,11 @@ func (s *AuthServer) oidcPassthroughEnabled() bool {
+ }
+ 
+ func (s *AuthServer) verifier() *oidc.IDTokenVerifier {
+-	return s.provider.Verifier(&oidc.Config{ClientID: s.OIDCConfig.ClientID})
++	cfg := &oidc.Config{ClientID: s.OIDCConfig.ClientID}
++	if oidcOnly == "true" {
++		cfg.SupportedSigningAlgs = []string{oidc.RS256}
++	}
++	return s.provider.Verifier(cfg)
+ }
+ 
+ func (s *AuthServer) oauth2Config(scopes []string) *oauth2.Config {
+@@ -381,6 +385,11 @@ func (s *AuthServer) setCookies(ctx context.Context, idToken, accessToken, refre
+ 
+ func (s *AuthServer) SignIn() http.HandlerFunc {
+ 	return func(rw http.ResponseWriter, r *http.Request) {
++		if oidcOnly == "true" {
++			JSONError(s.Log, rw, "local password sign-in is disabled in FIPS builds", http.StatusUnauthorized)
++			return
++		}
++
+ 		if r.Method != http.MethodPost {
+ 			rw.Header().Add("Allow", "POST")
+ 			rw.WriteHeader(http.StatusMethodNotAllowed)

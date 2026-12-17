@@ -1,0 +1,76 @@
+Subject: Update controller-runtime discovery and test options
+Origin: DHI-internal
+Base-Tree: git https://github.com/weaveworks/weave-gitops.git 693dafd494f1027c4bc740be9ffef98e21cdcfb6
+Verify: cmd `go test ./image/weave-gitops/tests -run TestGitRepositorySync` expect "ok"
+Forwarded: no (upstream release line is inactive)
+Drop-When: never: this upstream release calls a removed controller-runtime constructor
+
+The newer controller runtime uses a dynamic REST mapper instead of the removed discovery mapper constructor. Retain the existing configuration and HTTP client for Kubernetes discovery. Migrate the fixture manager options without changing the cache exclusions or disabled metrics listener.
+
+diff --git a/core/clustersmngr/cluster/delegating_cache.go b/core/clustersmngr/cluster/delegating_cache.go
+index 8c6562a..32b09bc 100644
+--- a/core/clustersmngr/cluster/delegating_cache.go
++++ b/core/clustersmngr/cluster/delegating_cache.go
+@@ -46,7 +46,7 @@ func (c *delegatingCacheCluster) makeCachingClient(leafClient client.Client) (cl
+ 		return nil, fmt.Errorf("could not create HTTP client from config: %w", err)
+ 	}
+ 
+-	mapper, err := apiutil.NewDiscoveryRESTMapper(c.restConfig, httpClient)
++	mapper, err := apiutil.NewDynamicRESTMapper(c.restConfig, httpClient)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("could not create RESTMapper from config: %w", err)
+ 	}
+diff --git a/core/clustersmngr/cluster/single.go b/core/clustersmngr/cluster/single.go
+index 7e34d7c..7a00efd 100644
+--- a/core/clustersmngr/cluster/single.go
++++ b/core/clustersmngr/cluster/single.go
+@@ -60,7 +60,7 @@ func getClientFromConfig(config *rest.Config, scheme *apiruntime.Scheme) (client
+ 		return nil, fmt.Errorf("could not create HTTP client from config: %w", err)
+ 	}
+ 
+-	mapper, err := apiutil.NewDiscoveryRESTMapper(config, httpClient)
++	mapper, err := apiutil.NewDynamicRESTMapper(config, httpClient)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("could not create RESTMapper from config: %w", err)
+ 	}
+diff --git a/pkg/testutils/testutils.go b/pkg/testutils/testutils.go
+--- a/pkg/testutils/testutils.go
++++ b/pkg/testutils/testutils.go
+@@ -22,6 +22,7 @@ import (
+ 	ctrl "sigs.k8s.io/controller-runtime"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+ 	"sigs.k8s.io/controller-runtime/pkg/envtest"
++	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+ 
+ 	kustomizev2 "github.com/fluxcd/kustomize-controller/api/v1"
+ 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+@@ -82,17 +83,19 @@ func StartK8sTestEnvironment(crdPaths []string) (*K8sTestEnv, error) {
+ 	}
+ 
+ 	k8sManager, err := ctrl.NewManager(cfg, ctrl.Options{
+-		ClientDisableCacheFor: []client.Object{
+-			&corev1.Namespace{},
+-			&corev1.Secret{},
+-			&appsv1.Deployment{},
+-			&corev1.ConfigMap{},
+-			&kustomizev2.Kustomization{},
+-			&sourcev1.GitRepository{},
+-			&v1.CustomResourceDefinition{},
++		Client: client.Options{
++			Cache: &client.CacheOptions{DisableFor: []client.Object{
++				&corev1.Namespace{},
++				&corev1.Secret{},
++				&appsv1.Deployment{},
++				&corev1.ConfigMap{},
++				&kustomizev2.Kustomization{},
++				&sourcev1.GitRepository{},
++				&v1.CustomResourceDefinition{},
++			}},
+ 		},
+-		Scheme:             scheme,
+-		MetricsBindAddress: "0",
++		Scheme:  scheme,
++		Metrics: metricsserver.Options{BindAddress: "0"},
+ 	})
+ 	if err != nil {
+ 		return nil, fmt.Errorf("could not create controller manager: %w", err)
