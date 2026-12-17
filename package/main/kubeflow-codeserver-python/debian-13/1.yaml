@@ -4,9 +4,9 @@ image: dhi.io/pkg-kubeflow-codeserver-python
 variant: runtime
 tags:
   - 1.11.1
-  - 1.11.1-r4
+  - 1.11.1-r5
   - 1.11.1-debian13
-  - 1.11.1-r4-debian13
+  - 1.11.1-r5-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -69,7 +69,7 @@ vars:
   PYTHON_MINOR: "3.12"
   PYTHON_VERSION: 3.12.13
   PYTHON_VSIX_SHA256: 232aeafb01f069824fdd92d3e628c1c442bbcfa1d3cc945ff97076340bb2b4a6
-  REL: "4"
+  REL: "5"
   RIPGREP_VERSION: 15.0.0
   S6_AARCH64_SHA256: 0952056ff913482163cc30e35b2e944b507ba1025d78f5becbb89367bf344581
   S6_ARCH_SHA256: '#{ target.arch == "amd64" ? "a93f02882c6ed46b21e7adb5c0add86154f01236c93cd82c7d682722e8840563" : "0952056ff913482163cc30e35b2e944b507ba1025d78f5becbb89367bf344581" }'
@@ -991,9 +991,53 @@ contents:
               - deb
             license: Apache-2.0 AND MIT AND ISC AND BSD-3-Clause
             name: kubeflow-codeserver-python-1
-            rel: 4
+            rel: 5
             url: https://github.com/kubeflow/notebooks
             version: 1.11.1
+        - name: set runtime ownership in payload
+          runs: |
+            set -eux -o pipefail
+
+            arch="$(dpkg --print-architecture)"
+            deb="${target.dir}/packages/deb/13/kubeflow-codeserver-python-1_1.11.1-5_${arch}.deb"
+            work="$(mktemp -d)"
+            probe="$(mktemp -d)"
+            trap 'rm -rf "${work}" "${probe}"' EXIT
+
+            dpkg-deb -R "${deb}" "${work}"
+            chown -h -R 1000:0 "${work}/opt/conda" "${work}/etc/cont-init.d" "${work}/etc/services.d"
+            chmod 0755 "${work}"
+            dpkg-deb -Zgzip -b "${work}" "${deb}"
+
+            listing="$(mktemp)"
+            trap 'rm -rf "${work}" "${probe}" "${listing}"' EXIT
+            dpkg-deb --fsys-tarfile "${deb}" | tar --numeric-owner -tvf - > "${listing}"
+            if ! grep -qE '^drwxr-xr-x .* \./$' "${listing}"; then
+              echo "archive root is not 0755" >&2
+              exit 1
+            fi
+            chmod 0755 "${probe}"
+            dpkg-deb -x "${deb}" "${probe}"
+            if [ "$(stat -c %a "${probe}")" != 755 ]; then
+              echo "extraction changed the root mode" >&2
+              exit 1
+            fi
+            for seed in home code-server-data; do
+              tree="${probe}/usr/share/kubeflow-codeserver-python/${seed}"
+              if [ ! -d "${tree}" ] || [ -L "${tree}" ]; then
+                echo "missing seed directory in repacked deb: ${seed}" >&2
+                exit 1
+              fi
+              wrong_owner="$(find "${tree}" ! \( -uid 0 -gid 0 \) -print -quit)"
+              if [ -n "${wrong_owner}" ]; then
+                echo "seed entry is not root:root: ${wrong_owner#"${probe}/"}" >&2
+                exit 1
+              fi
+            done
+            if grep -E ' \./(opt/conda|etc/cont-init\.d|etc/services\.d)[/ ]' "${listing}" | grep -vF ' 1000/0 '; then
+              echo "payload entries with the wrong owner (expected 1000/0)" >&2
+              exit 1
+            fi
       paths:
         - type: file
           path: ${source.dir}/conda.lock
