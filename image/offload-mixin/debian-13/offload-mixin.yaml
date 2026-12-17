@@ -1,0 +1,165 @@
+# syntax=dhi.io/build:2-debian13
+
+name: Docker Offload 0.x (mixin)
+image: dhi.io/offload-mixin
+output: squashed
+variant: runtime
+tags:
+  - 0.8.30
+  - latest
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-12-16"
+vars:
+  DEB_ARCH: '#{ target.arch == "amd64" ? "amd64" : "arm64" }'
+  DHI_KIT_NAME: offload
+  DHI_TAGS_OVERWRITE: "true"
+  OFFLOAD_VERSION: 0.8.30
+  REPO: https://download.docker.com/linux/debian
+  SEMVER_MAJOR_VERSION: "0"
+  VERSION: 0.8.30-1~debian.13~trixie
+contents:
+  builds:
+    - name: install-docker-offload
+      contents:
+        packages:
+          - bash
+          - ca-certificates
+          - coreutils
+          - curl
+          - dpkg
+          - gawk
+        files:
+          - url: https://download.docker.com/linux/debian/dists/trixie/pool/stable/${DEB_ARCH}/docker-offload-plugin_0.8.30-1~debian.13~trixie_${DEB_ARCH}.deb
+            path: ${source.dir}/docker-offload-plugin.deb
+            spdx:
+              name: docker-offload-plugin
+              version: 0.8.30
+              packages:
+                - name: docker-offload-plugin
+                  purl: pkg:deb/docker/docker-offload-plugin@0.8.30-1~debian.13~trixie?arch=${DEB_ARCH}&distro=debian-13
+                  license: LicenseRef-Proprietary
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: verify and stage
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            index=$(curl -fsSL "https://download.docker.com/linux/debian/dists/trixie/stable/binary-${DEB_ARCH}/Packages")
+            entry=$(printf '%s\n' "$index" | awk -v v="0.8.30-1~debian.13~trixie" '
+              /^Package: / { pkg = $2 }
+              /^Version: / { ver = $2 }
+              /^SHA256: / && pkg == "docker-offload-plugin" && ver == v { print $2; exit }')
+            test -n "$entry"
+            echo "${entry}  ${source.dir}/docker-offload-plugin.deb" | sha256sum -c -
+
+            mkdir -p /out "${source.dir}/unpacked"
+            dpkg-deb -x "${source.dir}/docker-offload-plugin.deb" "${source.dir}/unpacked"
+            install -D -m 0755 \
+              "${source.dir}/unpacked/usr/libexec/docker/cli-plugins/docker-offload" \
+              /out/usr/libexec/docker/cli-plugins/docker-offload
+            install -D -m 0644 -t /out/usr/share/doc/docker-offload-plugin \
+              "${source.dir}/unpacked/usr/share/doc/docker-offload-plugin/LICENSE" \
+              "${source.dir}/unpacked/usr/share/doc/docker-offload-plugin/THIRD-PARTY-NOTICES"
+      outputs:
+        - source: /out
+          target: /
+          uid: 0
+          gid: 0
+        - source: /opt/docker/sbom/docker-offload-plugin
+          target: /opt/docker/sbom/docker-offload-plugin
+          uid: 0
+          gid: 0
+paths:
+  - type: file
+    path: /usr/share/docker-offload-kit/skills/docker-offload/SKILL.md
+    content: |
+      ---
+      name: docker-offload
+      description: Offload `docker run`, `docker build` and Compose to a remote engine with `docker offload`. Use when a task needs more CPU or memory than this sandbox has, needs a clean Docker engine, the user names Docker Offload, or `docker offload` fails.
+      ---
+
+      # Docker Offload
+
+      `docker offload` connects the `docker` CLI to a remote sandbox that runs its own Docker engine. While a session is open, `docker run`, `docker build` and `docker compose` run there. Bind mounts and published ports are forwarded back to this machine. "This sandbox" means the `sbx` sandbox you run in. "The remote sandbox" means the Offload one.
+
+      ## Start a session
+
+      ```console
+      docker offload create
+      docker offload status
+      ```
+
+      Run `create` without `--account`. It starts the daemon, signs in, and creates or resumes the remote sandbox. It also points the `docker` CLI at the `docker-cloud` context. Check with `docker context ls`, or pass `--context docker-cloud` to one command.
+
+      Size and idle flags (`--cpus`, `--idle-timeout`, `--keep-alive`) go on `create`. Run `docker offload create --help` for their values. Reconnecting keeps the current size.
+
+      Done when `status` succeeds. Then read its output, because `create` resumes the account's existing sandbox when there is one:
+
+      - `Created: ... on another machine` and `Used by: N other machines`: the sandbox is shared. Those machines see its containers, images and volumes, and what you run there. Tell the user. If the user wants a private sandbox, ask first (see "Stop and delete").
+      - The warning `Desktop could not ensure the offload daemon; starting it locally` about `backend.sock` is expected in this sandbox. The CLI starts the daemon itself.
+
+      ## Choose an account
+
+      If `create` fails with `You can run Docker Offload as more than one account. Choose one with --account.`, the sign-in covers the user's own account and one or more organizations. This sandbox has no terminal to ask, and the error does not list the accounts. List them:
+
+      ```console
+      (
+        set -eu -o pipefail
+        curl -fsS https://hub.docker.com/v2/user/ | jq -r .username
+        url='https://hub.docker.com/v2/user/orgs/?page_size=100'
+        while [ -n "$url" ]; do
+          page=$(curl -fsS "$url")
+          echo "$page" | jq -r '.results[].orgname'
+          url=$(echo "$page" | jq -r '.next // empty')
+          case "$url" in
+            ''|'https://hub.docker.com/v2/user/orgs/?'*) ;;
+            *) echo 'next is not a Hub organizations page' >&2; exit 1 ;;
+          esac
+        done
+      )
+      ```
+
+      The sandbox proxy adds the user's sign-in, so the requests need no token. The loop follows `next` through all pages of organizations. The first line is the personal account. The rest are organizations, and not every one has Offload enabled. If the command exits with an error, the list may be incomplete. Stop and tell the user that the lookup failed.
+
+      1. Show the user the personal account and each organization, and ask which to use.
+      2. Run `docker offload create --account <name>` with their answer. Take the name only from that answer.
+      3. If Offload refuses the account for lack of access, say so and offer the others.
+
+      ## Pausing
+
+      A remote sandbox pauses after its idle timeout (5m by default) when nothing runs in it and no docker command is in flight. A pause keeps the containers.
+
+      - A docker command that needs the sandbox, such as `run`, `start`, `exec`, `attach` or `logs`, resumes it. `docker ps` and `docker offload status` do not.
+      - While paused, `docker ps` and `docker images` list nothing. The containers show again after the resume.
+      - A command issued while the sandbox pauses fails within about 15 seconds. Run it again after the pause finishes.
+      - A pause cuts attached sessions. Run `docker attach` again, or start a new `docker exec`.
+      - For a long job that mostly waits, raise `--idle-timeout` or use `--keep-alive`.
+
+      ## Stop and delete
+
+      ```console
+      docker offload stop        # pause the sandbox; the next create resumes it
+      docker offload rm --force  # delete the sandbox and everything on it
+      ```
+
+      Use `stop` by default. Run `rm --force` or `create --recreate` only when the user asks to discard the sandbox. Both delete everything on it, for every machine that uses it, with no backup.
+
+      ## When it does not work
+
+      - **`docker: 'offload' is not a docker command`**: the plugin is missing. Check `ls /usr/libexec/docker/cli-plugins/docker-offload`.
+      - **`Docker could not authenticate you`, `sign in to continue`, or 401/403 from `api.sandboxes-cloud.docker.com`**: sign-in comes only from the user's `sbx login` session on the host. The sandbox proxy adds the token, and this sandbox holds only the `DOCKER_TOKEN=proxy-managed` placeholder. If `[ "$DOCKER_TOKEN" = proxy-managed ] || echo unbound` prints `unbound`, the credential is not bound. Do not print the variable itself. Tell the user to update `sbx`, run `sbx login` (the browser flow, not a PAT) on the host, make sure that `sbx env plan` approves the `sbx-login` credential, and recreate this sandbox.
+      - **`ssh: handshake failed: EOF`, repeating in the daemon log (`~/.docker/cloud/logs/cloud-daemon.log`)**: the policy blocks SSH to the Sandboxes gateway. SSH has no host name, so only an `IP:22` rule matches. Ask the user for `sbx policy log` on the host and an allow for each blocked `IP:22`.
+      - **Connection errors or HTTP 403 with `Blocked by network policy`**: the sandbox firewall blocks a host. Read the response body and ask the user to allow the host it names.
+      - **Access or entitlement refusal**: the account has no Docker Offload access. Say so and stop. Try another account only if the user names one.
+      - **Anything else**: `docker offload diagnose` collects diagnostics for the user.
+    uid: 0
+    gid: 0
+    mode: "0644"
+annotations:
+  org.opencontainers.image.description: A minimal Docker Offload kit mixin image
+  org.opencontainers.image.licenses: LicenseRef-Proprietary
