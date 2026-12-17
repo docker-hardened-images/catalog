@@ -1,0 +1,102 @@
+Subject: Bound Sun raster RLE allocation and serialized length
+Origin: backport, https://sourceforge.net/p/netpbm/code/5451/tree/trunk/converter/other/rast.c?format=raw sha256:0fe4e6ab8d86e435496542ec1318a4b23f49c988bf88a9138cf119314c0e6577
+Base-Tree: debian netpbm-free 2:11.10.02-1
+Requires: dhi-cve-2026-112275-112276-sun-raster-bounds.patch
+Adaptation: Keep Trixie's inline encoder and use a checked size_t addition for r5451's worst-case capacity instead of multiplying before checking. Check the actual encoded count against the signed 32-bit length accepted by the wire reader.
+Verify: test tests/sun-rle/size.c
+
+The allocation and output cursor need to represent the worst-case expansion,
+even when the final, compressed byte count fits the Sun raster file header.
+
+--- a/converter/other/rast.c
++++ b/converter/other/rast.c
+@@ -17,6 +17,7 @@
+ #include "pnm.h"
+ #include "rast.h"
+ #include "mallocvar.h"
++#include "rast-rle-size.h"
+ 
+ /*
+ ** Semi-work-alike versions of some Sun pixrect routines.  Just enough
+@@ -92,11 +93,13 @@
+ 	int             const copy_flag) {
+ 
+     struct rasterfile h;
+-    int size, besize, count;
++    size_t besize;
++    int count;
+     unsigned char* beimage;
+     unsigned char* bp;
+     unsigned char c, pc;
+-    int i, j;
++    size_t i;
++    int j;
+ 
+     h.ras_magic = RAS_MAGIC;
+     h.ras_width = p->pr_size.x;
+@@ -126,10 +129,14 @@
+         h.ras_length = p->pr_size.y * p->pr_data->md_linebytes;
+         break;
+ 
+-    case RT_BYTE_ENCODED:
+-        size = p->pr_size.y * p->pr_data->md_linebytes;
++    case RT_BYTE_ENCODED: {
++        /* mem_create() bounds the padded raster size before allocation. */
++        size_t const size = (size_t)p->pr_size.y * p->pr_data->md_linebytes;
++        size_t capacity;
++        if (!rleCapacity(size, &capacity))
++            return PIX_ERR;
+         bp = p->pr_data->md_image;
+-        MALLOCARRAY(beimage, size * 3 / 2);  /* worst case */
++        MALLOCARRAY(beimage, capacity);
+         if ( beimage == NULL )
+             return PIX_ERR;
+         besize = 0;
+@@ -192,8 +199,13 @@
+                     beimage[besize++] = c;
+             }
+         }
+-        h.ras_length = besize;
++        if (!rleLengthFitsHeader(besize)) {
++            free(beimage);
++            return PIX_ERR;
++        }
++        h.ras_length = (long)besize;
+         break;
++    }
+ 
+     default:
+         pm_error( "unknown rasterfile type" );
+--- /dev/null
++++ b/converter/other/rast-rle-size.h
+@@ -0,0 +1,30 @@
++#ifndef RAST_RLE_SIZE_H_INCLUDED
++#define RAST_RLE_SIZE_H_INCLUDED
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++static inline bool
++rleCapacity(size_t   const size,
++            size_t * const capacityP) {
++    /* Each extra byte comes from either a single escape byte or a run of
++       exactly two escape bytes. Such expanding runs need a non-escape
++       separator, so expansion is at most ceil(size / 2) extra bytes. */
++    size_t const extra = size / 2 + size % 2;
++
++    if (size > SIZE_MAX - extra)
++        return false;
++
++    *capacityP = size + extra;
++    return true;
++}
++
++static inline bool
++rleLengthFitsHeader(size_t const size) {
++    /* The wire field has four bytes. Netpbm's reader interprets it as
++       signed and rejects negative lengths, including on LP64. */
++    return size <= INT32_MAX;
++}
++
++#endif
