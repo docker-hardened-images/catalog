@@ -1,0 +1,184 @@
+Subject: Stop Kubernetes sync workers when their context is canceled
+
+Origin: DHI-internal (flagd sync cancellation)
+Description: Make data and informer notification sends observe cancellation so shutdown cannot block behind a full consumer channel.
+Base-Tree: git https://github.com/open-feature/flagd.git ecd08d5d1439fb33a03ab9f6fe69ead3e5520a89
+Verify: cmd `GODEBUG=fips140=on GOFLAGS=-tags=fips140 CGO_ENABLED=0 go test ./core/pkg/sync/kubernetes -run '^TestSync_ReSync$' -count=100 -timeout=30s` expect "ok"
+Forwarded: no (not yet submitted upstream)
+Drop-When: never: no upstream release carries this change yet; the package README Workaround names the condition that retires it
+
+The sync worker can block forever when an informer callback fills the notification channel while the watcher is blocked
+publishing data. Context-aware sends let cancellation unwind both sides without weakening the upstream test.
+
+diff --git a/core/pkg/sync/kubernetes/kubernetes_sync.go b/core/pkg/sync/kubernetes/kubernetes_sync.go
+--- a/core/pkg/sync/kubernetes/kubernetes_sync.go
++++ b/core/pkg/sync/kubernetes/kubernetes_sync.go
+@@ -61,7 +61,9 @@
+ 	if err != nil {
+ 		return fmt.Errorf("unable to fetch flag configuration: %w", err)
+ 	}
+-	dataSync <- sync.DataSync{FlagData: fetch, Source: k.URI}
++	if !sendDataSync(ctx, dataSync, sync.DataSync{FlagData: fetch, Source: k.URI}) {
++		return ctx.Err()
++	}
+ 	return nil
+ }
+ 
+@@ -102,7 +104,9 @@
+ 		return err
+ 	}
+ 
+-	dataSync <- sync.DataSync{FlagData: fetch, Source: k.URI}
++	if !sendDataSync(ctx, dataSync, sync.DataSync{FlagData: fetch, Source: k.URI}) {
++		return ctx.Err()
++	}
+ 
+ 	k.logger.Debug(fmt.Sprintf("watching %s for changes", k.URI))
+ 
+@@ -145,7 +149,9 @@
+ 					continue
+ 				}
+ 
+-				dataSync <- sync.DataSync{FlagData: msg, Source: k.URI}
++				if !sendDataSync(ctx, dataSync, sync.DataSync{FlagData: msg, Source: k.URI}) {
++					return
++				}
+ 			case DefaultEventTypeModify:
+ 				k.logger.Debug("Configuration modified")
+ 				msg, err := k.fetch(ctx)
+@@ -154,7 +160,9 @@
+ 					continue
+ 				}
+ 
+-				dataSync <- sync.DataSync{FlagData: msg, Source: k.URI}
++				if !sendDataSync(ctx, dataSync, sync.DataSync{FlagData: msg, Source: k.URI}) {
++					return
++				}
+ 			case DefaultEventTypeDelete:
+ 				k.logger.Debug("configuration deleted")
+ 			case DefaultEventTypeReady:
+@@ -165,6 +173,15 @@
+ 	}
+ }
+ 
++func sendDataSync(ctx context.Context, dataSync chan<- sync.DataSync, data sync.DataSync) bool {
++	select {
++	case dataSync <- data:
++		return true
++	case <-ctx.Done():
++		return false
++	}
++}
++
+ // fetch attempts to retrieve the latest feature flag configurations
+ func (k *Sync) fetch(ctx context.Context) (string, error) {
+ 	// first check the store - avoid overloading API
+@@ -211,19 +228,19 @@
+ 	if _, err := k.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+ 		AddFunc: func(obj interface{}) {
+ 			k.logger.Info(fmt.Sprintf("kube sync notifier event: add: %s %s", objectKey.Namespace, objectKey.Name))
+-			if err := commonHandler(obj, objectKey, DefaultEventTypeCreate, c); err != nil {
++			if err := commonHandlerWithContext(ctx, obj, objectKey, DefaultEventTypeCreate, c); err != nil {
+ 				k.logger.Warn(err.Error())
+ 			}
+ 		},
+ 		UpdateFunc: func(oldObj, newObj interface{}) {
+ 			k.logger.Info(fmt.Sprintf("kube sync notifier event: update: %s %s", objectKey.Namespace, objectKey.Name))
+-			if err := updateFuncHandler(oldObj, newObj, objectKey, c); err != nil {
++			if err := updateFuncHandlerWithContext(ctx, oldObj, newObj, objectKey, c); err != nil {
+ 				k.logger.Warn(err.Error())
+ 			}
+ 		},
+ 		DeleteFunc: func(obj interface{}) {
+ 			k.logger.Info(fmt.Sprintf("kube sync notifier event: delete: %s %s", objectKey.Namespace, objectKey.Name))
+-			if err := commonHandler(obj, objectKey, DefaultEventTypeDelete, c); err != nil {
++			if err := commonHandlerWithContext(ctx, obj, objectKey, DefaultEventTypeDelete, c); err != nil {
+ 				k.logger.Warn(err.Error())
+ 			}
+ 		},
+@@ -231,17 +248,27 @@
+ 		k.logger.Fatal(err.Error())
+ 	}
+ 
+-	c <- &Notifier{
++	sendNotification(ctx, c, &Notifier{
+ 		Event: Event[DefaultEventType]{
+ 			EventType: DefaultEventTypeReady,
+ 		},
+-	}
++	})
+ 
+ 	k.informer.Run(ctx.Done())
+ }
+ 
+ // commonHandler emits the desired event if and only if handler receive an object matching apiVersion and resource name
+ func commonHandler(obj interface{}, object types.NamespacedName, emitEvent DefaultEventType, c chan<- INotify) error {
++	return commonHandlerWithContext(context.Background(), obj, object, emitEvent, c)
++}
++
++func commonHandlerWithContext(
++	ctx context.Context,
++	obj interface{},
++	object types.NamespacedName,
++	emitEvent DefaultEventType,
++	c chan<- INotify,
++) error {
+ 	ffObj, err := toFFCfg(obj)
+ 	if err != nil {
+ 		return err
+@@ -252,11 +279,11 @@
+ 	}
+ 
+ 	if ffObj.Name == object.Name {
+-		c <- &Notifier{
++		sendNotification(ctx, c, &Notifier{
+ 			Event: Event[DefaultEventType]{
+ 				EventType: emitEvent,
+ 			},
+-		}
++		})
+ 	}
+ 
+ 	return nil
+@@ -264,6 +291,16 @@
+ 
+ // updateFuncHandler handles updates. Event is emitted if and only if resource name, apiVersion of old & new are equal
+ func updateFuncHandler(oldObj interface{}, newObj interface{}, object types.NamespacedName, c chan<- INotify) error {
++	return updateFuncHandlerWithContext(context.Background(), oldObj, newObj, object, c)
++}
++
++func updateFuncHandlerWithContext(
++	ctx context.Context,
++	oldObj interface{},
++	newObj interface{},
++	object types.NamespacedName,
++	c chan<- INotify,
++) error {
+ 	ffOldObj, err := toFFCfg(oldObj)
+ 	if err != nil {
+ 		return err
+@@ -283,13 +320,20 @@
+ 	}
+ 
+ 	if object.Name == ffNewObj.Name && ffOldObj.ResourceVersion != ffNewObj.ResourceVersion {
+-		c <- &Notifier{
++		sendNotification(ctx, c, &Notifier{
+ 			Event: Event[DefaultEventType]{
+ 				EventType: DefaultEventTypeModify,
+ 			},
+-		}
+-	}
+-	return nil
++		})
++	}
++	return nil
++}
++
++func sendNotification(ctx context.Context, c chan<- INotify, notification INotify) {
++	select {
++	case c <- notification:
++	case <-ctx.Done():
++	}
+ }
+ 
+ func toFFCfg(object interface{}) (*v1beta1.FeatureFlag, error) {

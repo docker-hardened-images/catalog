@@ -1,0 +1,300 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-flagd
+variant: runtime
+tags:
+  - 0.15.8-alpine3.24
+  - 0.15.8-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: ecd08d5d1439fb33a03ab9f6fe69ead3e5520a89
+  CORE_VERSION: 0.15.9
+  GOLANG_MAJOR_MINOR_VERSION: "1.27"
+  GOLANG_VERSION: 1.27.5-r2
+  PACKAGE_NAME: flagd-0.15
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.15"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.15.8
+  VERSION: 0.15.8
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: flagd-0.15
+      work-dir: /go/src/github.com/open-feature/flagd
+      contents:
+        packages:
+          - busybox
+          - ca-certificates-bundle
+          - golang-1.27=1.27.5-r2
+          - golang-1.27-oci-config=1.27.5-r2
+          - jq
+        files:
+          - url: git+https://github.com/open-feature/flagd.git#flagd/v0.15.8
+            checksum: ecd08d5d1439fb33a03ab9f6fe69ead3e5520a89
+            path: /go/src/github.com/open-feature/flagd
+            spdx:
+              name: flagd
+              version: 0.15.8
+              packages:
+                - name: flagd
+                  purl: pkg:golang/github.com/open-feature/flagd/flagd@0.15.8
+                  license: Apache-2.0
+                - name: flagd-core
+                  purl: pkg:golang/github.com/open-feature/flagd/core@0.15.9
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: make kubernetes sync cancellation aware
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/dhi-sync-context-cancellation.patch
+        - name: raise 0.15 Go requirement for updated dependencies
+          runs: |
+            set -eux -o pipefail
+
+            go -C core mod edit -go=1.26.0
+            go -C flagd mod edit -go=1.26.0
+        - name: initialise go workspace
+          runs: |
+            set -eux -o pipefail
+
+            go work init ./core ./flagd
+            test -s go.work
+        - name: update 0.15 gRPC and OpenTelemetry dependencies
+          uses: go/bump@v3
+          work-dir: /go/src/github.com/open-feature/flagd/flagd
+          with:
+            deps:
+              - go.opentelemetry.io/contrib/exporters/autoexport@v0.72.0
+              - go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc@v0.72.0
+              - go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp@v0.72.0
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc@v0.23.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.47.0
+              - go.opentelemetry.io/otel/sdk/log@v1.47.0
+              - google.golang.org/grpc@v1.84.0
+            pin-only: true
+        - name: update go dependencies
+          uses: go/bump@v3
+          work-dir: /go/src/github.com/open-feature/flagd/flagd
+          with:
+            deps:
+              - github.com/go-jose/go-jose/v4@v4.1.6
+              - golang.org/x/net@v0.64.0
+              - github.com/klauspost/compress@v1.20.2
+            download: true
+            tidy: true
+        - name: backport sync test synchronization fixes
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/sync-deadline-test-shutdown.patch
+              - ${source.dir}/patch/kubernetes-notify-test-startup.patch
+        - name: test
+          environment:
+            GOFLAGS: ""
+          runs: |
+            set -eux -o pipefail
+
+            if [ "false" = "true" ]; then
+              export GODEBUG=fips140=on
+            fi
+
+            CGO_ENABLED=0 go test -count=1 ./core/... ./flagd/...
+        - name: build
+          uses: go/build@v1
+          environment:
+            GOFLAGS: ""
+          with:
+            fips: false
+            ldflags:
+              - -X main.version=v0.15.8
+              - -X main.commit=ecd08d5d1439fb33a03ab9f6fe69ead3e5520a89
+              - -X main.date=$(date -ud @${SOURCE_DATE_EPOCH} +%Y-%m-%d)
+            output: ${target.dir}/usr/bin/flagd
+            packages: ./flagd
+        - name: build dev
+          uses: go/build@v1
+          environment:
+            GOFLAGS: ""
+          with:
+            fips: false
+            ldflags:
+              - -X main.version=v0.15.8
+              - -X main.commit=ecd08d5d1439fb33a03ab9f6fe69ead3e5520a89
+              - -X main.date=$(date -ud @${SOURCE_DATE_EPOCH} +%Y-%m-%d)
+            output: ${target.dir}/usr/bin/flagd-dev
+            packages: ./flagd
+            strip: false
+        - name: verify build metadata
+          runs: |
+            set -eux -o pipefail
+
+            for bin in ${target.dir}/usr/bin/flagd ${target.dir}/usr/bin/flagd-dev; do
+              test -x "$bin"
+              go version -m "$bin" | grep -F -- "-X main.version=v0.15.8"
+              go version -m "$bin" | grep -F -- "-X main.commit=ecd08d5d1439fb33a03ab9f6fe69ead3e5520a89"
+            done
+
+            if [ "false" = "true" ]; then
+              for bin in ${target.dir}/usr/bin/flagd ${target.dir}/usr/bin/flagd-dev; do
+                go version -m "$bin" | grep -E '^[[:space:]]+build[[:space:]]+GOFIPS140=v1\.0\.0'
+                go version -m "$bin" | grep -E '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)'
+                go version -m "$bin" | grep -E -- '-tags=([^[:space:]]*,)?fips140v1\.0'
+                go version -m "$bin" | grep -E -- '-tags=([^[:space:]]*,)?fips140([,[:space:]]|$)'
+              done
+            fi
+        - name: record binary sbom
+          uses: sbom@v1
+          with:
+            prefix: flagd-binary
+            source: ${target.dir}/usr/bin/flagd
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/flagd-binary/.spdx.flagd-binary.json
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/flagd-binary "${target.dir}/opt/docker/sbom/"
+            cp -a /opt/docker/sbom/flagd "${target.dir}/opt/docker/sbom/"
+            test -s "${target.dir}/opt/docker/sbom/flagd/.spdx.flagd.json"
+            test -s "${target.dir}/opt/docker/sbom/flagd-binary/.spdx.flagd-binary.json"
+        - name: stage license and third-party inventory
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/open-feature/flagd
+            dest="${target.dir}/usr/share/licenses/flagd"
+            test -s "$src/LICENSE"
+            grep -q 'Apache License' "$src/LICENSE"
+            install -d "$dest/third_party"
+            cp -a "$src/LICENSE" "$dest/LICENSE"
+
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' ./flagd | sort -u > /tmp/flagd-modules.txt
+            test -s /tmp/flagd-modules.txt
+
+            schemas=$(awk '$1=="github.com/open-feature/flagd-schemas"{print $2}' /tmp/flagd-modules.txt)
+            : > "$dest/third_party/modules.txt"
+
+            while read -r path version dir; do
+              printf '%s %s\n' "$path" "$version" >> "$dest/third_party/modules.txt"
+              out="$dest/third_party/$path@$version"
+              install -d "$out"
+              find "$dir" -maxdepth 1 -type f \( -iname 'license*' -o -iname 'licence*' -o -iname 'copying*' -o -iname 'notice*' \) > /tmp/flagd-license-files.txt
+              while IFS= read -r f; do
+                cp -a "$f" "$out/"
+              done < /tmp/flagd-license-files.txt
+              if [ ! -s /tmp/flagd-license-files.txt ]; then
+                case "$path" in
+                  buf.build/gen/go/open-feature/flagd/connectrpc/go | buf.build/gen/go/open-feature/flagd/grpc/go | buf.build/gen/go/open-feature/flagd/protocolbuffers/go)
+                    test -n "$schemas"
+                    printf 'Generated code from github.com/open-feature/flagd-schemas@%s; the upstream license is carried by that module.\n' "$schemas" > "$out/POINTER"
+                    ;;
+                  *)
+                    echo "no license file found for $path@$version" >&2
+                    exit 1
+                    ;;
+                esac
+              fi
+            done < /tmp/flagd-modules.txt
+
+            cp -a /tmp/flagd-modules.txt "$dest/third_party/go-list-deps.txt"
+        - name: verify binary dependencies match inventory
+          runs: |
+            set -eux -o pipefail
+
+            go version -m "${target.dir}/usr/bin/flagd" | awk '$1=="dep" && $3!="(devel)" {print $2, $3}' | sort -u > /tmp/flagd-binary-deps.txt
+            awk '{print $1, $2}' /tmp/flagd-modules.txt | sort -u > /tmp/flagd-inventory.txt
+            diff /tmp/flagd-inventory.txt /tmp/flagd-binary-deps.txt
+        - name: verify sbom covers inventory
+          runs: |
+            set -eux -o pipefail
+
+            sbom=/opt/docker/sbom/flagd-binary/.spdx.flagd-binary.json
+            grep -o 'pkg:golang/[^"]*' "$sbom" | sort -u > /tmp/flagd-sbom-purls.txt
+            while read -r path version; do
+              grep -F -i -q -- "pkg:golang/${path}@${version}" /tmp/flagd-sbom-purls.txt || grep -F -i -q -- "pkg:golang/${path}@${version#v}" /tmp/flagd-sbom-purls.txt
+            done < /tmp/flagd-inventory.txt
+        - name: stage dev-only source copies
+          runs: |
+            set -eux -o pipefail
+
+            install -d "${target.dir}/opt/docker/sbom-dev"
+            cp -a "${target.dir}/opt/docker/sbom/flagd" "${target.dir}/opt/docker/sbom-dev/"
+            cp -a "${target.dir}/opt/docker/sbom/flagd-binary" "${target.dir}/opt/docker/sbom-dev/"
+            cp -a "${target.dir}/usr/share/licenses/flagd" "${target.dir}/usr/share/licenses/flagd-dev"
+            test -s "${target.dir}/opt/docker/sbom-dev/flagd/.spdx.flagd.json"
+            test -s "${target.dir}/opt/docker/sbom-dev/flagd-binary/.spdx.flagd-binary.json"
+            test -s "${target.dir}/usr/share/licenses/flagd-dev/LICENSE"
+        - uses: dhi/build-pkg:0
+          with:
+            conflicts: flagd-0.15-fips, flagd-0.15-dev, flagd-0.15-fips-dev
+            description: OpenFeature flagd feature flag daemon
+            files:
+              - usr/bin/flagd
+              - path: opt/docker/sbom/flagd
+                source: opt/docker/sbom/flagd
+              - path: opt/docker/sbom/flagd-binary
+                source: opt/docker/sbom/flagd-binary
+              - path: usr/share/licenses/flagd
+                source: usr/share/licenses/flagd
+            license: Apache-2.0
+            name: flagd-0.15
+            rel: 0
+            subpackages:
+              - conflicts:
+                  - flagd-0.15
+                  - flagd-0.15-fips
+                  - flagd-0.15-fips-dev
+                description: OpenFeature flagd feature flag daemon, development build with symbols
+                files:
+                  - path: usr/bin/flagd
+                    source: usr/bin/flagd-dev
+                  - path: opt/docker/sbom/flagd
+                    source: opt/docker/sbom-dev/flagd
+                  - path: opt/docker/sbom/flagd-binary
+                    source: opt/docker/sbom-dev/flagd-binary
+                  - path: usr/share/licenses/flagd
+                    source: usr/share/licenses/flagd-dev
+                name: flagd-0.15-dev
+            url: https://github.com/open-feature/flagd
+            version: 0.15.8
+      paths:
+        - type: file
+          path: ${source.dir}/patch/dhi-sync-context-cancellation.patch
+          uid: 0
+          gid: 0
+          source: package/main/flagd/patch/dhi-sync-context-cancellation-0.15.patch
+        - type: file
+          path: ${source.dir}/patch/sync-deadline-test-shutdown.patch
+          uid: 0
+          gid: 0
+          source: package/main/flagd/patch/sync-deadline-test-shutdown-0.15.patch
+        - type: file
+          path: ${source.dir}/patch/kubernetes-notify-test-startup.patch
+          uid: 0
+          gid: 0
+          source: package/main/flagd/patch/kubernetes-notify-test-startup-0.15.patch
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/

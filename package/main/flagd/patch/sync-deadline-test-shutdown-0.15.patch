@@ -1,0 +1,35 @@
+Subject: Wait for the flag sync deadline test listener to stop
+
+Origin: backport, https://github.com/open-feature/flagd/commit/22128a1519d7e603fa6402eb9264ccf390ff23a8
+Base-Tree: git https://github.com/open-feature/flagd.git ecd08d5d1439fb33a03ab9f6fe69ead3e5520a89
+Adaptation: Take only the test cleanup hunk, which applies to the older test file at a different line number.
+Verify: cmd `GODEBUG=fips140=on CGO_ENABLED=0 go test ./flagd/pkg/service/flag-sync -run '^TestSyncServiceDeadlineEndToEnd$' -count=10` expect "ok"
+Drop-When: never: wait for the 0.15 maintenance line to ship the sync deadline test cleanup
+
+The deadline subtests reuse port 18016. Wait for the previous server to finish shutting down before the next subtest binds it.
+
+diff --git a/flagd/pkg/service/flag-sync/sync_service_test.go b/flagd/pkg/service/flag-sync/sync_service_test.go
+--- a/flagd/pkg/service/flag-sync/sync_service_test.go
++++ b/flagd/pkg/service/flag-sync/sync_service_test.go
+@@ -184,10 +184,20 @@
+ 			ctx, cancelFunc := context.WithCancel(context.Background())
+ 			defer cancelFunc()
+ 
+-			_, _, err := createAndStartSyncService(port, sources, flagStore, certPath, keyPath, socketPath, ctx, tc.deadline, false)
++			_, doneChan, err := createAndStartSyncService(port, sources, flagStore, certPath, keyPath, socketPath, ctx, tc.deadline, false)
+ 			if err != nil {
+ 				t.Fatal("error creating sync service")
+ 			}
++			// wait for the listener to actually close before returning, so the
++			// next subtest's bind to the same port doesn't race this shutdown.
++			defer func() {
++				cancelFunc()
++				select {
++				case <-doneChan:
++				case <-time.After(2 * time.Second):
++					t.Fatal("service did not exit within sufficient timeframe")
++				}
++			}()
+ 
+ 			// when - derive a client for sync service
+ 			serviceClient := getSyncClient(t, "./test-cert/ca-cert.pem", "", true, port, nil)
