@@ -1,0 +1,83 @@
+Subject: Pass the archive to node-tar 8 directly in untar()
+Origin: backport, https://github.com/opensearch-project/OpenSearch-Dashboards/commit/30615969cf5eac932f6e9bcb109db15fe205ccac
+Description: The root tree pins tar to 8.0.5 for CVE remediation, and the untar() pipeline in src/dev/build/lib/fs.ts gunzips the archive and feeds it to tar.extract() without a file. Upstream OpenSearch Dashboards changed untar() to pass the archive path as tar's file option, which node-tar 8 reads and gunzips by itself. Two build tasks call untar(), so a failure here breaks extract_node_builds_task.ts and patch_native_modules_task.ts. The explicit drop condition is confirmed inclusion of commit 30615969 in an upstream release; the Drop-When version is only the point to check that release, not proof it contains the backport.
+Adaptation: Takes the src/dev/build/lib/fs.ts hunk and the Node Jest environment directive in src/dev/build/lib/integration_tests/fs.test.ts from upstream commit 30615969 verbatim. Leaves out the upstream package.json, packages/osd-opensearch/package.json and yarn.lock changes, because this build sets tar through its own yarn resolutions. Adds two rejection tests for a missing archive and a plain-text file, since the existing tests only cover extraction.
+Base-Tree: git https://github.com/opensearch-project/OpenSearch-Dashboards.git 73911ce80af1364fa32301e220ec34910a58c0d3
+Verify: cmd `node scripts/jest_integration src/dev/build/lib/integration_tests/fs.test.ts -t untar` expect "7 passed"
+Drop-When: upstream >= 3.11.0 (recheck cue; drop only after confirming commit 30615969 is in that release)
+CVE: CVE-2026-140234
+CVE: CVE-2026-140235
+CVE: CVE-2026-140236
+CVE: CVE-2026-140237
+CVE: CVE-2026-140238
+CVE: CVE-2026-140239
+CVE: CVE-2026-140240
+CVE: CVE-2026-140241
+CVE: CVE-2026-140242
+CVE: CVE-2026-140244
+CVE: CVE-2026-140245
+CVE: CVE-2026-140246
+CVE: CVE-2026-140247
+CVE: CVE-2026-140248
+CVE: CVE-2026-140249
+CVE: CVE-2026-140250
+CVE: CVE-2026-140251
+CVE: CVE-2026-140252
+
+diff --git a/src/dev/build/lib/fs.ts b/src/dev/build/lib/fs.ts
+index aaa0e67..2fde74a 100644
+--- a/src/dev/build/lib/fs.ts
++++ b/src/dev/build/lib/fs.ts
+@@ -306,14 +306,12 @@ export async function untar(source: string, destination: string, extractOptions
+ 
+   await mkdirAsync(destination, { recursive: true });
+ 
+-  await pipelineAsync(
+-    fs.createReadStream(source),
+-    createGunzip(),
+-    tar.extract({
+-      ...extractOptions,
+-      cwd: destination,
+-    })
+-  );
++  // node-tar v8 reads the archive from `file` and detects gzip by itself
++  await tar.extract({
++    ...extractOptions,
++    file: source,
++    cwd: destination,
++  });
+ }
+ 
+ export async function gunzip(source: string, destination: string) {
+diff --git a/src/dev/build/lib/integration_tests/fs.test.ts b/src/dev/build/lib/integration_tests/fs.test.ts
+--- a/src/dev/build/lib/integration_tests/fs.test.ts
++++ b/src/dev/build/lib/integration_tests/fs.test.ts
+@@ -1,3 +1,5 @@
++/** @jest-environment node */
++
+ /*
+  * SPDX-License-Identifier: Apache-2.0
+  *
+@@ -351,6 +353,22 @@ describe('untar()', () => {
+     expect(await read(resolve(destination, 'bar.txt'))).toBe('bar\n');
+     expect(await read(resolve(destination, 'foo/foo.txt'))).toBe('foo\n');
+   });
++
++  it('rejects if the archive does not exist', async () => {
++    const destination = resolve(TMP, 'missing');
++    await expect(untar(resolve(TMP, 'missing.tar.gz'), destination)).rejects.toMatchObject({
++      code: 'ENOENT',
++    });
++  });
++
++  it('rejects a plain text file that is neither gzip nor tar', async () => {
++    const source = resolve(TMP, 'plain-text.tar.gz');
++    await write(source, 'not a gzip archive');
++
++    await expect(untar(source, resolve(TMP, 'plain-text'))).rejects.toMatchObject({
++      code: 'TAR_BAD_ARCHIVE',
++    });
++  });
+ });
+ 
+ describe('gunzip()', () => {
