@@ -1,0 +1,126 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-x264
+variant: runtime
+tags:
+  - 2-0.164.3108-git31e19f9-2-deb13u0-dhi0
+  - 2-0.164.3108-git31e19f9-2-deb13u0-dhi0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  DEBIAN_DEBIAN_CHECKSUM: sha256:35afd5e6896432acc7ed675eb077f71f37d92d748c41652f19470c18403fcb58
+  DEBIAN_DEBIAN_FILENAME: x264_0.164.3108+git31e19f9-2.debian.tar.xz
+  DEBIAN_DEBIAN_URL: https://deb.debian.org/debian/pool/main/x/x264/x264_0.164.3108+git31e19f9-2.debian.tar.xz
+  DEBIAN_DSC_CHECKSUM: sha256:323a100cb9942a7a9030e335d77980b1da77947c54778083dc31d99d0fd7b888
+  DEBIAN_DSC_FILENAME: x264_0.164.3108+git31e19f9-2.dsc
+  DEBIAN_DSC_URL: https://deb.debian.org/debian/pool/main/x/x264/x264_0.164.3108+git31e19f9-2.dsc
+  DEBIAN_FILENAME_VERSION: 0.164.3108+git31e19f9-2
+  DEBIAN_ORIG_CHECKSUM: sha256:41606cb8e788a7f8c4514290646d4ba5c7bc68d9e1ccd1a73f446a90546913eb
+  DEBIAN_ORIG_FILENAME: x264_0.164.3108+git31e19f9.orig.tar.gz
+  DEBIAN_ORIG_URL: https://deb.debian.org/debian/pool/main/x/x264/x264_0.164.3108+git31e19f9.orig.tar.gz
+  DEBIAN_VERSION: 2:0.164.3108+git31e19f9-2
+  DHI_REL: "0"
+  DHI_VERSION: 2:0.164.3108+git31e19f9-2+deb13u0+dhi0
+  TAG_VERSION: 2-0.164.3108-git31e19f9-2-deb13u0-dhi0
+  UPSTREAM_VERSION: 0.164.3108+git31e19f9
+contents:
+  packages:
+    - '!base-files'
+  builds:
+    - name: x264 deb
+      work-dir: ${source.dir}/x264
+      contents:
+        packages:
+          - build-essential
+          - debhelper
+          - dpkg-dev
+          - nasm
+          - pkg-config
+        files:
+          - url: https://deb.debian.org/debian/pool/main/x/x264/x264_0.164.3108+git31e19f9-2.dsc
+            checksum: sha256:323a100cb9942a7a9030e335d77980b1da77947c54778083dc31d99d0fd7b888
+            path: ${source.dir}/x264_0.164.3108+git31e19f9-2.dsc
+            uid: 0
+            gid: 0
+          - url: https://deb.debian.org/debian/pool/main/x/x264/x264_0.164.3108+git31e19f9.orig.tar.gz
+            checksum: sha256:41606cb8e788a7f8c4514290646d4ba5c7bc68d9e1ccd1a73f446a90546913eb
+            path: ${source.dir}/x264_0.164.3108+git31e19f9.orig.tar.gz
+            uid: 0
+            gid: 0
+          - url: https://deb.debian.org/debian/pool/main/x/x264/x264_0.164.3108+git31e19f9-2.debian.tar.xz
+            checksum: sha256:35afd5e6896432acc7ed675eb077f71f37d92d748c41652f19470c18403fcb58
+            path: ${source.dir}/x264_0.164.3108+git31e19f9-2.debian.tar.xz
+            uid: 0
+            gid: 0
+      pipeline:
+        - uses: dpkg/source@v1
+          work-dir: ${source.dir}
+          with:
+            file: x264_0.164.3108+git31e19f9-2.dsc
+            path: x264
+        - name: trim configure to the shared library
+          runs: |
+            set -eux -o pipefail
+
+            sed -i '/^\t# Build static lib$/,/^\t# Build shared lib$/{/^\t# Build shared lib$/!d}' debian/rules
+            grep -q '# Build shared lib$' debian/rules
+            grep -q 'shared_confflags' debian/rules
+            if grep -q 'static' debian/rules; then exit 1; fi
+            sed -i '/libx264\.a/d' debian/libx264-dev.install.in
+            if grep -q 'libx264\.a' debian/libx264-dev.install.in; then exit 1; fi
+            sed -i 's/the static library and headers used/the headers and shared library link used/' debian/control.in
+            grep -q 'the headers and shared library link used' debian/control.in
+            printf '%s\n' 'shared_confflags += --disable-cli --disable-opencl --disable-bashcompletion --disable-lavf --disable-swscale --disable-ffms --disable-avs --disable-lsmash' >> debian/confflags
+        - uses: dpkg/bump@v1
+          with:
+            changelog:
+              - Build only the libx264 shared library and headers; drop the x264 CLI, OpenCL, and the static library
+            version: 2:0.164.3108+git31e19f9-2+deb13u0+dhi0
+        - uses: dpkg/build@v1
+          environment:
+            DEB_BUILD_PROFILES: stage1 nodoc
+          with:
+            args: -uc -us -d
+            options: noautodbgsym
+        - name: verify packaged libx264
+          runs: |
+            set -eux -o pipefail
+
+            ma=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+            make checkasm
+            for bd in 8 10; do
+              rc=0
+              ./checkasm$bd > checkasm$bd.log 2>&1 || rc=$?
+              cat checkasm$bd.log
+              test "$rc" -eq 0
+              grep -q 'All tests passed' checkasm$bd.log
+              if grep -q '\[FAILED\]' checkasm$bd.log; then exit 1; fi
+            done
+            lib=debian/libx264-164/usr/lib/$ma/libx264.so.164
+            test -f "$lib"
+            test -f debian/libx264-dev/usr/include/x264.h
+            test -f debian/libx264-dev/usr/include/x264_config.h
+            test -L debian/libx264-dev/usr/lib/$ma/libx264.so
+            test -f debian/libx264-dev/usr/lib/$ma/pkgconfig/x264.pc
+            if find debian/libx264-dev debian/libx264-164 -name '*.a' | grep -q .; then exit 1; fi
+            if [ -e debian/x264 ]; then exit 1; fi
+            if ls ../*.deb | grep -v -E '/libx264-(164|dev)_[^/]*\.deb$'; then exit 1; fi
+            if grep -a -q 'libOpenCL' "$lib"; then exit 1; fi
+            grep -q 'X264_BIT_DEPTH *0' debian/libx264-dev/usr/include/x264_config.h
+            test "$(readlink debian/libx264-dev/usr/lib/$ma/libx264.so)" = libx264.so.164
+            gcc example.c -o x264-example -Idebian/libx264-dev/usr/include \
+              -Ldebian/libx264-164/usr/lib/$ma -l:libx264.so.164
+            head -c $((64 * 64 * 3 / 2 * 10)) /dev/urandom > frames.yuv
+            LD_LIBRARY_PATH=debian/libx264-164/usr/lib/$ma ./x264-example 64x64 < frames.yuv > out.h264
+            test -s out.h264
+            test "$(head -c 4 out.h264 | od -An -tx1 | tr -d ' ')" = 00000001
+            rm x264-example frames.yuv out.h264 checkasm8.log checkasm10.log
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
