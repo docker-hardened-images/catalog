@@ -1,0 +1,335 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-kubeflow-jupyter-web-app
+variant: runtime
+tags:
+  - 1.11.1-alpine3.24
+  - 1.11.1-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-06-04"
+vars:
+  CARGO_VERSION: 1.96.1-r0
+  COMMIT_SHA: 88fbd77f777ceea627101699879b7ed5677b8c09
+  NODEJS_VERSION: 24.24.0-r0
+  NPM_VERSION: 11.21.3-r3
+  PACKAGE_NAME: kubeflow-jupyter-web-app-1
+  PYTHON_MINOR: "3.12"
+  PYTHON_VERSION: 3.12.16-r8
+  REL: "0"
+  RUST_VERSION: 1.96.1-r0
+  SEMVER_MAJOR_MINOR_VERSION: "1.11"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.11.1
+  UV_VERSION: 0.13.13-r1
+  VERSION: 1.11.1
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: kubeflow-jupyter-web-app
+      work-dir: ${source.dir}
+      environment:
+        UV_CACHE_DIR: /root/.cache/uv-musl
+      caches:
+        - path: /root/.cache/uv-musl
+        - path: /root/.cargo
+        - path: /root/.npm
+      contents:
+        packages:
+          - bash
+          - binutils
+          - build-base
+          - ca-certificates-bundle
+          - coreutils
+          - diffutils
+          - findutils
+          - gawk
+          - git
+          - grep
+          - gzip
+          - jq
+          - pkgconf
+          - sed
+          - tar
+          - c-ares-dev
+          - libev-dev
+          - libffi-dev
+          - libuv-dev
+          - openssl-dev
+          - yaml-dev
+          - c-ares
+          - libcrypto3
+          - libev
+          - libffi
+          - libssl3
+          - libuv
+          - yaml
+          - python-3.12=3.12.16-r8
+          - python-3.12-dev=3.12.16-r8
+          - nodejs-24=24.24.0-r0
+          - npm=11.21.3-r3
+          - cargo=1.96.1-r0
+          - rust=1.96.1-r0
+          - uv=0.13.13-r1
+          - libgcc
+          - libstdc++
+        files:
+          - url: git+https://github.com/kubeflow/notebooks.git#v1.11.1
+            checksum: 88fbd77f777ceea627101699879b7ed5677b8c09
+            path: ${source.dir}/notebooks
+            spdx:
+              name: kubeflow-jupyter-web-app
+              version: 1.11.1
+              packages:
+                - name: kubeflow-jupyter-web-app
+                  purl: pkg:github/kubeflow/notebooks@v1.11.1
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://files.pythonhosted.org/packages/9d/af/182eb91b0df3fe75c4d9f26fe70684569566745f6ba7e5c9c73a862c5252/cryptography-50.0.2.tar.gz
+            checksum: sha256:7b46165bb56eb4704e2eaaf86f3c940d19154535d9b0ca7d6d590b04060e00d5
+            path: ${source.dir}/sdist/cryptography-50.0.2.tar.gz
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/google/fonts/90abd17b4f97671435798b6147b698aa9087612f/apache/roboto/LICENSE.txt
+            checksum: sha256:cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+            path: ${source.dir}/roboto-LICENSE.txt
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: raise the common backend kubernetes pin
+          uses: patch@v1
+          work-dir: ${source.dir}/notebooks
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/0001-common-backend-kubernetes-35.patch
+        - name: bump python dependencies
+          uses: python/bump@v1
+          work-dir: ${source.dir}
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/python-bumps.json
+            constraints: build-constraints.txt
+            hashes: require
+            mode: requirements
+            python: /usr/bin/python3.12
+            requirements:
+              - requirements-lock.txt
+        - name: bump kubeflow-common-lib npm dependencies
+          uses: npm/bump@v2
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/npm-bumps-common-lib.json
+            lockfile-only: true
+            npm-root: ${source.dir}/notebooks/components/crud-web-apps/common/frontend/kubeflow-common-lib
+        - name: bump jupyter frontend npm dependencies
+          uses: npm/bump@v2
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/npm-bumps-frontend.json
+            lockfile-only: true
+            npm-root: ${source.dir}/notebooks/components/crud-web-apps/jupyter/frontend
+        - name: check pinned inputs
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}"
+            bash "${source.dir}/build-jwa.sh" inputs
+        - name: stage backend source
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}"
+            bash "${source.dir}/build-jwa.sh" app
+        - name: build kubeflow-common-lib and install the frontend npm tree
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}"
+            bash "${source.dir}/build-jwa.sh" frontend-deps
+        - name: send the HttpClient XSRF token only to the page origin
+          uses: patch@v1
+          work-dir: ${source.dir}/notebooks/components/crud-web-apps/jupyter/frontend/node_modules/@angular/common
+          with:
+            options: -p1 --fuzz=0
+            patches:
+              - ${source.dir}/patch/0002-angular-common-14-xsrf-same-origin.patch
+        - name: build frontend
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}"
+            bash "${source.dir}/build-jwa.sh" frontend
+        - name: build venv at final path and stage it
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}" PYTHON_BIN=/usr/bin/python3.12
+            bash "${source.dir}/build-jwa.sh" venv
+        - name: run upstream backend unit tests
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}"
+            bash "${source.dir}/build-jwa.sh" unittest
+        - name: install notices
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}" DOC_DIR=/usr/share/doc/kubeflow-jupyter-web-app-1
+            bash "${source.dir}/build-jwa.sh" notices
+        - name: reinstall production npm trees for sbom
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}"
+            bash "${source.dir}/build-jwa.sh" sbom-prep
+        - name: python sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: python-package-cataloger
+            prefix: kubeflow-jupyter-web-app-python
+            source: ${target.dir}/usr/lib/kubeflow-jupyter-web-app/venv
+        - name: frontend sbom
+          uses: sbom@v1
+          with:
+            prefix: kubeflow-jupyter-web-app-frontend
+            source: ${source.dir}/sbom-src/frontend
+        - name: rust sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: rust-cargo-lock-cataloger
+            prefix: kubeflow-jupyter-web-app-rust
+            source: ${source.dir}/sbom-src/cryptography
+        - name: rust std sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0 OR MIT
+            name: kubeflow-jupyter-web-app-rust-std
+            purl: pkg:apk/alpine/rust@1.96.1-r0?os_name=alpine&os_version=3.24
+            version: 1.96.1-r0
+        - name: roboto sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: roboto
+            purl: pkg:generic/google-fonts/roboto@2.137
+            version: "2.137"
+        - name: stage sbom documents
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}"
+            bash "${source.dir}/build-jwa.sh" sbom-stage
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - python-3.12
+              - c-ares
+              - libcrypto3
+              - libev
+              - libffi
+              - libgcc
+              - libssl3
+              - libstdc++
+              - libuv
+              - yaml
+            description: Kubeflow Notebooks Jupyter web app (Flask backend, Angular UI and its Python venv)
+            files:
+              - usr/lib/kubeflow-jupyter-web-app
+              - usr/share/doc/kubeflow-jupyter-web-app-1
+              - opt/docker/sbom/kubeflow-jupyter-web-app
+              - opt/docker/sbom/kubeflow-jupyter-web-app-python
+              - opt/docker/sbom/kubeflow-jupyter-web-app-frontend
+              - opt/docker/sbom/kubeflow-jupyter-web-app-rust
+              - opt/docker/sbom/kubeflow-jupyter-web-app-rust-std
+              - opt/docker/sbom/roboto
+            formats:
+              - apk
+            license: Apache-2.0
+            name: kubeflow-jupyter-web-app-1
+            rel: 0
+            url: https://github.com/kubeflow/notebooks
+            version: 1.11.1
+      paths:
+        - type: file
+          path: ${source.dir}/build-jwa.sh
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/kubeflow-jupyter-web-app/build-jwa.sh
+        - type: file
+          path: ${source.dir}/requirements-lock.txt
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/requirements-lock.txt
+        - type: file
+          path: ${source.dir}/build-constraints.txt
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/build-constraints.txt
+        - type: file
+          path: ${source.dir}/roboto-fonts.sha256
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/roboto-fonts.sha256
+        - type: file
+          path: ${source.dir}/patch/python-bumps.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/patch/python-bumps.json
+        - type: file
+          path: ${source.dir}/patch/npm-bumps-common-lib.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/patch/npm-bumps-common-lib.json
+        - type: file
+          path: ${source.dir}/patch/npm-bumps-frontend.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/patch/npm-bumps-frontend.json
+        - type: file
+          path: ${source.dir}/patch/0001-common-backend-kubernetes-35.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/patch/0001-common-backend-kubernetes-35.patch
+        - type: file
+          path: ${source.dir}/patch/0002-angular-common-14-xsrf-same-origin.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/patch/0002-angular-common-14-xsrf-same-origin.patch
+        - type: file
+          path: ${source.dir}/xsrf-check.mjs
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/xsrf-check.mjs
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
