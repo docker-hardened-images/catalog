@@ -1,0 +1,593 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-kubeflow-pipelines-persistence-agent
+variant: runtime
+tags:
+  - 2.17.3-alpine3.24
+  - 2.17.3-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-07-09"
+vars:
+  COMMIT_SHA: a0733cb51b0484a6050cafee989ffe3312f808ad
+  GO_FIPS140_VERSION: v1.0.0-c2097c7c
+  GOLANG_VERSION: 1.27.5-r2
+  OTHER_LINE: "2.18"
+  OTHER_PACKAGE_NAME: kubeflow-pipelines-persistence-agent-2.18
+  PACKAGE_NAME: kubeflow-pipelines-persistence-agent-2.17
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "2.17"
+  SEMVER_MAJOR_VERSION: "2"
+  SEMVER_VERSION: 2.17.3
+  VERSION: 2.17.3
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: kubeflow-pipelines-persistence-agent-2.17
+      work-dir: /go/src/github.com/kubeflow/pipelines
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - jq
+          - mawk
+          - golang-1.27=1.27.5-r2
+          - golang-1.27-oci-config=1.27.5-r2
+        files:
+          - url: git+https://github.com/kubeflow/pipelines.git#2.17.3
+            checksum: a0733cb51b0484a6050cafee989ffe3312f808ad
+            path: /go/src/github.com/kubeflow/pipelines
+            spdx:
+              name: kubeflow-pipelines-persistence-agent
+              version: 2.17.3
+              packages:
+                - name: kubeflow-pipelines-persistence-agent
+                  purl: pkg:golang/github.com/kubeflow/pipelines@2.17.3
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies (2.17 only)
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+              - github.com/go-openapi/swag/yamlutils@v0.27.1
+              - github.com/klauspost/compress@v1.20.3
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel/trace@v1.47.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go test ./backend/src/agent/persistence/... -count=1
+        - name: build
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -w
+            output: ${target.dir}/usr/bin/persistence_agent
+            packages: ./backend/src/agent/persistence
+        - name: build dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -buildid=
+            output: ${target.dir}/usr/bin/persistence_agent-dev
+            packages: ./backend/src/agent/persistence
+            strip: false
+        - name: assemble notices
+          environment:
+            FIPS: "false"
+          runs: |
+            set -eux -o pipefail
+
+            T="${target.dir}"
+            B="$T/usr/bin/persistence_agent"
+            BD="$T/usr/bin/persistence_agent-dev"
+            D="$T/usr/share/licenses/kubeflow-pipelines-persistence-agent"
+            N="${source.dir}/go-notices"
+            P=./backend/src/agent/persistence
+            work="$(mktemp -d)"
+
+            go version -m "$B" > "$work/buildinfo.txt"
+            test -s "$work/buildinfo.txt"
+            if awk -F'\t' '$2 == "=>" { found = 1 } END { exit !found }' "$work/buildinfo.txt"; then
+              echo "replace directive in build; notice assembly needs a replace-free graph" >&2
+              exit 1
+            fi
+            GOV="$(awk 'NR == 1 { print $2 }' "$work/buildinfo.txt")"
+            case "$GOV" in
+              go1.*) ;;
+              *)
+                echo "unexpected Go version: $GOV" >&2
+                exit 1
+                ;;
+            esac
+            PM="$(awk -F'\t' '$2 == "mod" { print $3 }' "$work/buildinfo.txt")"
+            test "$PM" = github.com/kubeflow/pipelines
+
+            awk -F'\t' '$2 == "dep" { print $3 " " $4 }' "$work/buildinfo.txt" | LC_ALL=C sort -u > "$work/linked.txt"
+            test -s "$work/linked.txt"
+
+            go version -m "$BD" > "$work/buildinfo-dev.txt"
+            test -s "$work/buildinfo-dev.txt"
+            awk -F'\t' '$2 == "dep" { print $3 " " $4 }' "$work/buildinfo-dev.txt" | LC_ALL=C sort -u > "$work/linked-dev.txt"
+            cmp "$work/linked.txt" "$work/linked-dev.txt"
+
+            settings() {
+              awk -F'\t' '$2 == "build" {
+                k = $3; sub(/=.*/, "", k)
+                if (k ~ /^(CGO_ENABLED|GOOS|GOARCH|GOAMD64|GOARM64|GOEXPERIMENT|GOFIPS140|-tags)$/) print $3
+              }' "$1" | LC_ALL=C sort
+            }
+            settings "$work/buildinfo.txt" > "$work/settings.txt"
+            settings "$work/buildinfo-dev.txt" > "$work/settings-dev.txt"
+            test -s "$work/settings.txt"
+            cmp "$work/settings.txt" "$work/settings-dev.txt"
+            grep -qx 'CGO_ENABLED=0' "$work/settings.txt"
+
+            envs="$(grep -v '^-tags=' "$work/settings.txt" | tr '\n' ' ')"
+            tags="$(sed -n 's/^-tags=//p' "$work/settings.txt")"
+            gofips="$(sed -n 's/^GOFIPS140=//p' "$work/settings.txt")"
+            tagarg=""
+            if [ -n "$tags" ]; then
+              tagarg="-tags=$tags"
+            fi
+            GOROOT="$(go env GOROOT)"
+            GOMODCACHE="$(go env GOMODCACHE)"
+            test -d "$GOROOT"
+            fipsdir="$GOMODCACHE/golang.org/fips140@$gofips"
+            case "$FIPS" in
+              true)
+                test "$gofips" = "v1.0.0-c2097c7c"
+                test -d "$fipsdir"
+                ;;
+              false) test -z "$gofips" ;;
+              *)
+                echo "unexpected fips value: $FIPS" >&2
+                exit 1
+                ;;
+            esac
+
+            env $envs go list -deps $tagarg -f '{{.Standard}}|{{if .Module}}{{.Module.Path}}|{{.Module.Version}}|{{.Module.Dir}}{{else}}||{{end}}|{{.Dir}}|{{join .GoFiles " "}}|{{join .SFiles " "}}|{{join .CgoFiles " "}}|{{.ImportPath}}' "$P" > "$work/pkgs.txt"
+            test -s "$work/pkgs.txt"
+
+            : > "$work/licenses.txt"
+            : > "$work/headers.txt"
+            : > "$work/nonstd.txt"
+            : > "$work/sources.txt"
+            cat > "$work/markers.txt" << 'MARKERS'
+            Redistribution and use
+            Permission is hereby granted
+            Permission to use, copy
+            MIT license
+            Licensed under the
+            public domain
+            SPDX-License-Identifier
+            Mozilla Public License
+            GNU General Public
+            GNU Lesser General
+            MARKERS
+
+            for lic in LICENSE PATENTS; do
+              vendored="$GOROOT/src/vendor/golang.org/x/crypto/$lic"
+              test -s "$N/$lic"
+              test -s "$vendored"
+              cmp "$N/$lic" "$vendored"
+              case "$lic" in
+                LICENSE) grep -q 'The Go Authors' "$N/$lic" ;;
+                PATENTS) grep -q 'Additional IP Rights Grant' "$N/$lic" ;;
+              esac
+              install -D -m 0644 "$N/$lic" "$D/third_party/go@$GOV/$lic"
+              printf 'go@%s\t%s\n' "$GOV" "$lic" >> "$work/licenses.txt"
+            done
+
+            while IFS='|' read -r std mpath mver mdir dir gofiles sfiles cgofiles ip <&3; do
+              if [ "$std" = true ]; then
+                if [ -n "$mpath" ]; then
+                  echo "standard package with a module path: $ip" >&2
+                  exit 1
+                fi
+                isfips=no
+                if [ -n "$gofips" ]; then
+                  case "$dir/" in
+                    "$fipsdir"/*) isfips=yes ;;
+                  esac
+                fi
+                if [ "$isfips" = yes ]; then
+                  root="$fipsdir"
+                  name="go@$GOV/fips140@$gofips"
+                else
+                  root="$GOROOT"
+                  name="go@$GOV"
+                fi
+              elif [ -z "$mver" ]; then
+                if [ "$mpath" != "$PM" ]; then
+                  echo "module without a version: $mpath" >&2
+                  exit 1
+                fi
+                continue
+              else
+                test -n "$mdir"
+                root="$mdir"
+                name="$mpath@$mver"
+                printf '%s %s\n' "$mpath" "$mver" >> "$work/nonstd.txt"
+              fi
+              test -n "$dir"
+              case "$dir/" in
+                "$root/"*) ;;
+                *)
+                  echo "Dir $dir is not under its root $root" >&2
+                  exit 1
+                  ;;
+              esac
+
+              : > "$work/walk.txt"
+              d="$dir"
+              while :; do
+                find "$d" -maxdepth 1 -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) >> "$work/walk.txt"
+                if [ "$d" = "$root" ]; then
+                  break
+                fi
+                d="$(dirname "$d")"
+              done
+
+              : > "$work/texts.txt"
+              while IFS= read -r f; do
+                cat "$f" >> "$work/texts.txt"
+              done < "$work/walk.txt"
+              if [ "$root" = "$GOROOT" ]; then
+                for lic in LICENSE PATENTS; do
+                  cat "$D/third_party/go@$GOV/$lic" >> "$work/texts.txt"
+                done
+              fi
+
+              while IFS= read -r f; do
+                rel="$(printf '%s\n' "$f" | sed "s#^$root/##")"
+                printf '%s\t%s\n' "$name" "$rel" >> "$work/licenses.txt"
+                install -D -m 0644 "$f" "$D/third_party/$name/$rel"
+              done < "$work/walk.txt"
+
+              if grep -q 'Mozilla Public License' "$work/texts.txt"; then
+                for s in $gofiles $sfiles $cgofiles; do
+                  src="$dir/$s"
+                  test -f "$src"
+                  srel="$(printf '%s\n' "$src" | sed "s#^$root/##")"
+                  install -D -m 0644 "$src" "$D/third_party/$name/$srel"
+                  cmp "$src" "$D/third_party/$name/$srel"
+                  printf '%s/%s\n' "$name" "$srel" >> "$work/sources.txt"
+                done
+              fi
+
+              for s in $gofiles $sfiles $cgofiles; do
+                src="$dir/$s"
+                test -f "$src"
+                case "$s" in
+                  *.s) stop='^(TEXT|GLOBL|DATA|#include)' ;;
+                  *) stop='^package ' ;;
+                esac
+                awk -v stop="$stop" '$0 ~ stop { exit } { print }' "$src" > "$work/hdr.txt"
+                reasons=""
+                while IFS= read -r m; do
+                  if grep -qiF -- "$m" "$work/hdr.txt" && ! grep -qiF -- "$m" "$work/texts.txt"; then
+                    reasons="$reasons marker:$m"
+                  fi
+                done < "$work/markers.txt"
+                if grep -qiF -e 'Redistribution and use' -e 'Permission is hereby granted' -e 'Permission to use, copy' "$work/hdr.txt"; then
+                  awk '/[Cc]opyright[[:space:]]+(\([Cc]\)[[:space:]]*)?[A-Z0-9]/' "$work/hdr.txt" \
+                    | sed -e 's/^.*[Cc]opyright//' -e 's/([Cc])//g' -e 's/©//g' -e 's/[0-9][0-9,-]*//g' \
+                      -e 's/[Aa]ll rights reserved.*$//' -e 's/^[ ,.]*//' -e 's/[ ,.]*$//' > "$work/holders.txt"
+                  while IFS= read -r h; do
+                    if [ -n "$h" ] && ! grep -qiF -- "$h" "$work/texts.txt"; then
+                      reasons="$reasons holder:$h"
+                    fi
+                  done < "$work/holders.txt"
+                fi
+                if [ -n "$reasons" ]; then
+                  test -s "$work/hdr.txt"
+                  srel="$(printf '%s\n' "$src" | sed "s#^$root/##")"
+                  install -D -m 0644 "$work/hdr.txt" "$D/third_party/$name/$srel.header"
+                  printf '%s/%s.header\t%s\n' "$name" "$srel" "$reasons" >> "$work/headers.txt"
+                fi
+              done
+            done 3< "$work/pkgs.txt"
+
+            test -s "$work/licenses.txt"
+            LC_ALL=C sort -u "$work/licenses.txt" > "$work/licenses-sorted.txt"
+            LC_ALL=C sort -u "$work/nonstd.txt" > "$work/nonstd-sorted.txt"
+            cmp "$work/linked.txt" "$work/nonstd-sorted.txt"
+
+            awk -F'\t' '
+              {
+                name = $1
+                if (name ~ /^go@/) {
+                  if (index(name, "/fips140@") > 0) {
+                    label = "fips140 " substr(name, index(name, "/fips140@") + 9)
+                  } else {
+                    label = "stdlib " substr(name, 4)
+                  }
+                } else {
+                  i = index(name, "@")
+                  label = substr(name, 1, i - 1) " " substr(name, i + 1)
+                }
+                files[label] = files[label] " " $2
+              }
+              END { for (l in files) print l files[l] }
+            ' "$work/licenses-sorted.txt" | LC_ALL=C sort > "$D/third_party/MODULES.txt"
+            test -s "$D/third_party/MODULES.txt"
+            test -f "$D/third_party/go@$GOV/LICENSE"
+            test -f "$D/third_party/go@$GOV/PATENTS"
+            while IFS=' ' read -r p v; do
+              test -n "$(find "$D/third_party/$p@$v" -maxdepth 1 -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' \))"
+            done < "$work/linked.txt"
+            if [ -s "$work/headers.txt" ]; then
+              LC_ALL=C sort "$work/headers.txt" > "$D/third_party/HEADERS.txt"
+            else
+              : > "$D/third_party/HEADERS.txt"
+            fi
+
+            if [ -s "$work/sources.txt" ]; then
+              {
+                echo "# The Source Code Form of the MPL-2.0 covered files compiled into persistence_agent is the files listed below, under this directory, byte-identical to the module source. Each module's MPL-2.0 license text is beside them."
+                LC_ALL=C sort -u "$work/sources.txt"
+              } > "$D/third_party/SOURCES.txt"
+            else
+              : > "$D/third_party/SOURCES.txt"
+            fi
+
+            scan_files() {
+              rc=0
+              grep -rl "$@" "$D" > "$work/scan.txt" || rc=$?
+              case "$rc" in
+                0 | 1) ;;
+                *)
+                  echo "grep -rl $* failed with status $rc" >&2
+                  exit 1
+                  ;;
+              esac
+            }
+            scan_files -F 'Mozilla Public License'
+            LC_ALL=C sort "$work/scan.txt" > "$work/mpl.txt"
+            scan_files -E 'GNU (Affero |Lesser )?General Public License'
+            LC_ALL=C sort "$work/scan.txt" > "$work/gnu.txt"
+            LC_ALL=C comm -23 "$work/gnu.txt" "$work/mpl.txt" > "$work/gnu-only.txt"
+            if [ -s "$work/gnu-only.txt" ]; then
+              cat "$work/gnu-only.txt" >&2
+              echo "GNU license text found in the notice bundle" >&2
+              exit 1
+            fi
+
+            find "$D/third_party" -mindepth 1 -type d -name '*@*' -not -path "$D/third_party/go@*" -print \
+              | sed "s#^$D/third_party/##" | LC_ALL=C sort > "$work/dirs.txt"
+            awk '{ print $1 "@" $2 }' "$work/linked.txt" | LC_ALL=C sort > "$work/linkeddirs.txt"
+            cmp "$work/linkeddirs.txt" "$work/dirs.txt"
+            test -f LICENSE
+            grep -q 'Apache License' LICENSE
+            install -D -m 0644 LICENSE "$D/LICENSE"
+
+            rm -r "$work"
+
+            cp -a "$D" "$T/usr/share/licenses/kubeflow-pipelines-persistence-agent-dev"
+            test -s "$T/usr/share/licenses/kubeflow-pipelines-persistence-agent-dev/LICENSE"
+            test -s "$T/usr/share/licenses/kubeflow-pipelines-persistence-agent-dev/third_party/MODULES.txt"
+        - name: stage binaries for sbom scan
+          runs: |
+            set -eux -o pipefail
+
+            rm -rf /tmp/sbom-bin /tmp/sbom-bin-dev
+            install -D -m 0755 "${target.dir}/usr/bin/persistence_agent" /tmp/sbom-bin/persistence_agent
+            install -D -m 0755 "${target.dir}/usr/bin/persistence_agent-dev" /tmp/sbom-bin-dev/persistence_agent
+            test -s /tmp/sbom-bin/persistence_agent
+            test -s /tmp/sbom-bin-dev/persistence_agent
+        - name: binary sbom
+          uses: sbom@v1
+          with:
+            prefix: kubeflow-pipelines-persistence-agent-binscan
+            source: /tmp/sbom-bin
+        - name: dev binary sbom
+          uses: sbom@v1
+          with:
+            prefix: kubeflow-pipelines-persistence-agent-binscan-dev
+            source: /tmp/sbom-bin-dev
+        - name: reconcile sboms and assemble packaged sboms
+          runs: |
+            set -eux -o pipefail
+
+            S=/opt/docker/sbom
+            T="${target.dir}"
+            D="$T/usr/share/licenses/kubeflow-pipelines-persistence-agent"
+            src="$S/kubeflow-pipelines-persistence-agent/.spdx.kubeflow-pipelines-persistence-agent.json"
+            product='pkg:golang/github.com/kubeflow/pipelines@2.17.3'
+            work="$(mktemp -d)"
+            test -s "$src"
+
+            awk '$1 != "stdlib" && $1 != "fips140" { print tolower($1) "@" tolower($2) }' "$D/third_party/MODULES.txt" \
+              | LC_ALL=C sort -u > "$work/bundle.txt"
+            test -s "$work/bundle.txt"
+            fipsver="$(awk '$1 == "fips140" { print $2 }' "$D/third_party/MODULES.txt")"
+            fipsdoc="$S/golang-fips140/.spdx.golang-fips140.json"
+            if [ -n "$fipsver" ]; then
+              test "$fipsver" = "v1.0.0-c2097c7c"
+              fipsexpect="golang.org/fips140@$(printf '%s' "$fipsver" | tr 'A-Z' 'a-z')"
+              test -s "$fipsdoc"
+              jq '[.packages[]?]' "$fipsdoc" > "$work/fips-packages.json"
+              test "$(jq -r '[.[] | .externalRefs[]? | select(.referenceType == "purl") | .referenceLocator] | join(" ")' "$work/fips-packages.json")" \
+                = "pkg:golang/golang.org/fips140@v1.0.0-c2097c7c"
+            else
+              fipsexpect=""
+              test ! -e "$fipsdoc"
+              echo '[]' > "$work/fips-packages.json"
+            fi
+
+            golang_purls() {
+              jq -r '.packages[]? | .externalRefs[]? | select(.referenceType == "purl") | .referenceLocator' "$1" \
+                | grep '^pkg:golang/' \
+                | sed -e 's#^pkg:golang/##' -e 's/?.*$//' -e 's/%2[bB]/+/g' \
+                | tr 'A-Z' 'a-z' | LC_ALL=C sort -u
+            }
+
+            check() {
+              sbom="$1"
+              bin="$2"
+              golang_purls "$sbom" > "$work/sbom-all.txt"
+              test -s "$work/sbom-all.txt"
+              goVer="$(go version -m "$bin" | awk 'NR == 1 { sub(/^go/, "", $2); print $2 }')"
+              grep -qx "stdlib@v$goVer" "$work/sbom-all.txt"
+              test "$(grep -c '^stdlib@' "$work/sbom-all.txt")" -eq 1
+              grep -v -e '^stdlib@' -e '^github.com/kubeflow/pipelines@' "$work/sbom-all.txt" > "$work/sbom-deps.txt"
+              awk -v v="$fipsexpect" 'index($0, "golang.org/fips140@") == 1 && $0 != v { bad = 1 } END { exit bad }' "$work/sbom-deps.txt"
+              awk '$0 !~ /^golang\.org\/fips140@/' "$work/sbom-deps.txt" > "$work/sbom-mods.txt"
+              cmp "$work/sbom-mods.txt" "$work/bundle.txt"
+            }
+
+            assemble() {
+              scan="$1"
+              out="$2"
+              bin="$3"
+              jq -s --arg main 'pkg:golang/github.com/kubeflow/pipelines@' --slurpfile fips "$work/fips-packages.json" '
+                .[0] as $src | .[1] as $scan
+                | $src
+                | .packages = ((.packages // []) + ([
+                    $scan.packages[]?
+                    | select(any(.externalRefs[]?;
+                        .referenceType == "purl"
+                        and (.referenceLocator | startswith("pkg:golang/"))
+                        and ((.referenceLocator | startswith($main)) | not)))
+                  ] | unique_by([.externalRefs[]? | select(.referenceType == "purl") | .referenceLocator])) + $fips[0])
+              ' "$src" "$scan" > "$work/assembled.json"
+              jq -r '.packages[]? | .externalRefs[]? | select(.referenceType == "purl") | .referenceLocator' "$work/assembled.json" > "$work/assembled-purls.txt"
+              test -z "$(LC_ALL=C sort "$work/assembled-purls.txt" | uniq -d)"
+              test -z "$(jq -r '.packages[]?.SPDXID' "$work/assembled.json" | LC_ALL=C sort | uniq -d)"
+              test "$(grep -c '^pkg:golang/github.com/kubeflow/pipelines@' "$work/assembled-purls.txt")" -eq 1
+              grep -qxF "$product" "$work/assembled-purls.txt"
+              bingofips="$(go version -m "$bin" | awk -F'\t' '$2 == "build" && index($3, "GOFIPS140=") == 1 { print substr($3, 11) }')"
+              if [ -n "$bingofips" ]; then
+                test "$bingofips" = "v1.0.0-c2097c7c"
+                test "$(grep -c '^pkg:golang/golang.org/fips140@' "$work/assembled-purls.txt")" -eq 1
+                grep -qxF "pkg:golang/golang.org/fips140@$bingofips" "$work/assembled-purls.txt"
+              else
+                test -z "$fipsver"
+                test "$(grep -c '^pkg:golang/golang.org/fips140@' "$work/assembled-purls.txt")" -eq 0
+              fi
+              install -D -m 0644 "$work/assembled.json" "$out"
+              check "$out" "$bin"
+            }
+
+            scan="$S/kubeflow-pipelines-persistence-agent-binscan/.spdx.kubeflow-pipelines-persistence-agent-binscan.json"
+            scandev="$S/kubeflow-pipelines-persistence-agent-binscan-dev/.spdx.kubeflow-pipelines-persistence-agent-binscan-dev.json"
+            test -s "$scan"
+            test -s "$scandev"
+            check "$scan" "$T/usr/bin/persistence_agent"
+            check "$scandev" "$T/usr/bin/persistence_agent-dev"
+
+            assemble "$scan" \
+              "$T/opt/docker/sbom/kubeflow-pipelines-persistence-agent/.spdx.kubeflow-pipelines-persistence-agent.json" \
+              "$T/usr/bin/persistence_agent"
+            assemble "$scandev" \
+              "$T/opt/docker/sbom-dev/kubeflow-pipelines-persistence-agent/.spdx.kubeflow-pipelines-persistence-agent.json" \
+              "$T/usr/bin/persistence_agent-dev"
+
+            rm -r "$S/kubeflow-pipelines-persistence-agent-binscan" "$S/kubeflow-pipelines-persistence-agent-binscan-dev" \
+              /tmp/sbom-bin /tmp/sbom-bin-dev
+            if [ -n "$fipsver" ]; then
+              rm -r "$S/golang-fips140"
+            fi
+            rm -r "$work"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!kubeflow-pipelines-persistence-agent-2.17-dev'
+                - '!kubeflow-pipelines-persistence-agent-2.17-fips'
+                - '!kubeflow-pipelines-persistence-agent-2.17-fips-dev'
+                - '!kubeflow-pipelines-persistence-agent-2.18'
+                - '!kubeflow-pipelines-persistence-agent-2.18-dev'
+                - '!kubeflow-pipelines-persistence-agent-2.18-fips'
+                - '!kubeflow-pipelines-persistence-agent-2.18-fips-dev'
+            commit: a0733cb51b0484a6050cafee989ffe3312f808ad
+            conflicts:
+              - kubeflow-pipelines-persistence-agent-2.17-dev
+              - kubeflow-pipelines-persistence-agent-2.17-fips
+              - kubeflow-pipelines-persistence-agent-2.17-fips-dev
+              - kubeflow-pipelines-persistence-agent-2.18
+              - kubeflow-pipelines-persistence-agent-2.18-dev
+              - kubeflow-pipelines-persistence-agent-2.18-fips
+              - kubeflow-pipelines-persistence-agent-2.18-fips-dev
+            description: Kubeflow Pipelines persistence agent
+            files:
+              - usr/bin/persistence_agent
+              - usr/share/licenses/kubeflow-pipelines-persistence-agent
+              - opt/docker/sbom/kubeflow-pipelines-persistence-agent
+            license: Apache-2.0
+            name: kubeflow-pipelines-persistence-agent-2.17
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!kubeflow-pipelines-persistence-agent-2.17'
+                    - '!kubeflow-pipelines-persistence-agent-2.17-fips'
+                    - '!kubeflow-pipelines-persistence-agent-2.17-fips-dev'
+                    - '!kubeflow-pipelines-persistence-agent-2.18'
+                    - '!kubeflow-pipelines-persistence-agent-2.18-dev'
+                    - '!kubeflow-pipelines-persistence-agent-2.18-fips'
+                    - '!kubeflow-pipelines-persistence-agent-2.18-fips-dev'
+                conflicts:
+                  - kubeflow-pipelines-persistence-agent-2.17
+                  - kubeflow-pipelines-persistence-agent-2.17-fips
+                  - kubeflow-pipelines-persistence-agent-2.17-fips-dev
+                  - kubeflow-pipelines-persistence-agent-2.18
+                  - kubeflow-pipelines-persistence-agent-2.18-dev
+                  - kubeflow-pipelines-persistence-agent-2.18-fips
+                  - kubeflow-pipelines-persistence-agent-2.18-fips-dev
+                description: Kubeflow Pipelines persistence agent debug build
+                files:
+                  - path: usr/bin/persistence_agent
+                    source: usr/bin/persistence_agent-dev
+                  - path: usr/share/licenses/kubeflow-pipelines-persistence-agent
+                    source: usr/share/licenses/kubeflow-pipelines-persistence-agent-dev
+                  - path: opt/docker/sbom/kubeflow-pipelines-persistence-agent
+                    source: opt/docker/sbom-dev/kubeflow-pipelines-persistence-agent
+                name: kubeflow-pipelines-persistence-agent-2.17-dev
+            url: https://github.com/kubeflow/pipelines
+            version: 2.17.3
+      paths:
+        - type: file
+          path: ${source.dir}/go-notices/LICENSE
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-pipelines-persistence-agent/go-notices/LICENSE
+        - type: file
+          path: ${source.dir}/go-notices/PATENTS
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-pipelines-persistence-agent/go-notices/PATENTS
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
