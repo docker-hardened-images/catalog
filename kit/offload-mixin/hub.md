@@ -9,7 +9,7 @@ This Kit is built on Docker Hardened Images.
 ## Run
 
 ```console
-sbx run sbx/codex:latest --kit dhi.io/offload-mixin:latest /path/to/workspace
+sbx run sbx/codex:latest --kit sbx/offload:latest /path/to/workspace
 ```
 
 This kit supplies an overlay, so the workload must already have the `docker` CLI and declare a skills destination
