@@ -1,0 +1,295 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-opentelemetry-telemetrygen
+variant: runtime
+tags:
+  - 0.167.0-alpine3.24
+  - 0.167.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 12e6ffebc669eb1ff62351328dc39b0fd1816791
+  CONTRIB_SRC: /go/src/github.com/open-telemetry/opentelemetry-collector-contrib
+  GO_LICENSE_CHECKSUM: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  GO_PATENTS_CHECKSUM: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+  GO_RELEASE: 1.26.12
+  GOLANG_MAJOR_MINOR_VERSION: "1.26"
+  GOLANG_VERSION: 1.26.12-r2
+  LICENSE_DIR: usr/share/licenses/opentelemetry-telemetrygen
+  PACKAGE_NAME: opentelemetry-telemetrygen-0
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.167"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.167.0
+  VERSION: 0.167.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: opentelemetry-telemetrygen-0
+      work-dir: /go/src/github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen
+      contents:
+        packages:
+          - bash
+          - binutils
+          - busybox
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - jq
+          - trivy
+          - golang-1.26=1.26.12-r2
+          - golang-1.26-oci-config=1.26.12-r2
+        files:
+          - url: git+https://github.com/open-telemetry/opentelemetry-collector-contrib.git#v0.167.0
+            checksum: 12e6ffebc669eb1ff62351328dc39b0fd1816791
+            path: /go/src/github.com/open-telemetry/opentelemetry-collector-contrib
+            spdx:
+              name: telemetrygen
+              version: 0.167.0
+              packages:
+                - name: telemetrygen
+                  purl: pkg:golang/github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@0.167.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.12/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /tmp/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.12/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /tmp/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            for v in $(env | sed -n 's/^\(OTEL_[A-Za-z0-9_]*\)=.*/\1/p'); do
+              echo "unset $v"
+              unset "$v"
+            done
+            CGO_ENABLED=0 go test ./... -count=1
+        - name: build telemetrygen
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -w
+            output: ${target.dir}/usr/bin/telemetrygen
+            packages: .
+        - name: build telemetrygen dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -linkmode=internal
+            output: ${target.dir}/usr/bin/telemetrygen-dev
+            packages: .
+            strip: false
+        - name: collect licenses and verify build info
+          runs: |
+            set -eux -o pipefail
+
+            ${source.dir}/license-inventory.sh collect /tmp/license-inventory ${source.dir} \
+              /go/src/github.com/open-telemetry/opentelemetry-collector-contrib/LICENSE ${target.dir}/usr/bin/telemetrygen
+
+            CGO_ENABLED=0 go list -deps -f '{{.ImportPath}}' . > /tmp/compiled-packages.txt
+            test -s /tmp/compiled-packages.txt
+            if grep '^github.com/open-telemetry/opentelemetry-collector-contrib/' /tmp/compiled-packages.txt |
+              grep -v '^github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen\(/\|$\)'; then
+              echo "a contrib package outside cmd/telemetrygen is compiled, so the repository NOTICE applies" >&2
+              exit 1
+            fi
+
+            CGO_ENABLED=0 go list -deps -f '{{if .Module}}{{.Module.Dir}} {{.Dir}}{{end}}' . | sort -u > /tmp/module-dirs.txt
+            test -s /tmp/module-dirs.txt
+            : > /tmp/nested-legal.txt
+            while read -r moddir dir; do
+              case "$dir" in
+                "$moddir" | "$moddir"/*) ;;
+                *) echo "$dir is outside its module $moddir" >&2; exit 1 ;;
+              esac
+              while [ "$dir" != "$moddir" ]; do
+                find "$dir" -maxdepth 1 -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) \
+                  >> /tmp/nested-legal.txt
+                dir=$(dirname "$dir")
+              done
+            done < /tmp/module-dirs.txt
+            if [ -s /tmp/nested-legal.txt ]; then
+              echo "compiled packages carry license files below their module root, which the inventory does not ship:" >&2
+              cat /tmp/nested-legal.txt >&2
+              exit 1
+            fi
+
+            for bin in ${target.dir}/usr/bin/telemetrygen ${target.dir}/usr/bin/telemetrygen-dev; do
+              test -x "$bin"
+              go version -m "$bin" > /tmp/buildinfo.txt
+              head -n1 /tmp/buildinfo.txt | grep -qE ": go1.26\.[0-9]+$"
+              grep -qxF "$(printf '\tpath\tgithub.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen')" /tmp/buildinfo.txt
+              grep -qxF "$(printf '\tbuild\tCGO_ENABLED=0')" /tmp/buildinfo.txt
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=' /tmp/buildinfo.txt
+              elif grep -q 'GOFIPS140' /tmp/buildinfo.txt; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+              if grep -F -- '-ldflags=' /tmp/buildinfo.txt | grep -qF -- '-X'; then
+                echo "$bin: telemetrygen declares no -X targets" >&2
+                exit 1
+              fi
+              readelf -lW "$bin" > /tmp/phdr.txt
+              if grep -q INTERP /tmp/phdr.txt; then
+                echo "$bin: dynamically linked" >&2
+                exit 1
+              fi
+              grep '^[[:space:]]*dep[[:space:]]' /tmp/buildinfo.txt > "/tmp/deps-$(basename "$bin")"
+            done
+            cmp /tmp/deps-telemetrygen /tmp/deps-telemetrygen-dev
+
+            ldflags_of() {
+              go version -m "$1" | awk -F'\t' '$2 == "build" && $3 ~ /^-ldflags=/ {
+                v = substr($3, 10); gsub(/"/, "", v); gsub(/^ +| +$/, "", v); print v }'
+            }
+            test "$(ldflags_of ${target.dir}/usr/bin/telemetrygen)" = "-w"
+            test "$(ldflags_of ${target.dir}/usr/bin/telemetrygen-dev)" = "-linkmode=internal"
+
+            go version -m ${target.dir}/usr/bin/telemetrygen > /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tbuild\t-trimpath=true')" /tmp/buildinfo.txt
+            readelf -SW ${target.dir}/usr/bin/telemetrygen > /tmp/sections.txt
+            if grep -qE '\.z?debug_info' /tmp/sections.txt; then
+              echo "runtime binary keeps DWARF" >&2
+              exit 1
+            fi
+
+            go version -m ${target.dir}/usr/bin/telemetrygen-dev > /tmp/buildinfo.txt
+            if grep -qF -- '-trimpath=true' /tmp/buildinfo.txt; then
+              echo "dev binary must keep source paths" >&2
+              exit 1
+            fi
+            readelf -SW ${target.dir}/usr/bin/telemetrygen-dev > /tmp/sections.txt
+            grep -qE '\.z?debug_info' /tmp/sections.txt
+            grep -qF '.symtab' /tmp/sections.txt
+        - name: check licenses and stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            dep_version() {
+              go version -m ${target.dir}/usr/bin/telemetrygen | awk -v m="$1" '$1 == "dep" && $2 == m { print $3 }'
+            }
+            go_version_v=$(dep_version github.com/hashicorp/go-version)
+            grpc_v=$(dep_version google.golang.org/grpc)
+            test -n "$go_version_v"
+            test -n "$grpc_v"
+
+            ${source.dir}/license-inventory.sh check /tmp/license-inventory ${source.dir} ${target.dir}/usr/share/licenses/opentelemetry-telemetrygen \
+              "https://github.com/open-telemetry/opentelemetry-collector-contrib at v0.167.0 (cmd/telemetrygen); github.com/hashicorp/go-version $go_version_v, unmodified, at https://github.com/hashicorp/go-version/tree/$go_version_v"
+
+            licenses=${target.dir}/usr/share/licenses/opentelemetry-telemetrygen
+            grep -qF 'Apache License' /go/src/github.com/open-telemetry/opentelemetry-collector-contrib/LICENSE
+            install -m 0644 /go/src/github.com/open-telemetry/opentelemetry-collector-contrib/LICENSE "$licenses/LICENSE"
+            test "$(go env GOVERSION)" = "go1.26.12"
+            grep -qF 'Copyright 2009 The Go Authors' /tmp/go-license/LICENSE
+            install -m 0644 /tmp/go-license/LICENSE "$licenses/go-LICENSE"
+            install -m 0644 /tmp/go-license/PATENTS "$licenses/go-PATENTS"
+            test -s "$licenses/go-PATENTS"
+            test -s "$licenses/third_party/google.golang.org/grpc@$grpc_v/NOTICE.txt"
+            test -s "$licenses/third_party/github.com/hashicorp/go-version@$go_version_v/LICENSE"
+            grep -qF "https://proxy.golang.org/github.com/hashicorp/go-version/@v/$go_version_v.zip" "$licenses/THIRD_PARTY_LICENSES.tsv"
+            grep -qF "https://github.com/hashicorp/go-version/tree/$go_version_v" "$licenses/THIRD_PARTY_LICENSES.tsv"
+
+            grep -qE '"pkg:golang/github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@v?0.167.0"' \
+              /opt/docker/sbom/telemetrygen/.spdx.telemetrygen.json
+            for d in sbom sbom-dev; do
+              install -d "${target.dir}/opt/docker/$d/telemetrygen"
+              cp -a /opt/docker/sbom/telemetrygen/. "${target.dir}/opt/docker/$d/telemetrygen/"
+            done
+            install -d ${target.dir}/dev/usr/share/licenses
+            cp -a "$licenses" ${target.dir}/dev/usr/share/licenses/
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!opentelemetry-telemetrygen-0-dev'
+                - '!opentelemetry-telemetrygen-0-fips'
+                - '!opentelemetry-telemetrygen-0-fips-dev'
+            conflicts:
+              - opentelemetry-telemetrygen-0-dev
+              - opentelemetry-telemetrygen-0-fips
+              - opentelemetry-telemetrygen-0-fips-dev
+            description: telemetrygen generates OTLP traces, metrics and logs to test OpenTelemetry pipelines
+            files:
+              - usr/bin/telemetrygen
+              - opt/docker/sbom/telemetrygen
+              - usr/share/licenses/opentelemetry-telemetrygen
+            license: Apache-2.0
+            name: opentelemetry-telemetrygen-0
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!opentelemetry-telemetrygen-0'
+                    - '!opentelemetry-telemetrygen-0-fips'
+                    - '!opentelemetry-telemetrygen-0-fips-dev'
+                conflicts:
+                  - opentelemetry-telemetrygen-0
+                  - opentelemetry-telemetrygen-0-fips
+                  - opentelemetry-telemetrygen-0-fips-dev
+                depends: []
+                files:
+                  - path: usr/bin/telemetrygen
+                    source: usr/bin/telemetrygen-dev
+                  - path: opt/docker/sbom/telemetrygen
+                    source: opt/docker/sbom-dev/telemetrygen
+                  - path: usr/share/licenses/opentelemetry-telemetrygen
+                    source: dev/usr/share/licenses/opentelemetry-telemetrygen
+                name: opentelemetry-telemetrygen-0-dev
+            url: https://github.com/open-telemetry/opentelemetry-collector-contrib
+            version: 0.167.0
+      paths:
+        - type: file
+          path: ${source.dir}/license-inventory.sh
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/opentelemetry-telemetrygen/license-inventory.sh
+        - type: file
+          path: ${source.dir}/licenses.tsv
+          uid: 0
+          gid: 0
+          source: package/main/opentelemetry-telemetrygen/licenses.tsv
+        - type: file
+          path: ${source.dir}/license-allowlist.txt
+          uid: 0
+          gid: 0
+          source: package/main/opentelemetry-telemetrygen/license-allowlist.txt
+        - type: file
+          path: ${source.dir}/license-exceptions.tsv
+          uid: 0
+          gid: 0
+          source: package/main/opentelemetry-telemetrygen/license-exceptions.tsv
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
