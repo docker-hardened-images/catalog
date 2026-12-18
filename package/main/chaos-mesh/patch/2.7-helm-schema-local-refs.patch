@@ -1,0 +1,58 @@
+Subject: Keep Helm 3.14.2 chart schema validation inside values.schema.json
+
+Helm 3.14.2 validates chart values with gojsonschema, whose default loader reads any document a $ref names, local file or URL, whole into memory. A chart whose values.schema.json points a $ref at a device such as /dev/zero makes the controller manager exhaust its memory during a RemoteCluster install. This loader refuses every reference that leaves the schema document; references inside the schema resolve as before, and the chart's own schema has none.
+
+Origin: DHI-internal (narrow alternative to https://github.com/helm/helm/commit/b78692c18f0fb38fe5ba4571a674de067a4c53a5, which replaces gojsonschema)
+CVE: CVE-2025-55199
+Base-Tree: tarball https://proxy.golang.org/helm.sh/helm/v3/@v/v3.14.2.zip sha256:f07669e541963dc11a67874ab6b03edd8d58c06d416460ce91ecc35a169cae96 path=helm.sh/helm/v3@v3.14.2
+Verify: cmd `strings -a /usr/bin/chaos-controller-manager | grep -c 'is outside the chart schema and is not loaded'` expect "1"
+Forwarded: not-needed (Helm fixed this in 3.18.5 by moving to santhosh-tekuri/jsonschema)
+Drop-When: dependency helm.sh/helm/v3 >= 3.18.5
+
+Helm 3.18.5 swaps gojsonschema for santhosh-tekuri/jsonschema/v6. On the 2.7 line that would add a module the pipeline has to vendor by hand and would change the wording of every schema error users see, so only the reference loading is changed here.
+
+--- a/vendor/helm.sh/helm/v3/pkg/chartutil/jsonschema.go
++++ b/vendor/helm.sh/helm/v3/pkg/chartutil/jsonschema.go
+@@ -73,7 +73,7 @@
+ 	if bytes.Equal(valuesJSON, []byte("null")) {
+ 		valuesJSON = []byte("{}")
+ 	}
+-	schemaLoader := gojsonschema.NewBytesLoader(schemaJSON)
++	schemaLoader := localSchemaLoader{gojsonschema.NewBytesLoader(schemaJSON)}
+ 	valuesLoader := gojsonschema.NewBytesLoader(valuesJSON)
+ 
+ 	result, err := gojsonschema.Validate(schemaLoader, valuesLoader)
+@@ -91,3 +91,33 @@
+ 
+ 	return nil
+ }
++
++// localSchemaLoader compiles a chart schema without reading any other document. gojsonschema resolves every $ref
++// outside the schema through the root loader's factory, and the default factory reads local files and URLs whole, so
++// a $ref to a device such as /dev/zero exhausts memory. References inside the schema still resolve.
++type localSchemaLoader struct {
++	gojsonschema.JSONLoader
++}
++
++func (localSchemaLoader) LoaderFactory() gojsonschema.JSONLoaderFactory {
++	return refusingLoaderFactory{}
++}
++
++type refusingLoaderFactory struct{}
++
++func (refusingLoaderFactory) New(source string) gojsonschema.JSONLoader {
++	return refusedLoader{gojsonschema.NewReferenceLoader(source)}
++}
++
++// refusedLoader stands for a document outside the chart schema and fails instead of loading it.
++type refusedLoader struct {
++	gojsonschema.JSONLoader
++}
++
++func (l refusedLoader) LoadJSON() (interface{}, error) {
++	return nil, fmt.Errorf("schema reference %v is outside the chart schema and is not loaded", l.JsonSource())
++}
++
++func (refusedLoader) LoaderFactory() gojsonschema.JSONLoaderFactory {
++	return refusingLoaderFactory{}
++}

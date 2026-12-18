@@ -1,0 +1,53 @@
+Subject: Tolerate malformed import-values and index entries in Helm 3.14.2
+
+Helm 3.14.2 panics when a chart dependency's import-values entry has a child or parent that is not a string, when a Chart.yaml lists an empty maintainer, and when a repository index carries an empty entry. The controller manager loads charts through these paths during a RemoteCluster reconcile, so such a chart crashes it.
+
+Origin: backport, https://github.com/helm/helm/commit/ec5f59e2db56533d042a124f5bae54dd87b558e6
+CVE: CVE-2025-55198
+Base-Tree: tarball https://proxy.golang.org/helm.sh/helm/v3/@v/v3.14.2.zip sha256:f07669e541963dc11a67874ab6b03edd8d58c06d416460ce91ecc35a169cae96 path=helm.sh/helm/v3@v3.14.2
+Adaptation: Applied the dependencies.go, chartfile.go and index.go hunks of the Helm 3.18.5 commit to the v3.14.2 files that the build vendors under vendor/helm.sh/helm/v3; the commit's test changes are left out because go mod vendor copies no test files.
+Verify: test tests/chaos_mesh_test.go::TestControllerFromPackages
+
+--- a/vendor/helm.sh/helm/v3/pkg/chartutil/dependencies.go
++++ b/vendor/helm.sh/helm/v3/pkg/chartutil/dependencies.go
+@@ -16,6 +16,7 @@
+ package chartutil
+ 
+ import (
++	"fmt"
+ 	"log"
+ 	"strings"
+ 
+@@ -255,8 +256,8 @@
+ 		for _, riv := range r.ImportValues {
+ 			switch iv := riv.(type) {
+ 			case map[string]interface{}:
+-				child := iv["child"].(string)
+-				parent := iv["parent"].(string)
++				child := fmt.Sprintf("%v", iv["child"])
++				parent := fmt.Sprintf("%v", iv["parent"])
+ 
+ 				outiv = append(outiv, map[string]string{
+ 					"child":  child,
+--- a/vendor/helm.sh/helm/v3/pkg/lint/rules/chartfile.go
++++ b/vendor/helm.sh/helm/v3/pkg/lint/rules/chartfile.go
+@@ -151,6 +151,9 @@
+ 
+ func validateChartMaintainer(cf *chart.Metadata) error {
+ 	for _, maintainer := range cf.Maintainers {
++		if maintainer == nil {
++			return errors.New("a maintainer entry is empty")
++		}
+ 		if maintainer.Name == "" {
+ 			return errors.New("each maintainer requires a name")
+ 		} else if maintainer.Email != "" && !govalidator.IsEmail(maintainer.Email) {
+--- a/vendor/helm.sh/helm/v3/pkg/repo/index.go
++++ b/vendor/helm.sh/helm/v3/pkg/repo/index.go
+@@ -357,6 +357,7 @@
+ 		for idx := len(cvs) - 1; idx >= 0; idx-- {
+ 			if cvs[idx] == nil {
+ 				log.Printf("skipping loading invalid entry for chart %q from %s: empty entry", name, source)
++				cvs = append(cvs[:idx], cvs[idx+1:]...)
+ 				continue
+ 			}
+ 			// When metadata section missing, initialize with no data
