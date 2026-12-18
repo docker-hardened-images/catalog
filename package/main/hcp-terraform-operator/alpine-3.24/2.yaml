@@ -1,0 +1,183 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-hcp-terraform-operator
+variant: runtime
+tags:
+  - 2.12.1-alpine3.24
+  - 2.12.1-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 922d23a5e2bd40d8f14049e72bcca35c8efcf093
+  GOLANG_MAJOR_MINOR_VERSION: "1.26"
+  GOLANG_VERSION: 1.26.12-r2
+  PACKAGE_NAME: hcp-terraform-operator-2
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "2.12"
+  SEMVER_MAJOR_VERSION: "2"
+  SEMVER_VERSION: 2.12.1
+  VERSION: 2.12.1
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: hcp-terraform-operator-2
+      work-dir: /go/src/github.com/hashicorp/hcp-terraform-operator
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - golang-1.26=1.26.12-r2
+          - golang-1.26-oci-config=1.26.12-r2
+        files:
+          - url: git+https://github.com/hashicorp/hcp-terraform-operator.git#v2.12.1
+            checksum: 922d23a5e2bd40d8f14049e72bcca35c8efcf093
+            path: /go/src/github.com/hashicorp/hcp-terraform-operator
+            spdx:
+              name: hcp-terraform-operator
+              version: 2.12.1
+              packages:
+                - name: hcp-terraform-operator
+                  purl: pkg:golang/github.com/hashicorp/hcp-terraform-operator@2.12.1
+                  license: MPL-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/text@v0.43.0
+              - golang.org/x/net@v0.64.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: unit tests
+          runs: |
+            set -eux -o pipefail
+
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+              export GODEBUG=fips140=on
+            fi
+            CGO_ENABLED=0 GOTOOLCHAIN=local go test -count=1 ./api/... ./internal/...
+        - name: build hcp-terraform-operator
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/hashicorp/hcp-terraform-operator/version.Version=2.12.1
+            output: ${target.dir}/usr/bin/hcp-terraform-operator
+            packages: ./cmd
+        - name: build hcp-terraform-operator dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/hashicorp/hcp-terraform-operator/version.Version=2.12.1
+            output: ${target.dir}/usr/bin/hcp-terraform-operator-dev
+            packages: ./cmd
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/hashicorp/hcp-terraform-operator
+            runtime="${target.dir}/usr/bin/hcp-terraform-operator"
+            dev="${target.dir}/usr/bin/hcp-terraform-operator-dev"
+            path=$(printf 'path\tgithub.com/hashicorp/hcp-terraform-operator/cmd')
+            mod=$(printf 'mod\tgithub.com/hashicorp/hcp-terraform-operator\t(devel)')
+
+            awk '/^require \($/{r=1; next} r && /^\)$/{r=0; next} r && NF >= 2 {print $1, $2} /^require [^(]/{print $2, $3}' "$src/go.mod" | LC_ALL=C sort -u > /tmp/requires.txt
+            test -s /tmp/requires.txt
+
+            for bin in "$runtime" "$dev"; do
+              test -x "$bin"
+              go version -m "$bin" > /tmp/buildinfo.txt
+              head -n1 /tmp/buildinfo.txt | grep -qF ": go1.26."
+              grep -qF "$path" /tmp/buildinfo.txt
+              grep -qF "$mod" /tmp/buildinfo.txt
+              grep -qE '^[[:space:]]+build[[:space:]]+CGO_ENABLED=0$' /tmp/buildinfo.txt
+              if grep -qE 'vcs\.|\+dirty' /tmp/buildinfo.txt; then
+                echo "$bin: VCS stamping leaked into build info" >&2
+                exit 1
+              fi
+              grep -qF -- "-X github.com/hashicorp/hcp-terraform-operator/version.Version=2.12.1" /tmp/buildinfo.txt
+              awk '$1 == "dep" {print $2, $3}' /tmp/buildinfo.txt | LC_ALL=C sort -u > /tmp/deps.txt
+              test -s /tmp/deps.txt
+              if LC_ALL=C comm -13 /tmp/requires.txt /tmp/deps.txt | grep .; then
+                echo "$bin: module versions differ from $src/go.mod" >&2
+                exit 1
+              fi
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=v1\.0\.0(-[0-9a-f]+)?$' /tmp/buildinfo.txt
+                grep -qE '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)' /tmp/buildinfo.txt
+              elif grep -q fips140 /tmp/buildinfo.txt; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+              test "$("$bin" --version)" = "2.12.1"
+            done
+
+            go version -m "$runtime" | grep -qxF "$(printf '\tbuild\t-trimpath=true')"
+            go version -m "$runtime" | grep -qF -- '-ldflags="-w '
+            if go version -m "$dev" | grep -E -- '-trimpath=true|-ldflags=.*(-w|-s)( |"|$)'; then
+              echo "$dev: dev binary must keep symbols and paths" >&2
+              exit 1
+            fi
+        - name: stage license and sbom
+          runs: |
+            set -eux -o pipefail
+
+            install -D -m 0644 LICENSE "${target.dir}/usr/share/licenses/hcp-terraform-operator/LICENSE"
+            mkdir -p "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/hcp-terraform-operator "${target.dir}/opt/docker/sbom/"
+            set -- "${target.dir}"/opt/docker/sbom/hcp-terraform-operator/.spdx.*.json
+            test -s "$1"
+
+            dev="${target.dir}/dev"
+            install -D -m 0644 LICENSE "$dev/usr/share/licenses/hcp-terraform-operator/LICENSE"
+            mkdir -p "$dev/opt/docker/sbom"
+            cp -a /opt/docker/sbom/hcp-terraform-operator "$dev/opt/docker/sbom/"
+            set -- "$dev"/opt/docker/sbom/hcp-terraform-operator/.spdx.*.json
+            test -s "$1"
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - ca-certificates-bundle
+            description: HCP Terraform Operator, the Kubernetes operator for HCP Terraform and Terraform Enterprise
+            files:
+              - usr/bin/hcp-terraform-operator
+              - usr/share/licenses/hcp-terraform-operator/LICENSE
+              - opt/docker/sbom/hcp-terraform-operator
+            license: MPL-2.0
+            name: hcp-terraform-operator-2
+            rel: 0
+            subpackages:
+              - depends:
+                  - ca-certificates-bundle
+                files:
+                  - path: usr/bin/hcp-terraform-operator
+                    source: usr/bin/hcp-terraform-operator-dev
+                  - path: usr/share/licenses/hcp-terraform-operator/LICENSE
+                    source: dev/usr/share/licenses/hcp-terraform-operator/LICENSE
+                  - path: opt/docker/sbom/hcp-terraform-operator
+                    source: dev/opt/docker/sbom/hcp-terraform-operator
+                name: hcp-terraform-operator-2-dev
+            url: https://github.com/hashicorp/hcp-terraform-operator
+            version: 2.12.1
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
