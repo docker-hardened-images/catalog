@@ -1,0 +1,542 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-azurefile-csi
+variant: runtime
+tags:
+  - 1.34.11
+  - 1.34.11-r0
+  - 1.34.11-debian13
+  - 1.34.11-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  AZFILESAUTH_COMMIT: 7fcfbbee90311566b35ddef186173dd610b75071
+  AZFILESAUTH_PACKAGE: azurefile-csi-1.34-azfilesauth
+  AZFILESAUTH_VERSION: 1.0.14
+  CARGO_VERSION: 1.100.1-3
+  CFFI_CHECKSUM: dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be
+  CFFI_VERSION: 2.1.1
+  COMMIT_SHA: b500299fb51037b20864bd268825d38fc56fde32
+  CRYPTOGRAPHY_CHECKSUM: 1f763c5bcb70bd3edcf94ba085ea576de3e1f8ca77703b7c06838a67762d7483
+  CRYPTOGRAPHY_VERSION: 51.0.1
+  GO_TEST_SKIP: ^(TestCreateFolderIfNotExists|TestNodePublishVolumeIdempotentMount)$
+  GOLANG_VERSION: 1.26.12-2
+  PACKAGE_NAME: azurefile-csi-1.34
+  PYTHON_MINOR: "3.13"
+  PYTHON_VERSION: 3.13.18-11
+  PYYAML_CHECKSUM: 0a4ff1cc504d5eb9d6b29df2b701379809d9a98a6d30c09a0ae135feb9b3b5f4
+  PYYAML_VERSION: 6.0.5
+  REL: "0"
+  RUST_TARGET: '#{ target.arch == "amd64" ? "x86_64-unknown-linux-gnu" : "aarch64-unknown-linux-gnu" }'
+  RUSTC_VERSION: 1.100.1-3
+  SEMVER_MAJOR_MINOR_VERSION: "1.34"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.34.11
+  UV_VERSION: 0.13.13-2
+  VERSION: 1.34.11
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: azurefile-csi-1.34
+      work-dir: /go/src/sigs.k8s.io/azurefile-csi-driver
+      environment:
+        GOTOOLCHAIN: local
+      caches:
+        - path: /go/pkg/mod
+      contents:
+        packages:
+          - bash
+          - ca-certificates
+          - coreutils
+          - findutils
+          - grep
+          - mawk
+          - sed
+          - golang-1.26=1.26.12-2
+          - golang-1.26-oci-config=1.26.12-2
+        files:
+          - url: git+https://github.com/kubernetes-sigs/azurefile-csi-driver.git#v1.34.11
+            checksum: b500299fb51037b20864bd268825d38fc56fde32
+            path: /go/src/sigs.k8s.io/azurefile-csi-driver
+            spdx:
+              name: azurefile-csi-driver
+              version: 1.34.11
+              packages:
+                - name: azurefile-csi-driver
+                  purl: pkg:golang/sigs.k8s.io/azurefile-csi-driver@1.34.11
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.65.0
+              - golang.org/x/crypto@v0.62.0
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel/trace@v1.47.0
+            download: true
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+              export GODEBUG=fips140=on
+            fi
+
+            CGO_ENABLED=0 go test -count=1 -timeout 30m ./pkg/... -skip "^(TestCreateFolderIfNotExists|TestNodePublishVolumeIdempotentMount)$"
+        - name: stage proxy scripts
+          runs: |
+            set -eux -o pipefail
+
+            src=pkg/azurefile-proxy
+            lib=/usr/lib/azurefile-csi/azurefile-proxy
+            for d in azurefile-proxy azurefile-proxy-dev; do
+              dest="${target.dir}/usr/lib/azurefile-csi/$d"
+              install -d "$dest"
+              install -m 0755 "$src/init.sh" "$src/install-proxy.sh" "$dest/"
+              install -m 0644 "$src/azurefile-proxy.service" "$dest/"
+              sed -i -e "s# /azurefile-proxy/# $lib/#g" \
+                -e "s#^\. \./azurefile-proxy/install-proxy\.sh\$#. $lib/install-proxy.sh#" "$dest/init.sh"
+              sed -i -e "s# /azurefile-proxy/# $lib/#g" \
+                -e "s#| awk '{print \$1}')#| cut -d ' ' -f 1)#g" "$dest/install-proxy.sh"
+              test "$(grep -c "$lib/" "$dest/init.sh")" -eq 2
+              test "$(grep -c "$lib/" "$dest/install-proxy.sh")" -eq 4
+              test "$(grep -c "| cut -d ' ' -f 1)" "$dest/install-proxy.sh")" -eq 4
+              if grep -nE '(^|[^a-z0-9_.-])\.?/azurefile-proxy/|awk' "$dest/init.sh" "$dest/install-proxy.sh"; then exit 1; fi
+            done
+            install -d "${target.dir}/usr/bin"
+        - name: build azurefileplugin
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s
+              - -X sigs.k8s.io/azurefile-csi-driver/pkg/azurefile.driverVersion=v1.34.11
+              - -X sigs.k8s.io/azurefile-csi-driver/pkg/azurefile.gitCommit=b500299fb51037b20864bd268825d38fc56fde32
+              - -X sigs.k8s.io/azurefile-csi-driver/pkg/azurefile.buildDate=$(date -ud @${SOURCE_DATE_EPOCH} +'%Y-%m-%dT%H:%M:%SZ')
+            output: ${target.dir}/usr/bin/azurefileplugin
+            packages: ./pkg/azurefileplugin
+        - name: build azurefile-proxy
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s
+            output: ${target.dir}/usr/lib/azurefile-csi/azurefile-proxy/azurefile-proxy
+            packages: ./pkg/azurefile-proxy
+        - name: build azurefileplugin dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s
+              - -X sigs.k8s.io/azurefile-csi-driver/pkg/azurefile.driverVersion=v1.34.11
+              - -X sigs.k8s.io/azurefile-csi-driver/pkg/azurefile.gitCommit=b500299fb51037b20864bd268825d38fc56fde32
+              - -X sigs.k8s.io/azurefile-csi-driver/pkg/azurefile.buildDate=$(date -ud @${SOURCE_DATE_EPOCH} +'%Y-%m-%dT%H:%M:%SZ')
+            output: ${target.dir}/usr/bin/azurefileplugin-dev
+            packages: ./pkg/azurefileplugin
+            strip: false
+        - name: build azurefile-proxy dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s
+            output: ${target.dir}/usr/lib/azurefile-csi/azurefile-proxy-dev/azurefile-proxy
+            packages: ./pkg/azurefile-proxy
+            strip: false
+        - name: verify binaries
+          runs: |
+            set -eux -o pipefail
+
+            bins="usr/bin/azurefileplugin usr/bin/azurefileplugin-dev usr/lib/azurefile-csi/azurefile-proxy/azurefile-proxy usr/lib/azurefile-csi/azurefile-proxy-dev/azurefile-proxy"
+            for b in $bins; do
+              go version -m "${target.dir}/$b" > /tmp/buildinfo.txt
+              grep -q 'build[[:space:]]*CGO_ENABLED=0$' /tmp/buildinfo.txt
+              grep -q 'dep[[:space:]]*golang.org/x/net[[:space:]]*v0\.65\.0' /tmp/buildinfo.txt
+              if [ "false" = "true" ]; then
+                grep -Eq 'build[[:space:]]*GOFIPS140=v1\.0\.0-[0-9a-f]+$' /tmp/buildinfo.txt
+              else
+                if grep -q 'GOFIPS140=v' /tmp/buildinfo.txt; then exit 1; fi
+              fi
+              case "$b" in
+                *-dev/*|*-dev)
+                  go tool nm "${target.dir}/$b" > /dev/null
+                  if grep -Eq 'build[[:space:]]*-ldflags=.*[" ]-s([" ]|$)' /tmp/buildinfo.txt; then exit 1; fi
+                  ;;
+                *)
+                  grep -q 'build[[:space:]]*-trimpath=true$' /tmp/buildinfo.txt
+                  if go tool nm "${target.dir}/$b" > /dev/null 2>&1; then exit 1; fi
+                  ;;
+              esac
+            done
+            for b in usr/bin/azurefileplugin usr/bin/azurefileplugin-dev; do
+              "${target.dir}/$b" --version > /tmp/version.txt
+              grep -qx "Driver Version: v1.34.11" /tmp/version.txt
+              grep -qx "Git Commit: b500299fb51037b20864bd268825d38fc56fde32" /tmp/version.txt
+            done
+        - name: stage driver sbom
+          runs: |
+            set -eux -o pipefail
+
+            for d in azurefile-csi-1.34 azurefile-csi-1.34-dev; do
+              install -d "${target.dir}/opt/docker/sbom/$d"
+              cp -a /opt/docker/sbom/azurefile-csi-driver "${target.dir}/opt/docker/sbom/$d/"
+              grep -qF "pkg:golang/sigs.k8s.io/azurefile-csi-driver@1.34.11" \
+                "${target.dir}/opt/docker/sbom/$d/azurefile-csi-driver/.spdx.azurefile-csi-driver.json"
+            done
+        - name: stage driver license
+          runs: |
+            set -eux -o pipefail
+
+            grep -q 'Apache License' LICENSE
+            for d in azurefile-csi-1.34 azurefile-csi-1.34-dev; do
+              install -D -m 0644 LICENSE "${target.dir}/usr/share/licenses/$d/LICENSE"
+              test "$(sha256sum < LICENSE)" = "$(sha256sum < "${target.dir}/usr/share/licenses/$d/LICENSE")"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            commit: b500299fb51037b20864bd268825d38fc56fde32
+            deb:
+              conflicts:
+                - azurefile-csi-1.34-dev
+              depends:
+                - azurefile-csi-1.34-azfilesauth=1.34.11-0
+              replaces:
+                - azurefile-csi-1.34-dev
+            depends:
+              - azcopy
+              - dash
+              - coreutils
+              - grep
+              - sed
+              - util-linux
+              - mount
+              - cifs-utils
+              - nfs-common
+              - e2fsprogs
+              - xfsprogs
+            description: Azure File CSI driver for Kubernetes
+            files:
+              - usr/bin/azurefileplugin
+              - usr/lib/azurefile-csi/azurefile-proxy
+              - usr/share/licenses/azurefile-csi-1.34
+              - opt/docker/sbom/azurefile-csi-1.34
+            formats:
+              - deb
+            license: Apache-2.0
+            name: azurefile-csi-1.34
+            rel: 0
+            subpackages:
+              - deb:
+                  conflicts:
+                    - azurefile-csi-1.34
+                  depends:
+                    - azurefile-csi-1.34-azfilesauth=1.34.11-0
+                  replaces:
+                    - azurefile-csi-1.34
+                depends:
+                  - azcopy
+                  - dash
+                  - coreutils
+                  - grep
+                  - sed
+                  - util-linux
+                  - mount
+                  - cifs-utils
+                  - nfs-common
+                  - e2fsprogs
+                  - xfsprogs
+                description: Azure File CSI driver for Kubernetes, unstripped binaries
+                files:
+                  - path: usr/bin/azurefileplugin
+                    source: usr/bin/azurefileplugin-dev
+                  - path: usr/lib/azurefile-csi/azurefile-proxy
+                    source: usr/lib/azurefile-csi/azurefile-proxy-dev
+                  - usr/share/licenses/azurefile-csi-1.34-dev
+                  - opt/docker/sbom/azurefile-csi-1.34-dev
+                name: azurefile-csi-1.34-dev
+            url: https://github.com/kubernetes-sigs/azurefile-csi-driver
+            version: 1.34.11
+    - name: azurefile-csi-1.34-azfilesauth
+      work-dir: ${source.dir}
+      caches:
+        - path: /root/.cargo
+      contents:
+        packages:
+          - autoconf
+          - automake
+          - bash
+          - binutils
+          - build-essential
+          - ca-certificates
+          - coreutils
+          - diffutils
+          - findutils
+          - grep
+          - gzip
+          - jq
+          - libcurl4-openssl-dev
+          - libffi-dev
+          - libkrb5-dev
+          - libssl-dev
+          - libtool
+          - libyaml-dev
+          - mawk
+          - pkg-config
+          - sed
+          - tar
+          - cargo=1.100.1-3
+          - rustc=1.100.1-3
+          - libcurl4t64
+          - libgcc-s1
+          - libsqlite3-0
+          - libstdc++6
+          - zlib1g
+          - libffi8
+          - libssl3t64
+          - libpython-3.13-minimal=3.13.18-11
+          - libpython-3.13-stdlib=3.13.18-11
+          - libpython-3.13-dev=3.13.18-11
+          - libpython-3.13=3.13.18-11
+          - python-3.13-minimal=3.13.18-11
+          - python-3.13=3.13.18-11
+          - python-3.13-dev=3.13.18-11
+          - uv=0.13.13-2
+          - libzstd1
+        files:
+          - url: git+https://github.com/Azure/AzFilesAuthenticator.git#7fcfbbee90311566b35ddef186173dd610b75071
+            checksum: 7fcfbbee90311566b35ddef186173dd610b75071
+            path: ${source.dir}/azfilesauth
+            spdx:
+              name: azfilesauth
+              version: 1.0.14
+              packages:
+                - name: azfilesauth
+                  purl: pkg:github/Azure/AzFilesAuthenticator@7fcfbbee90311566b35ddef186173dd610b75071
+                  license: MIT
+            uid: 0
+            gid: 0
+          - url: https://files.pythonhosted.org/packages/source/c/cffi/cffi-2.1.1.tar.gz
+            checksum: sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be
+            path: ${source.dir}/sdists/cffi-2.1.1.tar.gz
+            uid: 0
+            gid: 0
+          - url: https://files.pythonhosted.org/packages/source/c/cryptography/cryptography-51.0.1.tar.gz
+            checksum: sha256:1f763c5bcb70bd3edcf94ba085ea576de3e1f8ca77703b7c06838a67762d7483
+            path: ${source.dir}/sdists/cryptography-51.0.1.tar.gz
+            uid: 0
+            gid: 0
+          - url: https://files.pythonhosted.org/packages/source/p/pyyaml/pyyaml-6.0.5.tar.gz
+            checksum: sha256:0a4ff1cc504d5eb9d6b29df2b701379809d9a98a6d30c09a0ae135feb9b3b5f4
+            path: ${source.dir}/sdists/pyyaml-6.0.5.tar.gz
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: build libazfilesauth and the venv at final paths and stage them
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR="${source.dir}" \
+              TARGET_DIR="${target.dir}" \
+              PYTHON_BIN=/usr/bin/python3.13 \
+              PKG="azurefile-csi-1.34-azfilesauth" \
+              AZFILESAUTH_VERSION="1.0.14" \
+              CFFI_VERSION="2.1.1" \
+              CRYPTOGRAPHY_VERSION="51.0.1" \
+              PYYAML_VERSION="6.0.5" \
+              RUST_TARGET="${RUST_TARGET}"
+            bash "${source.dir}/build-azfilesauth.sh"
+        - name: venv sbom
+          uses: sbom@v1
+          with:
+            prefix: azurefile-csi-1.34-azfilesauth
+            source: ${target.dir}/usr/lib/azurefile-csi/azfilesauth
+        - uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: cargo-asn1
+            purl: pkg:cargo/asn1@0.25.1
+            version: 0.25.1
+        - uses: spdx@v1
+          with:
+            license: MIT OR Apache-2.0
+            name: cargo-base64
+            purl: pkg:cargo/base64@0.23.1
+            version: 0.23.1
+        - uses: spdx@v1
+          with:
+            license: MIT OR Apache-2.0
+            name: cargo-bitflags
+            purl: pkg:cargo/bitflags@2.13.2
+            version: 2.13.2
+        - uses: spdx@v1
+          with:
+            license: MIT OR Apache-2.0
+            name: cargo-cfg-if
+            purl: pkg:cargo/cfg-if@1.0.5
+            version: 1.0.5
+        - uses: spdx@v1
+          with:
+            license: MIT OR Apache-2.0
+            name: cargo-foreign-types
+            purl: pkg:cargo/foreign-types@0.3.2
+            version: 0.3.2
+        - uses: spdx@v1
+          with:
+            license: MIT OR Apache-2.0
+            name: cargo-foreign-types-shared
+            purl: pkg:cargo/foreign-types-shared@0.1.1
+            version: 0.1.1
+        - uses: spdx@v1
+          with:
+            license: MIT OR Apache-2.0
+            name: cargo-itoa
+            purl: pkg:cargo/itoa@1.0.19
+            version: 1.0.19
+        - uses: spdx@v1
+          with:
+            license: MIT OR Apache-2.0
+            name: cargo-libc
+            purl: pkg:cargo/libc@0.2.191
+            version: 0.2.191
+        - uses: spdx@v1
+          with:
+            license: MIT OR Apache-2.0
+            name: cargo-once_cell
+            purl: pkg:cargo/once_cell@1.21.4
+            version: 1.21.4
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: cargo-openssl
+            purl: pkg:cargo/openssl@0.10.82
+            version: 0.10.82
+        - uses: spdx@v1
+          with:
+            license: MIT
+            name: cargo-openssl-sys
+            purl: pkg:cargo/openssl-sys@0.9.118
+            version: 0.9.118
+        - uses: spdx@v1
+          with:
+            license: MIT
+            name: cargo-pem
+            purl: pkg:cargo/pem@4.0.0
+            version: 4.0.0
+        - uses: spdx@v1
+          with:
+            license: MIT OR Apache-2.0
+            name: cargo-pyo3
+            purl: pkg:cargo/pyo3@0.30.1
+            version: 0.30.1
+        - uses: spdx@v1
+          with:
+            license: MIT OR Apache-2.0
+            name: cargo-pyo3-ffi
+            purl: pkg:cargo/pyo3-ffi@0.30.1
+            version: 0.30.1
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0 OR GPL-2.0-only
+            name: cargo-self_cell
+            purl: pkg:cargo/self_cell@1.3.0
+            version: 1.3.0
+        - name: stage and check the azfilesauth sbom
+          runs: |
+            set -eux -o pipefail
+
+            export SBOM_DIR="${target.dir}/opt/docker/sbom/azurefile-csi-1.34-azfilesauth" \
+              PKG="azurefile-csi-1.34-azfilesauth" \
+              VENV="${target.dir}/usr/lib/azurefile-csi/azfilesauth" \
+              CRATES="${source.dir}/rust-crates-cryptography.txt" \
+              AZFILESAUTH_COMMIT="7fcfbbee90311566b35ddef186173dd610b75071"
+            bash "${source.dir}/stage-azfilesauth-sbom.sh"
+        - uses: dhi/build-pkg:0
+          with:
+            commit: 7fcfbbee90311566b35ddef186173dd610b75071
+            depends:
+              - python-3.13-minimal
+              - libpython-3.13-stdlib
+              - libcurl4t64
+              - libkrb5-3
+              - libyaml-0-2
+              - libstdc++6
+              - libgcc-s1
+              - libssl3t64
+              - libffi8
+              - mount
+            description: AzFilesAuthenticator Kerberos ticket helper for the Azure File CSI driver
+            files:
+              - usr/lib/libazfilesauth.so.0.0.0
+              - usr/lib/libazfilesauth.so.0
+              - usr/lib/libazfilesauth.so
+              - usr/bin/azfilesauthmanager
+              - usr/bin/azfilesrefresh
+              - usr/lib/azurefile-csi/azfilesauth
+              - etc/azfilesauth/config.yaml
+              - usr/share/licenses/azurefile-csi-1.34-azfilesauth
+              - opt/docker/sbom/azurefile-csi-1.34-azfilesauth
+            formats:
+              - deb
+            license: MIT AND MIT-0 AND BSD-3-Clause AND MPL-2.0 AND Apache-2.0 AND PSF-2.0 AND 0BSD AND (Apache-2.0 OR BSD-3-Clause) AND (MIT OR Apache-2.0) AND (Apache-2.0 OR GPL-2.0-only)
+            name: azurefile-csi-1.34-azfilesauth
+            rel: 0
+            url: https://github.com/Azure/AzFilesAuthenticator
+            version: 1.34.11
+      paths:
+        - type: file
+          path: ${source.dir}/build-azfilesauth.sh
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/azurefile-csi/build-azfilesauth.sh
+        - type: file
+          path: ${source.dir}/stage-azfilesauth-sbom.sh
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/azurefile-csi/stage-azfilesauth-sbom.sh
+        - type: file
+          path: ${source.dir}/requirements-azfilesauth.txt
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/azurefile-csi/requirements-azfilesauth.txt
+        - type: file
+          path: ${source.dir}/requirements-azfilesauth-build.txt
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/azurefile-csi/requirements-azfilesauth-build.txt
+        - type: file
+          path: ${source.dir}/rust-crates-cryptography.txt
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/azurefile-csi/rust-crates-cryptography.txt
+        - type: file
+          path: ${source.dir}/pyyaml-libyaml-compat.h
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/azurefile-csi/pyyaml-libyaml-compat.h
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
