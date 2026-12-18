@@ -1,0 +1,360 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-aws-controllers-k8s-lambda-controller
+variant: runtime
+tags:
+  - 1.21.0-alpine3.24
+  - 1.21.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2023-04-05"
+vars:
+  COMMIT_SHA: 63469e1a27aab5f777266dca0c09c9eb72a31d32
+  GOLANG_VERSION: 1.27.5-r2
+  PACKAGE_NAME: aws-controllers-k8s-lambda-controller-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.21"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.21.0
+  VERSION: 1.21.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: aws-controllers-k8s-lambda-controller-1
+      work-dir: /go/src/github.com/aws-controllers-k8s/lambda-controller
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - jq
+          - golang-1.27=1.27.5-r2
+          - golang-1.27-oci-config=1.27.5-r2
+        files:
+          - url: git+https://github.com/aws-controllers-k8s/lambda-controller.git#v1.21.0
+            checksum: 63469e1a27aab5f777266dca0c09c9eb72a31d32
+            path: /go/src/github.com/aws-controllers-k8s/lambda-controller
+            spdx:
+              name: lambda-controller
+              version: 1.21.0
+              packages:
+                - name: lambda-controller
+                  purl: pkg:golang/github.com/aws-controllers-k8s/lambda-controller@1.21.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update and download go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            download: true
+            pin-only: true
+        - uses: go/hermetic@v1
+        - name: test
+          environment:
+            CGO_ENABLED: "0"
+            GODEBUG: ""
+          runs: |
+            set -eux -o pipefail
+
+            go test -count=1 ./...
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/aws-controllers-k8s/lambda-controller/pkg/version.GitVersion=1.21.0
+              - -X github.com/aws-controllers-k8s/lambda-controller/pkg/version.GitCommit=63469e1a27aab5f777266dca0c09c9eb72a31d32
+              - -X github.com/aws-controllers-k8s/lambda-controller/pkg/version.BuildDate=$(date -ud @${SOURCE_DATE_EPOCH} +'%Y-%m-%dT%H:%M')
+            output: ${target.dir}/usr/bin/ack-lambda-controller
+            packages: ./cmd/controller
+        - name: verify build info
+          environment:
+            FIPS_BUILD: "false"
+          runs: |
+            set -eux -o pipefail
+
+            bin=${target.dir}/usr/bin/ack-lambda-controller
+            test -x "$bin"
+            go version -m "$bin" > /tmp/buildinfo.txt
+            grep -qxF "$bin: $(go env GOVERSION)" /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tpath\tgithub.com/aws-controllers-k8s/lambda-controller/cmd/controller')" /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tbuild\tCGO_ENABLED=0')" /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tbuild\t-trimpath=true')" /tmp/buildinfo.txt
+            grep -aqF "1.21.0" "$bin"
+            grep -aqF "63469e1a27aab5f777266dca0c09c9eb72a31d32" "$bin"
+            snapshot=$(cat "$(go env GOROOT)/lib/fips140/v1.0.0.txt")
+            test -n "$snapshot"
+            if [ "$FIPS_BUILD" = "true" ]; then
+              grep -qxF "$snapshot" "$(go env GOROOT)/lib/fips140/certified.txt"
+              grep -qxF "$(printf '\tbuild\tGOFIPS140=%s' "$snapshot")" /tmp/buildinfo.txt
+              grep -qE "^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)" /tmp/buildinfo.txt
+              grep -aqF "crypto/internal/fips140/$snapshot" "$bin"
+            else
+              if grep -qE 'GOFIPS140|fips140=on' /tmp/buildinfo.txt; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+              if grep -aqF "crypto/internal/fips140/$snapshot" "$bin"; then
+                echo "$bin: non-FIPS build embeds the frozen FIPS module" >&2
+                exit 1
+              fi
+            fi
+        - name: stage licenses
+          environment:
+            CGO_ENABLED: "0"
+            FIPS_BUILD: "false"
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/aws-controllers-k8s/lambda-controller
+            main=github.com/aws-controllers-k8s/lambda-controller
+            bin=${target.dir}/usr/bin/ack-lambda-controller
+            dest=${target.dir}/usr/share/licenses/aws-controllers-k8s-lambda-controller
+            inv=/tmp/license-inventory.txt
+            : > "$inv"
+
+            grep -q 'Apache License' "$src/LICENSE"
+            grep -q 'Version 2.0' "$src/LICENSE"
+            for f in LICENSE NOTICE ATTRIBUTION.md; do
+              test -s "$src/$f"
+              install -D -m 0644 "$src/$f" "$dest/$f"
+              echo "main $f" >> "$inv"
+            done
+
+            go version -m "$bin" > /tmp/buildinfo.txt
+            if grep -qE '^[[:space:]]+=>' /tmp/buildinfo.txt; then
+              echo "replaced modules need their own license mapping" >&2
+              exit 1
+            fi
+            test "$(awk '$1 == "mod" { print $2 }' /tmp/buildinfo.txt)" = "$main"
+            awk '$1 == "dep" { print $2 "@" $3 }' /tmp/buildinfo.txt | sort -u > /tmp/deps.txt
+            test -s /tmp/deps.txt
+
+            gofips=""
+            if [ "$FIPS_BUILD" = "true" ]; then
+              gofips=v1.0.0
+            fi
+            GOFIPS140=$gofips go list -deps \
+              -f '{{if .Module}}{{.ImportPath}} {{.Module.Path}} {{or .Module.Version "(devel)"}} {{.Module.Main}} {{.Dir}} {{.Module.Dir}}{{end}}' \
+              ./cmd/controller > /tmp/packages.txt
+            test "$(awk '$4 == "true" { print $2 }' /tmp/packages.txt | sort -u)" = "$main"
+            awk '$4 == "false" { print $2 "@" $3 }' /tmp/packages.txt | sort -u > /tmp/listed.txt
+            diff -u /tmp/deps.txt /tmp/listed.txt
+
+            awk '$4 == "false" { print $2, $3, $5, $6 }' /tmp/packages.txt | while read -r mod ver dir root; do
+              test -d "$dir"
+              test -d "$root"
+              d=$dir
+              while :; do
+                find "$d" -maxdepth 1 -type f \
+                  \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'notice*' -o -iname 'patents*' \) \
+                  ! -iname '*.go' | while read -r f; do
+                  echo "$mod@$ver ${f#"$root"/}"
+                done
+                if [ "$d" = "$root" ]; then
+                  break
+                fi
+                d=$(dirname "$d")
+                case "$d" in
+                  "$root" | "$root"/*) ;;
+                  *)
+                    echo "$dir is outside its module root $root" >&2
+                    exit 1
+                    ;;
+                esac
+              done
+            done | sort -u > /tmp/module-legal.txt
+            awk '$4 == "false" { print $2, $3, $6 }' /tmp/packages.txt | sort -u > /tmp/module-roots.txt
+            while read -r modver rel; do
+              mod=${modver%@*}
+              ver=${modver##*@}
+              root=$(awk -v m="$mod" -v v="$ver" '$1 == m && $2 == v { print $3 }' /tmp/module-roots.txt | sort -u)
+              test "$(printf '%s\n' "$root" | wc -l)" -eq 1
+              test -s "$root/$rel"
+              install -D -m 0644 "$root/$rel" "$dest/modules/$modver/$rel"
+              echo "$modver modules/$modver/$rel" >> "$inv"
+            done < /tmp/module-legal.txt
+            while read -r modver; do
+              if ! awk -v m="$modver" '$1 == m && tolower($2) ~ /(^|\/)(licen[cs]e|copying)[^\/]*$/ { found = 1 } END { exit !found }' /tmp/module-legal.txt; then
+                echo "no license file for $modver" >&2
+                exit 1
+              fi
+            done < /tmp/deps.txt
+
+            goroot=$(go env GOROOT)
+            for f in LICENSE PATENTS; do
+              install -D -m 0644 "$goroot/src/vendor/golang.org/x/crypto/$f" "$dest/go/$f"
+              echo "stdlib go/$f" >> "$inv"
+            done
+            head -n 1 "$dest/go/LICENSE" | grep -q '^Copyright 2009 The Go Authors'
+            head -n 1 "$dest/go/PATENTS" | grep -q '^Additional IP Rights Grant'
+            printf '%s  %s\n' \
+              911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad "$dest/go/LICENSE" \
+              96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc "$dest/go/PATENTS" \
+              | sha256sum -c -
+            if [ "$FIPS_BUILD" = "true" ]; then
+              snapshot=$(cat "$goroot/lib/fips140/v1.0.0.txt")
+              test -n "$snapshot"
+              test -s "$goroot/lib/fips140/$snapshot.zip"
+              install -d "$dest/go/fips140@$snapshot"
+              unzip -p "$goroot/lib/fips140/$snapshot.zip" "golang.org/fips140@$snapshot/LICENSE" \
+                > "$dest/go/fips140@$snapshot/LICENSE"
+              grep -q 'Copyright 2009 The Go Authors' "$dest/go/fips140@$snapshot/LICENSE"
+              echo "stdlib go/fips140@$snapshot/LICENSE" >> "$inv"
+            fi
+
+            test "$(find "$dest" -type f | wc -l)" -eq "$(wc -l < "$inv")"
+            find "$dest" -type f -empty | { if read -r f; then
+              echo "empty license file $f" >&2
+              exit 1
+            fi; }
+        - name: module sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: go-module-binary-cataloger
+            prefix: lambda-controller-modules
+            source: ${target.dir}/usr/bin/ack-lambda-controller
+        - name: merge sbom and compare go modules
+          runs: |
+            set -eux -o pipefail
+
+            main=github.com/aws-controllers-k8s/lambda-controller
+            dest=${target.dir}/usr/share/licenses/aws-controllers-k8s-lambda-controller
+            test -s /opt/docker/sbom/lambda-controller/.spdx.lambda-controller.json
+            test -s /opt/docker/sbom/lambda-controller-modules/.spdx.lambda-controller-modules.json
+            out=${target.dir}/opt/docker/sbom/aws-controllers-k8s-lambda-controller-1
+            install -d "$out"
+            jq -s '.[0] as $a | .[1] as $b | $a | .packages = ((.packages // []) + ($b.packages // []))' \
+              /opt/docker/sbom/lambda-controller/.spdx.lambda-controller.json \
+              /opt/docker/sbom/lambda-controller-modules/.spdx.lambda-controller-modules.json \
+              > /tmp/merged.spdx.json
+            jq --arg bare "pkg:golang/$main@1.21.0" --arg tagged "pkg:golang/$main@v1.21.0" '
+              def purls: [.externalRefs[]? | select(.referenceType == "purl") | .referenceLocator];
+              [.packages[] | select(purls | index($bare))] as $src
+              | [.packages[] | select((purls | index($bare)) == null and (purls | index($tagged)))] as $bin
+              | if ($src | length) != 1 or ($bin | length) != 1 then
+                  error("main module: \($src | length) source and \($bin | length) cataloged packages")
+                else . end
+              | if [.relationships[]? | select(.spdxElementId == $bin[0].SPDXID or .relatedSpdxElement == $bin[0].SPDXID)] != [] then
+                  error("a relationship references the cataloged main-module package")
+                else . end
+              | .packages |= (map(select(.SPDXID != $bin[0].SPDXID))
+                  | map(if .SPDXID == $src[0].SPDXID
+                      then .externalRefs = ((.externalRefs // []) + ($bin[0].externalRefs // []) | unique)
+                      else . end))
+            ' /tmp/merged.spdx.json > /tmp/coalesced.spdx.json
+            mv /tmp/coalesced.spdx.json /tmp/merged.spdx.json
+            test "$(jq --arg p "pkg:golang/$main@" \
+              '[.packages[] | select(any(.externalRefs[]?; .referenceType == "purl" and (.referenceLocator | startswith($p))))] | length' \
+              /tmp/merged.spdx.json)" -eq 1
+            jq -r '.packages[]?.externalRefs[]? | select(.referenceType=="purl") | .referenceLocator' \
+              /tmp/merged.spdx.json | sort -u > /tmp/purls.txt
+            cat /tmp/purls.txt
+            test "$(grep -cxF "pkg:golang/$main@1.21.0" /tmp/purls.txt)" -eq 1
+            test "$(grep -cxF "pkg:golang/$main@v1.21.0" /tmp/purls.txt)" -eq 1
+            test "$(grep -c "^pkg:golang/$main@" /tmp/purls.txt)" -eq 2
+            stdlib="pkg:golang/stdlib@v$(go env GOVERSION | sed 's/^go//')"
+            grep -qxF "$stdlib" /tmp/purls.txt
+            missing=0
+            while read -r modver; do
+              mod=${modver%@*}
+              ver=${modver##*@}
+              lower=$(printf '%s' "$mod" | tr '[:upper:]' '[:lower:]')
+              enc=${ver//+/%2B}
+              if grep -qxF "pkg:golang/${lower}@${ver}" /tmp/purls.txt; then
+                continue
+              fi
+              if grep -qxF "pkg:golang/${lower}@${enc}" /tmp/purls.txt; then
+                continue
+              fi
+              echo "missing purl for ${mod} ${ver}" >&2
+              missing=1
+            done < /tmp/deps.txt
+            test "$missing" -eq 0
+
+            : > /tmp/license-refs.jsonl
+            : > /tmp/license-owners.txt
+            while read -r owner rel; do
+              id=LicenseRef-$(printf '%s' "$rel" | tr -c 'A-Za-z0-9.\n' '-')
+              jq -n --arg id "$id" --arg name "$rel" --rawfile text "$dest/$rel" \
+                '{licenseId: $id, name: $name, extractedText: $text}' >> /tmp/license-refs.jsonl
+              case "$owner" in
+                main)
+                  printf '%s %s\n' "pkg:golang/$main@1.21.0" "$id" "pkg:golang/$main@v1.21.0" "$id"
+                  ;;
+                stdlib)
+                  printf '%s %s\n' "$stdlib" "$id"
+                  ;;
+                *)
+                  mod=${owner%@*}
+                  ver=${owner##*@}
+                  lower=$(printf '%s' "$mod" | tr '[:upper:]' '[:lower:]')
+                  printf '%s %s\n' "pkg:golang/${lower}@${ver}" "$id" "pkg:golang/${lower}@${ver//+/%2B}" "$id"
+                  ;;
+              esac >> /tmp/license-owners.txt
+            done < /tmp/license-inventory.txt
+            test "$(jq -s 'map(.licenseId) | length == (unique | length)' /tmp/license-refs.jsonl)" = true
+
+            jq -R 'split(" ") | {(.[0]): [.[1]]}' /tmp/license-owners.txt \
+              | jq -s 'reduce .[] as $o ({}; reduce ($o | to_entries[]) as $e (.; .[$e.key] = ((.[$e.key] // []) + $e.value | unique)))' \
+                > /tmp/license-map.json
+            jq --slurpfile refs /tmp/license-refs.jsonl --slurpfile map /tmp/license-map.json '
+              .hasExtractedLicensingInfos = ((.hasExtractedLicensingInfos // []) + $refs)
+              | .packages |= map(
+                  ([.externalRefs[]? | select(.referenceType == "purl") | .referenceLocator
+                    | select(startswith("pkg:golang/"))] | first) as $purl
+                  | if $purl == null then .
+                    elif ($map[0][$purl] // []) == [] then error("no license record for \($purl)")
+                    else .licenseConcluded = ($map[0][$purl] | join(" AND "))
+                    end)
+            ' /tmp/merged.spdx.json > "$out/.spdx.aws-controllers-k8s-lambda-controller-1.json"
+
+            jq -r '[.packages[].licenseConcluded // empty | splits(" AND ")] | unique[]' \
+              "$out/.spdx.aws-controllers-k8s-lambda-controller-1.json" > /tmp/referenced.txt
+            jq -r '.hasExtractedLicensingInfos[].licenseId' "$out/.spdx.aws-controllers-k8s-lambda-controller-1.json" | sort -u > /tmp/defined.txt
+            unreferenced=$(comm -23 /tmp/defined.txt /tmp/referenced.txt)
+            if [ -n "$unreferenced" ]; then
+              echo "staged license files no SPDX package references: $unreferenced" >&2
+              exit 1
+            fi
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!aws-controllers-k8s-lambda-controller-1-fips'
+            conflicts: aws-controllers-k8s-lambda-controller-1-fips
+            depends:
+              - ca-certificates-bundle
+            description: AWS Controllers for Kubernetes (ACK) controller for AWS Lambda
+            files:
+              - usr/bin/ack-lambda-controller
+              - usr/share/licenses/aws-controllers-k8s-lambda-controller
+              - opt/docker/sbom/aws-controllers-k8s-lambda-controller-1
+            license: Apache-2.0
+            name: aws-controllers-k8s-lambda-controller-1
+            rel: 0
+            url: https://github.com/aws-controllers-k8s/lambda-controller
+            version: 1.21.0
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
