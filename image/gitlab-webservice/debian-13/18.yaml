@@ -326,13 +326,31 @@ contents:
             echo "omniauth and rack-protection lockfile versions:"
             grep -E "^    (omniauth|rack-protection) " Gemfile.lock
         - name: install node dependencies
+          work-dir: /srv/gitlab
           privileged: true
           runs: |
             set -eux -o pipefail
 
-            cd /srv/gitlab
-            yarn cache clean
-            yarn install --production --pure-lockfile
+            package_manager=$(node -p 'require("./package.json").packageManager || ""')
+            case "$package_manager" in
+              "" | yarn@1.*)
+                yarn cache clean
+                yarn install --production --pure-lockfile
+                ;;
+              yarn@4.*)
+                [[ "$package_manager" =~ ^yarn@(4\.[0-9]+\.[0-9]+)\+sha512\.([a-f0-9]{128})$ ]]
+                curl -fsSL "https://repo.yarnpkg.com/${BASH_REMATCH[1]}/packages/yarnpkg-cli/bin/yarn.js" -o /tmp/gitlab-yarn.js
+                printf '%s  %s\n' "${BASH_REMATCH[2]}" /tmp/gitlab-yarn.js | sha512sum --check
+                install -D -m 0755 /tmp/gitlab-yarn.js /usr/local/bin/yarn
+                ln -sf yarn /usr/local/bin/yarnpkg
+                rm /tmp/gitlab-yarn.js
+                CI=true NODE_ENV=production yarn workspaces focus --production
+                ;;
+              *)
+                printf 'Unsupported GitLab package manager: %s\n' "$package_manager" >&2
+                exit 1
+                ;;
+            esac
         - name: bundle install
           privileged: true
           runs: |
@@ -394,7 +412,7 @@ contents:
             chown -R git:git /var/opt/gitlab
 
             # Clean up test/dev/tooling files from the Rails source tree
-            rm -rf node_modules/ tmp/ spec/ ee/spec/ storybook/
+            rm -rf node_modules/ .yarn/ tmp/ spec/ ee/spec/ storybook/
             rm -rf qa/ rubocop/ tooling/ .gitlab/ .github/ docker/
             rm -rf changelogs/ danger/ Dangerfile
             # Remove npm lock files — node_modules is already deleted and
