@@ -1,0 +1,199 @@
+Subject: Avoid SHA-1 when loading OIDC signing certificates in strict FIPS mode
+Origin: DHI-internal (oauth2-proxy FIPS builds)
+Base-Tree: git https://github.com/oauth2-proxy/oauth2-proxy.git ea755ac07aa200acc22e02f95d25b91de6c9fe20
+Verify: cmd `GODEBUG=fips140=only go test -mod=vendor -count=1 github.com/coreos/go-oidc/v3/oidc` expect "ok"
+Forwarded: no (specific to the remote OIDC verifier)
+Drop-When: never: no released upstream version handles certificate-backed JWKS with legacy thumbprints in strict mode
+
+go-jose v4.1.8 hashes every x5c leaf with SHA-1 even without x5t. In strict
+mode discard syntactically valid x5t metadata only for go-oidc v3.21.0
+remote keys. It selects by kid and verifies the token signature. Preserve
+the certificate public key and x5t#S256 checks. Other callers fail closed
+when a supplied SHA-1 thumbprint cannot be checked.
+
+--- a/vendor/github.com/go-jose/go-jose/v4/jwk.go
++++ b/vendor/github.com/go-jose/go-jose/v4/jwk.go
+@@ -22,6 +22,7 @@
+ 	"crypto/ecdsa"
+ 	"crypto/ed25519"
+ 	"crypto/elliptic"
++	"crypto/fips140"
+ 	"crypto/rsa"
+ 	"crypto/sha1"
+ 	"crypto/sha256"
+@@ -176,10 +177,9 @@
+ 	// ensure we don't accidentally produce a JWK with semantically inconsistent
+ 	// data in the headers.
+ 	if len(k.Certificates) > 0 {
+-		expectedSHA1 := sha1.Sum(k.Certificates[0].Raw)
+ 		expectedSHA256 := sha256.Sum256(k.Certificates[0].Raw)
+
+-		if len(k.CertificateThumbprintSHA1) > 0 && !bytes.Equal(k.CertificateThumbprintSHA1, expectedSHA1[:]) {
++		if !k.validSHA1Thumbprint() {
+ 			return nil, errors.New("go-jose/go-jose: invalid SHA-1 thumbprint, does not match cert chain")
+ 		}
+ 		if len(k.CertificateThumbprintSHA256) > 0 && !bytes.Equal(k.CertificateThumbprintSHA256, expectedSHA256[:]) {
+@@ -192,6 +192,24 @@
+ 	}
+
+ 	return json.Marshal(raw)
++}
++
++// validSHA1Thumbprint fails closed when a supplied digest cannot be checked.
++func (k *JSONWebKey) validSHA1Thumbprint() bool {
++	if len(k.CertificateThumbprintSHA1) == 0 {
++		return true
++	}
++	if fips140.Enforced() {
++		return false
++	}
++	sum := sha1.Sum(k.Certificates[0].Raw)
++	return bytes.Equal(sum[:], k.CertificateThumbprintSHA1)
++}
++
++// UnmarshalOIDCKey is only for go-oidc's remote key set. Its verifier
++// selects by kid and verifies the signature, never by SHA-1 thumbprint.
++func (k *JSONWebKey) UnmarshalOIDCKey(data []byte) error {
++	return k.decodeJWK(data, true, fips140.Enforced())
+ }
+
+ // UnmarshalJSON reads a key from its JSON representation.
+@@ -207,7 +225,11 @@
+ //
+ // If allowPrivate is false, a JWK with private key material is rejected and the
+ // function is safe for use against untrusted input.
+-func (k *JSONWebKey) unmarshalJSON(data []byte, allowPrivate bool) (err error) {
++func (k *JSONWebKey) unmarshalJSON(data []byte, allowPrivate bool) error {
++	return k.decodeJWK(data, allowPrivate, false)
++}
++
++func (k *JSONWebKey) decodeJWK(data []byte, allowPrivate, discardSHA1 bool) (err error) {
+ 	var raw rawJSONWebKey
+ 	err = json.Unmarshal(data, &raw)
+ 	if err != nil {
+@@ -375,13 +397,17 @@
+ 		return errors.New("go-jose/go-jose: invalid JWK, x5t#S256 header is of incorrect size")
+ 	}
+
++	// Keep the encoding and size checks above. Never expose an unchecked x5t.
++	if discardSHA1 {
++		k.CertificateThumbprintSHA1 = nil
++	}
++
+ 	// If certificate chain *and* thumbprints are set, verify correctness.
+ 	if len(k.Certificates) > 0 {
+ 		leaf := k.Certificates[0]
+-		sha1sum := sha1.Sum(leaf.Raw)
+ 		sha256sum := sha256.Sum256(leaf.Raw)
+
+-		if len(k.CertificateThumbprintSHA1) > 0 && !bytes.Equal(sha1sum[:], k.CertificateThumbprintSHA1) {
++		if !k.validSHA1Thumbprint() {
+ 			return errors.New("go-jose/go-jose: invalid JWK, x5c thumbprint does not match x5t value")
+ 		}
+
+--- a/vendor/github.com/coreos/go-oidc/v3/oidc/jwks.go
++++ b/vendor/github.com/coreos/go-oidc/v3/oidc/jwks.go
+@@ -277,7 +277,7 @@
+ 			}
+ 		}
+ 		var jwk jose.JSONWebKey
+-		if err := json.Unmarshal(key, &jwk); err != nil {
++		if err := jwk.UnmarshalOIDCKey(key); err != nil {
+ 			// Ignore keys with types that go-jose doesn't support, such as
+ 			// OKP keys with Ed448 or X448 curves. Some providers include
+ 			// them in their key sets without an "alg" value, so the check
+--- /dev/null
++++ b/vendor/github.com/coreos/go-oidc/v3/oidc/fips_jwks_test.go
+@@ -0,0 +1,92 @@
++package oidc
++
++import (
++	"crypto/fips140"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/sha256"
++	"crypto/x509"
++	"encoding/base64"
++	"encoding/json"
++	"math/big"
++	"testing"
++	"time"
++
++	jose "github.com/go-jose/go-jose/v4"
++)
++
++func TestCertificateJWKS(t *testing.T) {
++	key, err := rsa.GenerateKey(rand.Reader, 2048)
++	if err != nil {
++		t.Fatal(err)
++	}
++	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour)}
++	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	encode := base64.RawURLEncoding.EncodeToString
++	sum := sha256.Sum256(der)
++	good := encode(sum[:])
++	wrong := encode(make([]byte, 32))
++	legacy := encode(make([]byte, 20)) // deliberately inconsistent, never a trust input
++	for _, tc := range []struct {
++		name, x5t, s256   string
++		mismatch, wantErr bool
++	}{
++		{"certificate", "", "", false, false},
++		{"sha256", "", good, false, false},
++		{"legacy", legacy, "", false, !fips140.Enforced()},
++		{"both", legacy, good, false, !fips140.Enforced()},
++		{"invalid encoding", "!", "", false, true},
++		{"invalid length", "AA", good, false, true},
++		{"bad sha256", legacy, wrong, false, true},
++		{"wrong key", "", good, true, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			n := key.N
++			if tc.mismatch {
++				n = new(big.Int).Add(n, big.NewInt(2))
++			}
++			jwk := map[string]any{"kty": "RSA", "kid": "test", "n": encode(n.Bytes()), "e": "AQAB", "x5c": []string{base64.StdEncoding.EncodeToString(der)}}
++			if tc.x5t != "" {
++				jwk["x5t"] = tc.x5t
++			}
++			if tc.s256 != "" {
++				jwk["x5t#S256"] = tc.s256
++			}
++			data, err := json.Marshal(map[string]any{"keys": []any{jwk}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			var set jwkJSON
++			err = json.Unmarshal(data, &set)
++			if (err != nil) != tc.wantErr {
++				t.Fatalf("decode error = %v, want error %v", err, tc.wantErr)
++			}
++			if tc.wantErr {
++				return
++			}
++			if len(set.Keys) != 1 || len(set.Keys[0].Certificates) != 1 || !key.PublicKey.Equal(set.Keys[0].Key) || len(set.Keys[0].CertificateThumbprintSHA1) != 0 {
++				t.Fatal("unexpected key, certificate or legacy thumbprint")
++			}
++			parsed := set.Keys[0]
++			if _, err := json.Marshal(parsed); err != nil {
++				t.Fatal(err)
++			}
++			parsed.CertificateThumbprintSHA1 = make([]byte, 20)
++			if _, err := json.Marshal(parsed); err == nil {
++				t.Fatal("marshaled inconsistent thumbprint")
++			}
++			if tc.x5t != "" {
++				raw, err := json.Marshal(jwk)
++				if err != nil {
++					t.Fatal(err)
++				}
++				if json.Unmarshal(raw, &jose.JSONWebKey{}) == nil {
++					t.Fatal("generic JWK decoder accepted an inconsistent thumbprint")
++				}
++			}
++		})
++	}
++}
