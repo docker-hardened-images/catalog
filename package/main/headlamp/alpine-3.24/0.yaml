@@ -4,7 +4,7 @@ image: dhi.io/pkg-headlamp
 variant: runtime
 tags:
   - 0.46.0-alpine3.24
-  - 0.46.0-r12-alpine3.24
+  - 0.46.0-r13-alpine3.24
 platforms:
   - linux/amd64
   - linux/arm64
@@ -14,7 +14,7 @@ vars:
   COMMIT_SHA: 825604fdadbe7ed94b8e61f615d7917c743e9083
   GOLANG_VERSION: 1.26.12-r2
   PACKAGE_NAME: headlamp
-  REL: "12"
+  REL: "13"
   SEMVER_MAJOR_MINOR_VERSION: "0.46"
   SEMVER_MAJOR_VERSION: "0"
   SEMVER_VERSION: 0.46.0
@@ -62,7 +62,7 @@ contents:
             gid: 0
       pipeline:
         - name: update go dependencies
-          uses: go/bump@v2
+          uses: go/bump@v3
           work-dir: /go/src/github.com/kubernetes-sigs/headlamp/backend
           with:
             deps:
@@ -78,20 +78,53 @@ contents:
               - github.com/go-jose/go-jose/v4@v4.1.6
               - github.com/go-openapi/swag/yamlutils@v0.27.1
             download: true
+            replaces:
+              - cloud.google.com/go/auth=cloud.google.com/go/auth@v0.18.2
+              - github.com/godbus/dbus/v5=github.com/godbus/dbus/v5@v5.1.0
+              - github.com/google/s2a-go=github.com/google/s2a-go@v0.1.9
+              - github.com/googleapis/enterprise-certificate-proxy=github.com/googleapis/enterprise-certificate-proxy@v0.3.11
+              - github.com/googleapis/gax-go/v2=github.com/googleapis/gax-go/v2@v2.17.0
+              - github.com/grpc-ecosystem/go-grpc-middleware=github.com/grpc-ecosystem/go-grpc-middleware@v1.3.0
+              - github.com/matttproud/golang_protobuf_extensions=github.com/matttproud/golang_protobuf_extensions@v1.0.4
+              - github.com/urfave/cli=github.com/urfave/cli@v1.22.12
+              - google.golang.org/genproto=google.golang.org/genproto@v0.0.0-20231211222908-989df2bf70f3
+              - helm.sh/helm/v3=helm.sh/helm/v3@v3.21.4
+              - github.com/go-openapi/swag/jsonname=github.com/go-openapi/swag/jsonname@v0.26.0
+              - github.com/go-openapi/jsonpointer=github.com/go-openapi/jsonpointer@v1.0.2
+              - github.com/go-openapi/jsonreference=github.com/go-openapi/jsonreference@v1.0.3
+              - go.opentelemetry.io/otel/exporters/stdout/stdouttrace=go.opentelemetry.io/otel/exporters/stdout/stdouttrace@v1.48.0
+        - name: patch frontend source for i18next 26
+          uses: patch@v1
+          work-dir: /go/src/github.com/kubernetes-sigs/headlamp/frontend
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/headlamp-i18next-26-compat.patch
+        - name: bump i18next
+          uses: npm/bump@v2
+          privileged: true
+          environment:
+            NPM_CONFIG_SAVE_EXACT: "true"
+          with:
+            bumps: ${source.dir}/patch/npm-bumps.json
+            lockfile-only: true
+            npm-root: /go/src/github.com/kubernetes-sigs/headlamp/frontend
         - name: build frontend
           work-dir: /go/src/github.com/kubernetes-sigs/headlamp/frontend
           privileged: true
           runs: |
             set -eux -o pipefail
 
-            npm pkg set dependencies.js-yaml=4.3.2 overrides.js-yaml=4.3.2 overrides.execa=^2.0.0 overrides.fast-uri=^3.1.5 overrides.postcss=^8.5.25 overrides.brace-expansion=^5.0.9 overrides.seroval=1.6.11 overrides.zod=4.6.6 overrides.minimatch=11.0.1
+            npm pkg set dependencies.js-yaml=4.3.2 overrides.js-yaml=4.3.2 overrides.execa=^2.0.0 overrides.fast-uri=^3.1.5 overrides.postcss=^8.5.25 overrides.brace-expansion=^5.0.9 overrides.seroval=1.6.11 overrides.zod=4.6.6
             npm pkg set 'overrides.minimatch@^3.brace-expansion=^1.1.18'
-            node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync("package.json"));j.overrides=j.overrides||{};j.overrides["ws@>=8.0.0 <8.21.0"]="8.21.0";fs.writeFileSync("package.json",JSON.stringify(j,null,2)+"\n");'
             rm -f package-lock.json
-            npm install
+            npm install --legacy-peer-deps
+            i18next_ver=$(node -e "process.stdout.write(require('./node_modules/i18next/package.json').version)")
+            echo "hoisted i18next ${i18next_ver}"
+            test "$i18next_ver" = "26.3.4"
             hoisted_ws_ver=$(node -e "process.stdout.write(require('./node_modules/ws/package.json').version)")
             echo "hoisted ws ${hoisted_ws_ver}"
-            case "$hoisted_ws_ver" in 8.21.*) ;; *)
+            case "$hoisted_ws_ver" in 8.23.*) ;; *)
               echo "unexpected hoisted ws version ${hoisted_ws_ver}"
               exit 1
               ;;
@@ -107,7 +140,7 @@ contents:
             for f in $ws_files; do
               ver=$(node -e "process.stdout.write(require('./' + process.argv[1]).version)" "$f")
               echo "ws ${f} ${ver}"
-              case "$ver" in 8.21.*) ;; *)
+              case "$ver" in 8.23.*) ;; *)
                 echo "unexpected ws version ${ver} in ${f}"
                 exit 1
                 ;;
@@ -135,18 +168,58 @@ contents:
                 ;;
               esac
             done
+            css_what_ver=$(node -e "process.stdout.write(require('./node_modules/css-what/package.json').version)")
+            echo "hoisted css-what ${css_what_ver}"
+            case "$css_what_ver" in 8.1.*) ;; *)
+              echo "unexpected hoisted css-what version ${css_what_ver}"
+              exit 1
+              ;;
+            esac
+            glob_files=$(find node_modules -type f -path '*/rimraf/node_modules/glob/package.json' | sort)
+            test -n "$glob_files"
+            for f in $glob_files; do
+              ver=$(node -e "process.stdout.write(require('./' + process.argv[1]).version)" "$f")
+              echo "rimraf glob ${f} ${ver}"
+              case "$ver" in 14.0.*) ;; *)
+                echo "unexpected rimraf glob version ${ver} in ${f}"
+                exit 1
+                ;;
+              esac
+            done
             minimatch_files=$(find node_modules -type f -path '*/minimatch/package.json' ! -path '*/@types/*' | sort)
             test -n "$minimatch_files"
             for f in $minimatch_files; do
               ver=$(node -e "process.stdout.write(require('./' + process.argv[1]).version)" "$f")
               echo "minimatch ${f} ${ver}"
-              case "$ver" in 11.0.*) ;; *)
+              if ! printf '%s\n' "$ver" | grep -Eq '^11\.0\.(0|[1-9][0-9]*)$' || [ "${ver##*.}" -lt 12 ]; then
                 echo "unexpected minimatch version ${ver} in ${f}"
                 exit 1
-                ;;
-              esac
+              fi
             done
             npm run build
+            tsgo_log=$(mktemp)
+            tsgo_status=0
+            ./node_modules/.bin/tsgo --noEmit --pretty false --noErrorTruncation > "$tsgo_log" 2>&1 || tsgo_status=$?
+            if [ "$tsgo_status" -ne 0 ]; then
+              # Match the complete plain output, including continuation lines, after
+              # normalizing the absolute frontend path embedded in type names.
+              if [ "$tsgo_status" -ne 1 ] || ! node -e '
+                const { createHash } = require("node:crypto");
+                const { readFileSync } = require("node:fs");
+                const output = readFileSync(process.argv[1], "utf8").replaceAll(process.cwd() + "/", "<frontend>/");
+                const digest = createHash("sha256").update(output).digest("hex");
+                process.exitCode = digest === "e83e9c7d9e9a076479d72836a15f3c6ae3981f9c44bb1e22686d98b6f4a5816a" ? 0 : 1;
+              ' "$tsgo_log"; then
+                cat "$tsgo_log" >&2
+                echo "unexpected TypeScript failure (exit $tsgo_status)" >&2
+                exit "$tsgo_status"
+              fi
+              echo "TypeScript reported only the five known Table diagnostics"
+            else
+              cat "$tsgo_log"
+            fi
+            rm -f "$tsgo_log"
+            ./node_modules/.bin/vitest run src/i18n/config.test.ts
             npm prune --production
 
             # Strip esbuild/tsgo native binaries so their Go stdlib is not cataloged as phantom CVEs in the sbom.
@@ -189,9 +262,20 @@ contents:
               - usr/share/headlamp/frontend
             license: Apache-2.0
             name: headlamp
-            rel: 12
+            rel: 13
             url: https://headlamp.dev/
             version: 0.46.0
+      paths:
+        - type: file
+          path: ${source.dir}/patch/headlamp-i18next-26-compat.patch
+          uid: 0
+          gid: 0
+          source: package/main/headlamp/patch/headlamp-i18next-26-compat.patch
+        - type: file
+          path: ${source.dir}/patch/npm-bumps.json
+          uid: 0
+          gid: 0
+          source: package/main/headlamp/patch/npm-bumps.json
 os-release:
   name: Docker Hardened Images (Alpine)
   id: alpine

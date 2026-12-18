@@ -1,0 +1,92 @@
+Description: Adapt the frontend to the i18next 26 API.
+
+Origin: DHI-internal (i18next 26 API migration)
+Base-Tree: git https://github.com/kubernetes-sigs/headlamp 825604fdadbe7ed94b8e61f615d7917c743e9083
+Verify: test src/i18n/config.test.ts
+Forwarded: no (upstream v0.46.0 still pins i18next 23 in frontend/package.json)
+Drop-When: never: keep until an upstream headlamp release pins i18next 26 with a formatter module; re-check at each version bump
+
+i18next 26 no longer reads interpolation.format, and its typings reject that option.
+Number and date formatting move into a formatter module that keeps the same output.
+The Trans in jobset/List.tsx drops its ns prop, because the 26 typings reject the
+string; the key is in glossary in every locale, so the lookup result is unchanged.
+src/i18n/config.test.ts gains number and date cases; the build runs them with vitest.
+
+diff --git a/src/components/jobset/List.tsx b/src/components/jobset/List.tsx
+index 5e610b6c6..7a7731f66 100644
+--- a/src/components/jobset/List.tsx
++++ b/src/components/jobset/List.tsx
+@@ -87,7 +87,6 @@ export default function JobSetList() {
+               <Typography style={{ textAlign: 'center' }}>
+                 <Trans
+                   t={t}
+-                  ns="glossary"
+                   i18nKey="JobSet is not enabled. <1>Learn More</1>"
+                   components={{
+                     1: (
+diff --git a/src/i18n/config.test.ts b/src/i18n/config.test.ts
+index d5385122a..26df29905 100644
+--- a/src/i18n/config.test.ts
++++ b/src/i18n/config.test.ts
+@@ -29,4 +29,23 @@ describe('i18n configuration', () => {
+     // Components localize Material UI, tables and plugins off the resolved variant.
+     expect(i18next.resolvedLanguage).toBe(expectedResolved);
+   });
++
++  // Number and date interpolations go through the formatter module registered in config.ts.
++  it.each([
++    ['en', 1234.5, '1,234.5'],
++    ['de', 1234.5, '1.234,5'],
++  ])('formats numbers for %s', async (locale, value, expected) => {
++    await i18next.changeLanguage(locale);
++
++    expect(i18next.t('formatting.number', { defaultValue: '{{v, number}}', v: value })).toBe(expected);
++  });
++
++  it('formats dates with the locale of the active language', async () => {
++    await i18next.changeLanguage('de');
++    const date = new Date(2026, 0, 15);
++
++    expect(i18next.t('formatting.date', { defaultValue: '{{d, date}}', d: date })).toBe(
++      new Intl.DateTimeFormat('de').format(date)
++    );
++  });
+ });
+diff --git a/src/i18n/config.ts b/src/i18n/config.ts
+index 0072a13ee..bb6b4b121 100644
+--- a/src/i18n/config.ts
++++ b/src/i18n/config.ts
+@@ -154,6 +154,20 @@ i18next
+         });
+     },
+   })
++  // i18next 26 replaced interpolation.format with a formatter module; keep the
++  // same number and date formats as before.
++  .use({
++    type: 'formatter',
++    init() {},
++    add() {},
++    addCached() {},
++    format(value: any, format?: string, lng?: string) {
++      // https://www.i18next.com/translation-function/formatting
++      if (format === 'number') return new Intl.NumberFormat(lng).format(value);
++      if (format === 'date') return new Intl.DateTimeFormat(lng).format(value);
++      return value;
++    },
++  })
+   // i18next options: https://www.i18next.com/overview/configuration-options
+   .init({
+     debug: import.meta.env.DEV && !import.meta.env.UNDER_TEST,
+@@ -166,12 +180,6 @@ i18next
+     // nonExplicitSupportedLngs: true,
+     interpolation: {
+       escapeValue: false, // not needed for react as it escapes by default
+-      format: function (value, format, lng) {
+-        // https://www.i18next.com/translation-function/formatting
+-        if (format === 'number') return new Intl.NumberFormat(lng).format(value);
+-        if (format === 'date') return new Intl.DateTimeFormat(lng).format(value);
+-        return value;
+-      },
+     },
+     returnEmptyString: false,
+     // https://react.i18next.com/latest/i18next-instance
