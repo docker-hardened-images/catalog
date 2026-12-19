@@ -1,0 +1,301 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-aws-controllers-k8s-s3-controller
+variant: runtime
+tags:
+  - 1.17.0-alpine3.24
+  - 1.17.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2023-02-14"
+vars:
+  COMMIT_SHA: 49e61c17d360fb4948797edc9f20197c87328f8a
+  GO_FIPS140_VERSION: v1.0.0-c2097c7c
+  GOLANG_VERSION: 1.27.5-r2
+  PACKAGE_LICENSE: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT
+  PACKAGE_NAME: aws-controllers-k8s-s3-controller-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.17"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.17.0
+  VERSION: 1.17.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: aws-controllers-k8s-s3-controller-1
+      work-dir: /go/src/github.com/aws-controllers-k8s/s3-controller
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - jq
+          - golang-1.27=1.27.5-r2
+          - golang-1.27-oci-config=1.27.5-r2
+        files:
+          - url: git+https://github.com/aws-controllers-k8s/s3-controller.git#v1.17.0
+            checksum: 49e61c17d360fb4948797edc9f20197c87328f8a
+            path: /go/src/github.com/aws-controllers-k8s/s3-controller
+            spdx:
+              name: s3-controller
+              version: 1.17.0
+              packages:
+                - name: s3-controller
+                  purl: pkg:golang/github.com/aws-controllers-k8s/s3-controller@1.17.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-notices/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-notices/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update and download go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            download: true
+            pin-only: true
+        - uses: go/hermetic@v1
+        - name: test
+          environment:
+            CGO_ENABLED: "0"
+            GODEBUG: ""
+          runs: |
+            set -eux -o pipefail
+
+            go test -count=1 ./...
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/aws-controllers-k8s/s3-controller/pkg/version.GitVersion=1.17.0
+              - -X github.com/aws-controllers-k8s/s3-controller/pkg/version.GitCommit=49e61c17d360fb4948797edc9f20197c87328f8a
+              - -X github.com/aws-controllers-k8s/s3-controller/pkg/version.BuildDate=$(date -ud @${SOURCE_DATE_EPOCH} +'%Y-%m-%dT%H:%M')
+            output: ${target.dir}/usr/bin/ack-s3-controller
+            packages: ./cmd/controller
+        - name: verify build info
+          environment:
+            FIPS_BUILD: "false"
+          runs: |
+            set -eux -o pipefail
+
+            bin=${target.dir}/usr/bin/ack-s3-controller
+            test -x "$bin"
+            go version -m "$bin" > /tmp/buildinfo.txt
+            grep -qxF "$bin: $(go env GOVERSION)" /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tpath\tgithub.com/aws-controllers-k8s/s3-controller/cmd/controller')" /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tbuild\tCGO_ENABLED=0')" /tmp/buildinfo.txt
+            grep -qxF "$(printf '\tbuild\t-trimpath=true')" /tmp/buildinfo.txt
+            grep -aqF "1.17.0" "$bin"
+            grep -aqF "49e61c17d360fb4948797edc9f20197c87328f8a" "$bin"
+            if [ "$FIPS_BUILD" = "true" ]; then
+              grep -qxF "v1.0.0-c2097c7c" "$(go env GOROOT)/lib/fips140/certified.txt"
+              grep -qxF "$(printf '\tbuild\tGOFIPS140=%s' "v1.0.0-c2097c7c")" /tmp/buildinfo.txt
+              grep -qE "^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)" /tmp/buildinfo.txt
+              grep -aqF "crypto/internal/fips140/v1.0.0-c2097c7c/" "$bin"
+            else
+              if grep -qE 'GOFIPS140|fips140=on' /tmp/buildinfo.txt; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+              if grep -aqE 'crypto/internal/fips140/v[0-9]+\.[0-9]+\.[0-9]+-' "$bin"; then
+                echo "$bin: non-FIPS build embeds a frozen FIPS module" >&2
+                exit 1
+              fi
+            fi
+            rm /tmp/buildinfo.txt
+        - name: stage licenses
+          environment:
+            FIPS: "false"
+            MAIN_MODULE: github.com/aws-controllers-k8s/s3-controller
+            MAIN_PACKAGE: github.com/aws-controllers-k8s/s3-controller/cmd/controller
+          runs: |
+            set -eux -o pipefail
+
+            bin=${target.dir}/usr/bin/ack-s3-controller
+            work=/tmp/s3-licenses
+            test ! -e "$work"
+            install -d "$work"
+            go version -m "$bin" > "$work/buildinfo.txt"
+            envs=$(awk -F'\t' '$2 == "build" { k = $3; sub(/=.*/, "", k); if (k ~ /^(CGO_ENABLED|GOOS|GOARCH|GOAMD64|GOARM64|GOEXPERIMENT|GOFIPS140)$/) print $3 }' "$work/buildinfo.txt" | tr '\n' ' ')
+            case " $envs " in
+              *" CGO_ENABLED=0 "*) ;;
+              *)
+                echo "the binary was not built with CGO_ENABLED=0" >&2
+                exit 1
+                ;;
+            esac
+            tags=$(awk -F'\t' '$2 == "build" && index($3, "-tags=") == 1 { print substr($3, 7) }' "$work/buildinfo.txt")
+            tagarg=""
+            if [ -n "$tags" ]; then
+              tagarg="-tags=$tags"
+            fi
+            env $envs go list -deps $tagarg \
+              -f '{{.Standard}}|{{if .Module}}{{.Module.Path}}|{{.Module.Version}}|{{.Module.Main}}|{{.Module.Dir}}{{else}}|||{{end}}|{{.Dir}}|{{join .GoFiles " "}}|{{join .SFiles " "}}' \
+              ./cmd/controller > "$work/packages.txt"
+            test -s "$work/packages.txt"
+            env VERSION="1.17.0" COMMIT_SHA="49e61c17d360fb4948797edc9f20197c87328f8a" \
+              GO_VERSION="go$(printf '%s' '1.27.5-r2' | sed 's/-r[0-9]*$//')" \
+              GO_FIPS140_VERSION="v1.0.0-c2097c7c" PACKAGE_LICENSE="Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT" \
+              GOROOT="$(go env GOROOT)" GOMODCACHE="$(go env GOMODCACHE)" \
+              /go/src/s3-licenses/stage-licenses.sh "$work/buildinfo.txt" "$work/packages.txt" \
+              /go/src/s3-licenses/license-map.tsv /go/src/go-notices /go/src/github.com/aws-controllers-k8s/s3-controller \
+              ${target.dir}/usr/share/licenses/aws-controllers-k8s-s3-controller "$work"
+            test -s "$work/deps.tsv"
+        - name: module sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: go-module-binary-cataloger
+            prefix: s3-controller-modules
+            source: ${target.dir}/usr/bin/ack-s3-controller
+        - name: stage sbom
+          environment:
+            FIPS: "false"
+          runs: |
+            set -eux -o pipefail
+
+            src=/opt/docker/sbom/s3-controller/.spdx.s3-controller.json
+            mods=/opt/docker/sbom/s3-controller-modules/.spdx.s3-controller-modules.json
+            fips=/opt/docker/sbom/golang-fips140/.spdx.golang-fips140.json
+            out=${target.dir}/opt/docker/sbom/aws-controllers-k8s-s3-controller-1
+            test -s "$src"
+            test -s "$mods"
+            install -d "$out"
+            jq -s '.[0] as $a | .[1] as $b | $a | .packages = ((.packages // []) + ($b.packages // []))' "$src" "$mods" \
+              > "$out/.spdx.aws-controllers-k8s-s3-controller-1.json"
+            if [ "$FIPS" = true ]; then
+              test -s "$fips"
+              install -m 0644 "$fips" "$out/.spdx.golang-fips140.json"
+            else
+              test ! -e "$fips"
+            fi
+        - name: reconcile sbom
+          environment:
+            FIPS: "false"
+          runs: |
+            set -eux -o pipefail
+
+            work=/tmp/s3-licenses
+            out=${target.dir}/opt/docker/sbom/aws-controllers-k8s-s3-controller-1
+            bin=${target.dir}/usr/bin/ack-s3-controller
+            find "$out" -type f -name '.spdx.*.json' | sort > "$work/docs.txt"
+            test -s "$work/docs.txt"
+            : > "$work/nodes.tsv"
+            while IFS= read -r doc; do
+              jq -r '.packages[]? | . as $p | .externalRefs[]? | select(.referenceType == "purl") | [.referenceLocator, ($p.licenseDeclared // "NOASSERTION")] | @tsv' "$doc" >> "$work/nodes.tsv"
+            done < "$work/docs.txt"
+            awk -F'\t' '$1 ~ /^pkg:golang\// { p = $1; sub(/\?.*$/, "", p); sub(/^pkg:golang\//, "", p); gsub(/%2[bB]/, "+", p); print tolower(p) "\t" $2 }' \
+              "$work/nodes.tsv" > "$work/golang.tsv"
+            cut -f1 "$work/golang.tsv" | LC_ALL=C sort -u > "$work/purls.txt"
+            cat "$work/purls.txt"
+
+            gover=$(go version -m "$bin" | sed -n '1s/^.*: go//p')
+            test "$(grep -c '^stdlib@' "$work/purls.txt")" -eq 1
+            grep -qxF "stdlib@v$gover" "$work/purls.txt"
+            if awk -F'\t' '$1 ~ /^stdlib@/ && $2 != "NOASSERTION" && $2 != "BSD-3-Clause" { bad = 1 } END { exit !bad }' "$work/golang.tsv"; then
+              echo "stdlib carries a license other than BSD-3-Clause" >&2
+              exit 1
+            fi
+
+            if [ "$FIPS" = true ]; then
+              test "$(grep -c '^golang.org/fips140@' "$work/purls.txt")" -eq 1
+              grep -qxF "golang.org/fips140@v1.0.0-c2097c7c" "$work/purls.txt"
+              test "$(awk -F'\t' '$1 ~ /^golang\.org\/fips140@/' "$work/golang.tsv" | wc -l)" -eq 1
+              test "$(awk -F'\t' '$1 ~ /^golang\.org\/fips140@/ { print $2 }' "$work/golang.tsv")" = BSD-3-Clause
+            else
+              test "$(grep -c '^golang.org/fips140@' "$work/purls.txt")" -eq 0
+            fi
+
+            grep -qxF "github.com/aws-controllers-k8s/s3-controller@1.17.0" "$work/purls.txt"
+            grep '^github.com/aws-controllers-k8s/s3-controller@' "$work/purls.txt" | while IFS= read -r p; do
+              case "$p" in
+                "github.com/aws-controllers-k8s/s3-controller@1.17.0" | "github.com/aws-controllers-k8s/s3-controller@v1.17.0" | \
+                  "github.com/aws-controllers-k8s/s3-controller@v1.17.0+dirty" | "github.com/aws-controllers-k8s/s3-controller@vunknown") ;;
+                *)
+                  echo "unexpected main module PURL $p" >&2
+                  exit 1
+                  ;;
+              esac
+            done
+
+            grep -v -e '^stdlib@' -e '^golang.org/fips140@' -e '^github.com/aws-controllers-k8s/s3-controller@' "$work/purls.txt" > "$work/sbom-deps.txt"
+            awk -F'\t' '{ print tolower($1 "@" $2) }' "$work/deps.tsv" | LC_ALL=C sort -u > "$work/bin-deps.txt"
+            cmp "$work/bin-deps.txt" "$work/sbom-deps.txt"
+
+            : > "$work/noassertion.txt"
+            while read -r path ver expr; do
+              key=$(printf '%s@%s' "$path" "$ver" | tr 'A-Z' 'a-z')
+              awk -F'\t' -v k="$key" '$1 == k { print $2 }' "$work/golang.tsv" | LC_ALL=C sort -u > "$work/declared.txt"
+              test -s "$work/declared.txt"
+              while IFS= read -r lic; do
+                if [ "$lic" = NOASSERTION ]; then
+                  test -n "$(find "${target.dir}/usr/share/licenses/aws-controllers-k8s-s3-controller/modules/$path@$ver" -maxdepth 1 -type f)"
+                  echo "$path@$ver" >> "$work/noassertion.txt"
+                elif [ "$lic" != "$expr" ]; then
+                  echo "$path@$ver: SBOM licenseDeclared '$lic', license map '$expr'" >&2
+                  exit 1
+                fi
+              done < "$work/declared.txt"
+            done < "$work/deps.tsv"
+            echo "deps the scan left NOASSERTION ($(wc -l < "$work/noassertion.txt")):"
+            cat "$work/noassertion.txt"
+            rm -r "$work"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!aws-controllers-k8s-s3-controller-1-fips'
+            conflicts: aws-controllers-k8s-s3-controller-1-fips
+            depends:
+              - ca-certificates-bundle
+            description: AWS Controllers for Kubernetes (ACK) controller for Amazon S3
+            files:
+              - usr/bin/ack-s3-controller
+              - usr/share/licenses/aws-controllers-k8s-s3-controller
+              - opt/docker/sbom/aws-controllers-k8s-s3-controller-1
+            license: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT
+            name: aws-controllers-k8s-s3-controller-1
+            rel: 0
+            url: https://github.com/aws-controllers-k8s/s3-controller
+            version: 1.17.0
+      paths:
+        - type: file
+          path: /go/src/s3-licenses/stage-licenses.sh
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/aws-controllers-k8s-s3-controller/stage-licenses.sh
+        - type: file
+          path: /go/src/s3-licenses/license-map.tsv
+          uid: 0
+          gid: 0
+          source: package/main/aws-controllers-k8s-s3-controller/alpine-3.24/license-map.tsv
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
