@@ -46,11 +46,8 @@ If a tool cannot reach a service, run `sbx policy log` on the host to identify b
 
 ## Related kits
 
-- [`sbx/hermes-agent-mixin`](https://hub.docker.com/r/sbx/hermes-agent-mixin) publishes the same mixin under its
-  original name.
 - [`sbx/hermes`](https://hub.docker.com/r/sbx/hermes) provides the complete agent workload.
-- [`sbx/hermes-agent-sessions`](https://hub.docker.com/r/sbx/hermes-agent-sessions) provides host-backed conversation
-  state.
+- [`sbx/hermes-sessions`](https://hub.docker.com/r/sbx/hermes-sessions) provides host-backed conversation state.
 
 ## Source and security
 
