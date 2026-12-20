@@ -1,5 +1,8 @@
 # Hermes Agent mixin for Docker Sandboxes
 
+> **Deprecated.** Use [`sbx/hermes-mixin`](https://hub.docker.com/r/sbx/hermes-mixin) in new configurations.
+> `sbx/hermes-agent-mixin` remains available for existing configurations.
+
 This v3 mixin Kit packages [Hermes Agent](https://github.com/NousResearch/hermes-agent) for Docker Sandboxes. It adds
 the agent, authentication configuration, and runtime integration to a compatible workload. The workload keeps its
 entrypoint.

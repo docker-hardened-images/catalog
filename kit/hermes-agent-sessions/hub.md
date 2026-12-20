@@ -1,5 +1,9 @@
 # Hermes Agent host sessions for Docker Sandboxes
 
+> **Deprecated.** Use [`sbx/hermes-sessions`](https://hub.docker.com/r/sbx/hermes-sessions) for new session stores. To
+> reconnect to history retained by `sbx/hermes-agent-sessions`, keep using this Kit and reuse the sandbox name. Each Kit
+> name has its own host storage.
+
 This v3 mixin Kit retains Hermes Agent conversation state and agent-authored resources on the host across sandbox
 removal. It composes with either the Hermes Agent workload or its agent mixin.
 
