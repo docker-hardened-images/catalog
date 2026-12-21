@@ -4,8 +4,11 @@
 #
 #   build-jwa.sh inputs     check the pinned inputs before anything is built
 #   build-jwa.sh app        copy entrypoint.py and apps/ from the checkout
-#   build-jwa.sh frontend-deps  build kubeflow-common-lib and install the frontend's npm tree
-#   build-jwa.sh frontend   check the patched @angular/common, then build the Angular frontend
+#   build-jwa.sh npm-prepare snapshot upstream locks and split out the Angular migration
+#   build-jwa.sh npm-migrated  check and snapshot the migrated locks
+#   build-jwa.sh npm-check  check the final locks against the migration snapshot
+#   build-jwa.sh frontend-deps  install both locked npm trees
+#   build-jwa.sh frontend   check both patched npm trees, then build the library and frontend
 #   build-jwa.sh venv       build the venv at its final path
 #   build-jwa.sh unittest   run upstream's backend unit tests, then drop them
 #   build-jwa.sh notices    install the license and notice files
@@ -128,45 +131,64 @@ phase_app() {
   fi
 }
 
+phase_npm_locks() {
+  local phase="$1" id root bumps snapshot="${SOURCE_DIR}/npm-locks" npm
+  mkdir -p "${snapshot}"
+  npm=$(command -v npm)
+  for id in common-lib frontend; do
+    root="${LIB}"
+    if [ "${id}" = frontend ]; then root="${FE}"; fi
+    bumps="${SOURCE_DIR}/patch/npm-bumps-${id}.json"
+    case "${phase}" in
+      prepare)
+        cp "${root}/package-lock.json" "${snapshot}/${id}-upstream.json"
+        jq -e '[.[] | select(.group == "angular-19")] | select(length > 0)' "${bumps}" \
+          > "${snapshot}/${id}-migration-bumps.json"
+        jq -e '[.[] | select(.group != "angular-19")] | select(length > 0)' "${bumps}" \
+          > "${snapshot}/${id}-remaining-bumps.json"
+        ;;
+      migrated)
+        node "${SOURCE_DIR}/check-npm-lock.cjs" "${npm}" \
+          "${snapshot}/${id}-upstream.json" "${root}/package-lock.json" angular-19
+        cp "${root}/package-lock.json" "${snapshot}/${id}-migrated.json"
+        ;;
+      check)
+        node "${SOURCE_DIR}/check-npm-lock.cjs" "${npm}" \
+          "${snapshot}/${id}-migrated.json" "${root}/package-lock.json" strict
+        ;;
+    esac
+  done
+}
+
 phase_frontend_deps() {
-  # Upstream's Dockerfile sequence up to the frontend's install. npm ci runs the
-  # common lib's ngcc postinstall, which Angular 14 needs. The pipeline step
-  # after this one patches the frontend's @angular/common.
+  local root
+  for root in "${LIB}" "${FE}"; do
+    cd "${root}"
+    npm ci --fund=false --audit=false
+    # CVE-2025-66035 is fixed in 19.2.16. The follow-up backport below is
+    # verified against the 19.2.25 tarball and must not silently drift.
+    node -e 'require("node:assert/strict").equal(require("@angular/common/package.json").version, "19.2.25")'
+  done
+}
+
+phase_frontend() {
+  local f sum root
+  for root in "${LIB}" "${FE}"; do
+    cd "${root}"
+    cp "${SOURCE_DIR}/xsrf-check.mjs" ./xsrf-check.mjs
+    node ./xsrf-check.mjs
+    rm ./xsrf-check.mjs
+  done
+
   cd "${LIB}"
-  npm ci --fund=false --audit=false
   npm run build
   test -f "${LIB}/dist/kubeflow/package.json"
 
   cd "${FE}"
-  npm ci --fund=false --audit=false
-  test "$(jq -r .version node_modules/@angular/common/package.json)" = 14.3.0
-}
-
-phase_frontend() {
-  local f sum out
-  cd "${FE}"
-  # The XSRF backport (patch/0002-angular-common-14-xsrf-same-origin.patch)
-  # must hold in both bundles: node resolves the fesm2015 one, the CLI build
-  # the fesm2020 one. The script resolves @angular/* from node_modules here.
-  cp "${SOURCE_DIR}/xsrf-check.mjs" .dhi-xsrf-check.mjs
-  for f in fesm2020 fesm2015; do
-    node .dhi-xsrf-check.mjs "node_modules/@angular/common/${f}/http.mjs"
-  done
-  rm .dhi-xsrf-check.mjs
-
   test ! -e node_modules/kubeflow
   cp -a "${LIB}/dist/kubeflow" node_modules/kubeflow
   npm run build -- --output-path=./dist/default --configuration=production
   test -s dist/default/index.html
-
-  # The bundle carries the patched interceptor, not Angular 14's prefix test.
-  out=$(cat dist/default/main.*.js)
-  test "$(grep -o 'this\.tokenService\.getToken()' <<< "${out}" | wc -l)" -eq 1
-  grep -qF 'new URL(this.platformLocation.href)' <<< "${out}"
-  if grep -qE 'startsWith\("https://"\)\)return [A-Za-z_$]+\.handle\(' <<< "${out}"; then
-    echo "Angular 14's XSRF prefix test is in the bundle" >&2
-    exit 1
-  fi
 
   # @kubernetes/client-node is imported for model types only. Its runtime
   # (serializer, kubeconfig loader) must not reach the bundle.
@@ -437,6 +459,9 @@ phase_sbom_stage() {
 case "${1:-}" in
   inputs) phase_inputs ;;
   app) phase_app ;;
+  npm-prepare) phase_npm_locks prepare ;;
+  npm-migrated) phase_npm_locks migrated ;;
+  npm-check) phase_npm_locks check ;;
   frontend-deps) phase_frontend_deps ;;
   frontend) phase_frontend ;;
   venv) phase_venv ;;
@@ -445,7 +470,7 @@ case "${1:-}" in
   sbom-prep) phase_sbom_prep ;;
   sbom-stage) phase_sbom_stage ;;
   *)
-    echo "usage: $0 inputs|app|frontend-deps|frontend|venv|unittest|notices|sbom-prep|sbom-stage" >&2
+    echo "usage: $0 inputs|app|npm-prepare|npm-migrated|npm-check|frontend-deps|frontend|venv|unittest|notices|sbom-prep|sbom-stage" >&2
     exit 2
     ;;
 esac

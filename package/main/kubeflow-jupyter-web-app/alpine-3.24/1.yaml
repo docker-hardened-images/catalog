@@ -4,7 +4,7 @@ image: dhi.io/pkg-kubeflow-jupyter-web-app
 variant: runtime
 tags:
   - 1.11.1-alpine3.24
-  - 1.11.1-r1-alpine3.24
+  - 1.11.1-r2-alpine3.24
 platforms:
   - linux/amd64
   - linux/arm64
@@ -18,7 +18,7 @@ vars:
   PACKAGE_NAME: kubeflow-jupyter-web-app-1
   PYTHON_MINOR: "3.12"
   PYTHON_VERSION: 3.12.16-r8
-  REL: "1"
+  REL: "2"
   RUST_VERSION: 1.96.1-r0
   SEMVER_MAJOR_MINOR_VERSION: "1.11"
   SEMVER_MAJOR_VERSION: "1"
@@ -126,20 +126,51 @@ contents:
             python: /usr/bin/python3.12
             requirements:
               - requirements-lock.txt
-        - name: bump kubeflow-common-lib npm dependencies
+        - name: snapshot npm locks and separate the Angular migration
+          runs: |
+            set -eux -o pipefail
+
+            SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}" bash "${source.dir}/build-jwa.sh" npm-prepare
+        - name: migrate kubeflow-common-lib npm dependencies to Angular 19
           uses: npm/bump@v2
           privileged: true
           with:
-            bumps: ${source.dir}/patch/npm-bumps-common-lib.json
+            bumps: ${source.dir}/npm-locks/common-lib-migration-bumps.json
+            downgrade: true
             lockfile-only: true
             npm-root: ${source.dir}/notebooks/components/crud-web-apps/common/frontend/kubeflow-common-lib
-        - name: bump jupyter frontend npm dependencies
+        - name: migrate jupyter frontend npm dependencies to Angular 19
           uses: npm/bump@v2
           privileged: true
           with:
-            bumps: ${source.dir}/patch/npm-bumps-frontend.json
+            bumps: ${source.dir}/npm-locks/frontend-migration-bumps.json
+            downgrade: true
             lockfile-only: true
             npm-root: ${source.dir}/notebooks/components/crud-web-apps/jupyter/frontend
+        - name: check the Angular migration for downgrades
+          runs: |
+            set -eux -o pipefail
+
+            SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}" bash "${source.dir}/build-jwa.sh" npm-migrated
+        - name: bump remaining kubeflow-common-lib npm dependencies
+          uses: npm/bump@v2
+          privileged: true
+          with:
+            bumps: ${source.dir}/npm-locks/common-lib-remaining-bumps.json
+            lockfile-only: true
+            npm-root: ${source.dir}/notebooks/components/crud-web-apps/common/frontend/kubeflow-common-lib
+        - name: bump remaining jupyter frontend npm dependencies
+          uses: npm/bump@v2
+          privileged: true
+          with:
+            bumps: ${source.dir}/npm-locks/frontend-remaining-bumps.json
+            lockfile-only: true
+            npm-root: ${source.dir}/notebooks/components/crud-web-apps/jupyter/frontend
+        - name: check final npm locks for downgrades
+          runs: |
+            set -eux -o pipefail
+
+            SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}" bash "${source.dir}/build-jwa.sh" npm-check
         - name: check pinned inputs
           runs: |
             set -eux -o pipefail
@@ -152,21 +183,37 @@ contents:
 
             export SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}"
             bash "${source.dir}/build-jwa.sh" app
-        - name: build kubeflow-common-lib and install the frontend npm tree
+        - name: migrate kubeflow-common-lib and jupyter frontend sources to Angular 19
+          uses: patch@v1
+          work-dir: ${source.dir}/notebooks
+          with:
+            options: -p1 --fuzz=0
+            patches:
+              - ${source.dir}/patch/0003-kubeflow-common-lib-angular-19.patch
+              - ${source.dir}/patch/0004-jupyter-frontend-angular-19.patch
+              - ${source.dir}/patch/0005-jupyter-frontend-no-critical-css.patch
+        - name: install the library and frontend npm trees
           privileged: true
           runs: |
             set -eux -o pipefail
 
             export SOURCE_DIR="${source.dir}" TARGET_DIR="${target.dir}"
             bash "${source.dir}/build-jwa.sh" frontend-deps
-        - name: send the HttpClient XSRF token only to the page origin
+        - name: backport the XSRF origin check to kubeflow-common-lib's Angular
+          uses: patch@v1
+          work-dir: ${source.dir}/notebooks/components/crud-web-apps/common/frontend/kubeflow-common-lib/node_modules/@angular/common
+          with:
+            options: -p1 --fuzz=0
+            patches:
+              - ${source.dir}/patch/0006-angular-common-19-xsrf-same-origin.patch
+        - name: backport the XSRF origin check to the jupyter frontend's Angular
           uses: patch@v1
           work-dir: ${source.dir}/notebooks/components/crud-web-apps/jupyter/frontend/node_modules/@angular/common
           with:
             options: -p1 --fuzz=0
             patches:
-              - ${source.dir}/patch/0002-angular-common-14-xsrf-same-origin.patch
-        - name: build frontend
+              - ${source.dir}/patch/0006-angular-common-19-xsrf-same-origin.patch
+        - name: verify the XSRF backport and build the frontend
           runs: |
             set -eux -o pipefail
 
@@ -262,10 +309,28 @@ contents:
               - apk
             license: Apache-2.0
             name: kubeflow-jupyter-web-app-1
-            rel: 1
+            rel: 2
             url: https://github.com/kubeflow/notebooks
             version: 1.11.1
       paths:
+        - type: file
+          path: ${source.dir}/check-npm-lock.cjs
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/check-npm-lock.cjs
+        - type: file
+          path: ${source.dir}/xsrf-check.mjs
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/xsrf-check.mjs
+        - type: file
+          path: ${source.dir}/patch/0006-angular-common-19-xsrf-same-origin.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/patch/0006-angular-common-19-xsrf-same-origin.patch
         - type: file
           path: ${source.dir}/build-jwa.sh
           uid: 0
@@ -315,17 +380,23 @@ contents:
           mode: "0644"
           source: package/main/kubeflow-jupyter-web-app/patch/0001-common-backend-kubernetes-35.patch
         - type: file
-          path: ${source.dir}/patch/0002-angular-common-14-xsrf-same-origin.patch
+          path: ${source.dir}/patch/0003-kubeflow-common-lib-angular-19.patch
           uid: 0
           gid: 0
           mode: "0644"
-          source: package/main/kubeflow-jupyter-web-app/patch/0002-angular-common-14-xsrf-same-origin.patch
+          source: package/main/kubeflow-jupyter-web-app/patch/0003-kubeflow-common-lib-angular-19.patch
         - type: file
-          path: ${source.dir}/xsrf-check.mjs
+          path: ${source.dir}/patch/0004-jupyter-frontend-angular-19.patch
           uid: 0
           gid: 0
           mode: "0644"
-          source: package/main/kubeflow-jupyter-web-app/xsrf-check.mjs
+          source: package/main/kubeflow-jupyter-web-app/patch/0004-jupyter-frontend-angular-19.patch
+        - type: file
+          path: ${source.dir}/patch/0005-jupyter-frontend-no-critical-css.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/kubeflow-jupyter-web-app/patch/0005-jupyter-frontend-no-critical-css.patch
 os-release:
   name: Docker Hardened Images (Alpine)
   id: alpine

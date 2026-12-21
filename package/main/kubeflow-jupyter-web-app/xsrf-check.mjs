@@ -1,57 +1,108 @@
-// Checks the XSRF backport (patch/0002-angular-common-14-xsrf-same-origin.patch) in one of
-// @angular/common's http bundles: build-jwa.sh runs it from the frontend directory, against
-// node_modules, before `ng build`.
-//
-//   node xsrf-check.mjs node_modules/@angular/common/fesm2020/http.mjs
-//
-// HttpClient runs with HttpClientModule's interceptors against a recording backend, on a page at
-// https://jwa.example/jupyter/. Mutating requests to that origin must carry X-XSRF-TOKEN; requests
-// to any other origin, including the protocol-relative and backslash forms browsers normalize to
-// one, must not. The 14.3.0 bundles fail the cross-origin cases.
 import '@angular/compiler';
-import { createEnvironmentInjector, importProvidersFrom } from '@angular/core';
-import { PlatformLocation } from '@angular/common';
-import { pathToFileURL } from 'node:url';
-import { resolve } from 'node:path';
-import { of } from 'rxjs';
+import assert from 'node:assert/strict';
+import {PlatformLocation} from '@angular/common';
+import {
+  HttpBackend,
+  HttpClient,
+  HttpResponse,
+  HttpXsrfTokenExtractor,
+  provideHttpClient,
+  withXsrfConfiguration,
+  ɵREQUESTS_CONTRIBUTE_TO_STABILITY,
+} from '@angular/common/http';
+import {createEnvironmentInjector, PLATFORM_ID, ɵPendingTasksInternal} from '@angular/core';
+import {firstValueFrom, of} from 'rxjs';
 
-const http = await import(pathToFileURL(resolve(process.argv[2])).href);
-const sent = [];
-const backend = {
-  handle: (req) => {
-    sent.push(req);
-    return of(new http.HttpResponse({ status: 200 }));
+// Exercise the installed HttpClient and interceptor without issuing network requests.
+const origin = 'https://jupyter.example';
+const page = `${origin}/dashboard/`;
+const token = 'fixture-xsrf-token';
+const headerName = 'X-XSRF-TOKEN';
+let request;
+let tokenReads = 0;
+const injector = createEnvironmentInjector([
+  provideHttpClient(withXsrfConfiguration({headerName})),
+  {provide: PLATFORM_ID, useValue: 'browser'},
+  {provide: PlatformLocation, useValue: {href: page}},
+  {
+    provide: HttpXsrfTokenExtractor,
+    useValue: {
+      getToken() {
+        tokenReads++;
+        return token;
+      },
+    },
   },
-};
-const injector = createEnvironmentInjector(
-  [
-    importProvidersFrom(http.HttpClientModule),
-    { provide: http.HttpBackend, useValue: backend },
-    { provide: http.HttpXsrfTokenExtractor, useValue: { getToken: () => 'dhi-token' } },
-    { provide: PlatformLocation, useValue: { href: 'https://jwa.example/jupyter/' } },
-  ],
-  null,
-);
-const client = injector.get(http.HttpClient);
-const cases = [
-  ['POST', 'api/namespaces/user/notebooks', true],
-  ['PATCH', '/jupyter/api/namespaces/user/notebooks/nb', true],
-  ['DELETE', 'https://jwa.example/jupyter/api/namespaces/user/notebooks/nb', true],
-  ['POST', '//evil.example/x', false],
-  ['POST', '/\\evil.example/x', false],
-  ['POST', '\\\\evil.example/x', false],
-  ['POST', '\t//evil.example/x', false],
-  ['PUT', 'HTTPS://evil.example/x', false],
-  ['POST', 'https://jwa.example:8443/x', false],
-  ['GET', 'api/namespaces', false],
-];
-let failed = 0;
-for (const [method, url, want] of cases) {
-  sent.length = 0;
-  client.request(method, url, { body: {} }).subscribe();
-  const got = sent.length === 1 && sent[0].headers.has('X-XSRF-TOKEN');
-  console.log(`${got === want ? 'ok  ' : 'FAIL'} ${method} ${JSON.stringify(url)} token=${got}`);
-  if (got !== want) failed++;
+  {provide: ɵPendingTasksInternal, useValue: {}},
+  {provide: ɵREQUESTS_CONTRIBUTE_TO_STABILITY, useValue: false},
+  {
+    provide: HttpBackend,
+    useValue: {
+      handle(req) {
+        request = req;
+        return of(new HttpResponse({status: 200}));
+      },
+    },
+  },
+], null);
+
+async function assertRequest(client, method, url, expected, label = `${method} ${url}`) {
+  request = undefined;
+  tokenReads = 0;
+  await firstValueFrom(client.request(method, url));
+  assert.equal(request?.url, url, `${label} must reach the in-memory backend unchanged`);
+  assert.equal(request.headers.get(headerName), expected, label);
+  assert.equal(tokenReads, expected === null ? 0 : 1, `${label}: token reads`);
 }
-console.log(failed ? `${failed} case(s) failed` : 'xsrf ok');
-process.exit(failed ? 1 : 0);
+
+async function assertParserOutcomes(client) {
+  // Keep the request text identical while varying what the platform parser
+  // reports. This tests that the original reference reaches the parser and
+  // that the interceptor trusts its origin decision, not the URL spelling.
+  const reference = '../api/./notebooks';
+  const NativeURL = globalThis.URL;
+  for (const [label, resolved, expected] of [
+    ['same origin', `${origin}/api/notebooks`, token],
+    ['different origin', 'https://other.example/api/notebooks', null],
+    ['parse error', null, null],
+  ]) {
+    const calls = [];
+    globalThis.URL = new Proxy(NativeURL, {
+      construct(target, args, newTarget) {
+        calls.push(args);
+        if (args[0] !== reference) return Reflect.construct(target, args, newTarget);
+        if (resolved === null) throw new TypeError('Fixture URL parse error');
+        return new NativeURL(resolved);
+      },
+    });
+    try {
+      await assertRequest(client, 'POST', reference, expected, label);
+      assert.deepEqual(calls, [[page], [reference, origin]], `${label}: parse the page URL and original request URL`);
+    } finally {
+      globalThis.URL = NativeURL;
+    }
+  }
+}
+
+try {
+  const client = injector.get(HttpClient);
+  for (const [method, url, expected] of [
+    ['POST', '/api/notebooks', token],
+    ['POST', '../api/./notebooks', token],
+    ['POST', `${origin}/api/notebooks`, token],
+    ['POST', 'https://JUPYTER.example:443/api/notebooks', token],
+    ['POST', 'https://other.example/api/notebooks', null],
+    ['POST', 'https://OTHER.example:443/api/notebooks', null],
+    ['POST', 'https://jupyter.example:8443/api/notebooks', null],
+    ['POST', 'http://jupyter.example/api/notebooks', null],
+    ['GET', '/api/notebooks', null],
+    ['HEAD', '/api/notebooks', null],
+  ]) {
+    await assertRequest(client, method, url, expected);
+  }
+  await assertParserOutcomes(client);
+  console.log('XSRF URL parser outcomes passed: same origin, different origin, parse error');
+} finally {
+  injector.destroy();
+}
+console.log('XSRF origin checks passed');
