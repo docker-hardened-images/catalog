@@ -1,0 +1,125 @@
+Subject: Wire the opt-in COSI sidecar to Kubernetes and embedded S3
+
+Origin: DHI-internal
+Description: Mount a projected Kubernetes credential only in the API-consuming sidecar, narrow its Secret and Event permissions, advertise the embedded S3 Service endpoint, and match the COSI v1alpha1 Key auth type. Honor the global image registry for both COSI images.
+Base-Tree: git https://github.com/seaweedfs/seaweedfs de24ffb097c85e6db7facb198439db38c8952b3a
+Verify: cmd `dhi def test chart/seaweedfs/helm/4.yaml` expect "TestCOSI"
+Forwarded: not-needed (DHI chart integration)
+Drop-When: never: needed while upstream does not supply scoped credentials and RBAC, the embedded S3 endpoint, Key auth, and COSI image relocation.
+
+--- a/templates/cosi/cosi-deployment.yaml
++++ b/templates/cosi/cosi-deployment.yaml
+@@ -1,3 +1,12 @@
++{{- define "seaweedfs.cosi.image" -}}
++{{- $registry := index . 0 -}}
++{{- $image := index . 1 -}}
++{{- if $registry -}}
++{{- $image = regexReplaceAll "^[^/]+/" $image (printf "%s/" $registry) -}}
++{{- end -}}
++{{- $image -}}
++{{- end -}}
++
+ {{- include "seaweedfs.compat" . -}}
+ {{- if .Values.cosi.enabled }}
+ apiVersion: apps/v1
+@@ -64,6 +73,7 @@
+       {{- end }}
+       enableServiceLinks: false
+       serviceAccountName: {{ include "seaweedfs.serviceAccountName" . }}-objectstorage-provisioner
++      automountServiceAccountToken: false
+       {{- if .Values.cosi.initContainers }}
+       initContainers:
+         {{ tpl .Values.cosi.initContainers . | nindent 8 | trim }}
+@@ -73,7 +83,7 @@
+       {{- end }}
+       containers:
+         - name: seaweedfs-cosi-driver
+-          image: "{{ .Values.cosi.image }}"
++          image: {{ include "seaweedfs.cosi.image" (list .Values.global.imageRegistry .Values.cosi.image) | quote }}
+           imagePullPolicy: {{ default "IfNotPresent" .Values.global.seaweedfs.imagePullPolicy }}
+           env:
+             - name: DRIVERNAME
+@@ -85,6 +95,8 @@
+               value: "{{ printf "https://%s" .Values.s3.ingress.host }}"
+               {{- else if .Values.s3.enabled }}
+               value: "{{ printf "https://%s.%s.svc" (include "seaweedfs.componentName" (list . "s3")) (include "seaweedfs.namespace" .) }}"
++              {{- else if and .Values.filer.s3.enabled (not .Values.filer.s3.httpsPort) }}
++              value: {{ printf "http://%s.%s.svc:%v" (include "seaweedfs.componentName" (list . "s3")) (include "seaweedfs.namespace" .) .Values.filer.s3.port | quote }}
+               {{- else }}
+               value: "{{ printf "https://%s.%s.svc" (include "seaweedfs.componentName" (list . "filer")) (include "seaweedfs.namespace" .) }}"
+               {{- end }}
+@@ -157,7 +169,7 @@
+           securityContext: {{- omit .Values.cosi.containerSecurityContext "enabled" | toYaml | nindent 12 }}
+           {{- end }}
+         - name: seaweedfs-cosi-sidecar
+-          image: "{{ .Values.cosi.sidecar.image }}"
++          image: {{ include "seaweedfs.cosi.image" (list .Values.global.imageRegistry .Values.cosi.sidecar.image) | quote }}
+           imagePullPolicy: {{ default "IfNotPresent" .Values.global.seaweedfs.imagePullPolicy }}
+           args:
+             - {{ printf "--v=%s" (default "5" .Values.cosi.sidecar.logLevel) }}
+@@ -170,6 +182,9 @@
+             {{- include "seaweedfs.tmpDirVolumeMount" (list . .Values.cosi.containerSecurityContext "" "") | nindent 12 }}
+             - mountPath: /var/lib/cosi
+               name: socket
++            - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
++              name: kubernetes-api
++              readOnly: true
+           {{- with .Values.cosi.sidecar.resources }}
+           resources:
+             {{- toYaml . | nindent 12 }}
+@@ -184,6 +199,21 @@
+         {{- include "seaweedfs.tmpDirVolume" (list . .Values.cosi.containerSecurityContext (tpl (.Values.cosi.extraVolumeMounts | default "") .) (tpl (.Values.cosi.extraVolumes | default "") .) true) | nindent 8 }}
+         - name: socket
+           emptyDir: {}
++        - name: kubernetes-api
++          projected:
++            sources:
++              - serviceAccountToken:
++                  path: token
++              - configMap:
++                  name: kube-root-ca.crt
++                  items:
++                    - key: ca.crt
++                      path: ca.crt
++              - downwardAPI:
++                  items:
++                    - path: namespace
++                      fieldRef:
++                        fieldPath: metadata.namespace
+         {{- if .Values.cosi.enableAuth }}
+         - name: config-users
+           secret:
+--- a/templates/cosi/cosi-bucket-class.yaml
++++ b/templates/cosi/cosi-bucket-class.yaml
+@@ -24,5 +24,5 @@
+     {{- . | nindent 4 }}
+   {{- end }}
+ driverName: {{ .Values.cosi.driverName }}
+-authenticationType: KEY
++authenticationType: Key
+ {{- end }}
+--- a/templates/cosi/cosi-cluster-role.yaml
++++ b/templates/cosi/cosi-cluster-role.yaml
+@@ -46,17 +46,11 @@
+     - "update"
+     - "create"
+ - apiGroups: [""]
+-  resources:
+-    - "secrets"
+-    - "events"
+-  verbs:
+-    - "get"
+-    - "list"
+-    - "watch"
+-    - "update"
+-    - "create"
+-    - "delete"
+-    - "patch"
++  resources: ["secrets"]
++  verbs: ["get", "create", "update", "delete"]
++- apiGroups: [""]
++  resources: ["events"]
++  verbs: ["create", "update", "patch"]
+ ---
+ kind: ClusterRoleBinding
+ apiVersion: rbac.authorization.k8s.io/v1

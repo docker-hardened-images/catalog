@@ -1,0 +1,142 @@
+# syntax=dhi.io/build:2-helm3
+
+name: SeaweedFS Helm chart 4.x
+image: dhi.io/seaweedfs-chart
+variant: helm
+tags:
+  - 4.58.0
+platforms:
+  - linux/amd64
+vars:
+  APP_VERSION: "4.58"
+  CHART_COMMIT_SHA: de24ffb097c85e6db7facb198439db38c8952b3a
+  CHART_HELM_NAME: seaweedfs-chart
+  COSI_DRIVER_REFERENCE: dhi/seaweedfs-cosi-driver:0.5.2-debian13@sha256:382a414ee375b301c0825be1b090a64cd37edda5f7ebe6d48688a4e822f9ccc1
+  COSI_SIDECAR_REFERENCE: dhi/objectstorage-sidecar:0.2.2-debian13@sha256:7ec0417569ded4491a09f328090f1f23acac4fff948df57ae7a60c67a9989602
+  DHI_NAMESPACE: dhi
+  DHI_PREFIX: ""
+  DHI_REGISTRY: dhi.io
+  DHI_SKIP_CONTEXT_COPY: "true"
+  HELM_VERSION: 4.1.4-2
+  SEAWEEDFS_REFERENCE: dhi/seaweedfs:4.58-debian13@sha256:25df40c5040637c501f75033b97eb653a2ac11dc5a42044cf506d9100680e4d2
+  SEMVER_MAJOR_MINOR_VERSION: "4.58"
+  SEMVER_MAJOR_VERSION: "4"
+  SEMVER_VERSION: 4.58.0
+  UPSTREAM_TAG: "4.58"
+  VERSION: 4.58.0
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  builds:
+    - name: seaweedfs-chart
+      work-dir: ${source.dir}/seaweedfs/k8s/charts/seaweedfs
+      contents:
+        packages:
+          - bash
+          - ca-certificates
+          - coreutils
+          - helm=4.1.4-2
+          - patch
+          - yq-go
+        files:
+          - url: git+https://github.com/seaweedfs/seaweedfs.git#4.58
+            checksum: de24ffb097c85e6db7facb198439db38c8952b3a
+            path: ${source.dir}/seaweedfs
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: verify chart and runtime version pairing
+          runs: |
+            set -eux -o pipefail
+
+            test "$(yq -r '.version' Chart.yaml)" = "4.58.0"
+            test "$(yq -r '.appVersion' Chart.yaml)" = "4.58"
+            case "dhi/seaweedfs:4.58-debian13@sha256:25df40c5040637c501f75033b97eb653a2ac11dc5a42044cf506d9100680e4d2" in
+              *:"4.58"-debian13@sha256:*) ;;
+              *) exit 1 ;;
+            esac
+        - name: use Helm v2 chart metadata
+          uses: yq/patch@v1
+          with:
+            file: Chart.yaml
+            patches:
+              - .apiVersion = "v2"
+        - name: use the shell-free SeaweedFS runtime
+          uses: patch@v1
+          with:
+            options: -p1 --fuzz=0
+            patch: ${source.dir}/direct-argv.patch
+        - name: support the opt-in COSI provisioner
+          uses: patch@v1
+          with:
+            options: -p1 --fuzz=0
+            patch: ${source.dir}/cosi.patch
+        - name: prepare chart
+          uses: helm/rudder@v1
+          with:
+            chart:
+              appRef: seaweedfs
+              chartVersion: 4.58.0
+              description: Docker Hardened Images Helm chart for SeaweedFS
+              images:
+                - name: seaweedfs
+                  ref: dhi/seaweedfs:4.58-debian13@sha256:25df40c5040637c501f75033b97eb653a2ac11dc5a42044cf506d9100680e4d2
+                - name: seaweedfs-cosi-driver
+                  ref: dhi/seaweedfs-cosi-driver:0.5.2-debian13@sha256:382a414ee375b301c0825be1b090a64cd37edda5f7ebe6d48688a4e822f9ccc1
+                - name: objectstorage-sidecar
+                  ref: dhi/objectstorage-sidecar:0.2.2-debian13@sha256:7ec0417569ded4491a09f328090f1f23acac4fff948df57ae7a60c67a9989602
+              name: seaweedfs-chart
+              notes: ${source.dir}/config/NOTES.txt
+              sourceUrl: https://github.com/seaweedfs/seaweedfs/tree/4.58/k8s/charts/seaweedfs
+              upstreamMaintainer: SeaweedFS
+            cmd: prepare
+            registry: dhi.io
+        - name: preserve the exact upstream app version
+          uses: yq/patch@v1
+          with:
+            file: Chart.yaml
+            patches:
+              - .appVersion = "4.58"
+        - name: replace the upstream hostPath data directories
+          uses: yq/patch@v1
+          with:
+            file: values.yaml
+            patches:
+              - del(.volume.dataDirs)
+        - name: relocate and harden chart
+          uses: helm/rudder@v1
+          with:
+            cmd: patch
+            patches:
+              from: ${source.dir}/config
+            registry: dhi.io
+        - name: lint
+          uses: helm/cmd@v1
+          with:
+            chart: .
+            cmd: lint .
+        - name: package
+          uses: helm/package@v1
+          with:
+            chart: .
+      paths:
+        - type: directory
+          path: ${source.dir}/config
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: chart/seaweedfs/config
+        - type: file
+          path: ${source.dir}/direct-argv.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: chart/seaweedfs/patch/direct-argv.patch
+        - type: file
+          path: ${source.dir}/cosi.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: chart/seaweedfs/patch/cosi.patch
