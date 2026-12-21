@@ -1,0 +1,199 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-clickhouse-keeper
+variant: runtime
+tags:
+  - "26.12"
+  - 26.12.1
+  - 26.12.1-r0
+  - 26.12-debian13
+  - 26.12.1-debian13
+  - 26.12.1-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  DEBIAN_EPOCH_MAJOR_MINOR_VERSION: "26.12"
+  DEBIAN_EPOCH_MAJOR_VERSION: "26"
+  DEBIAN_EPOCH_VERSION: 26.12.1
+  KEEPER_COMMON_STATIC: "true"
+  KEEPER_COORDINATION_DIR: /var/lib/clickhouse-keeper/coordination
+  PACKAGE_NAME: clickhouse-keeper-26.12
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "26.12"
+  SEMVER_MAJOR_VERSION: "26"
+  SEMVER_VERSION: 26.12.1
+  VERSION: 26.12.1.2964
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: clickhouse-keeper
+      work-dir: ${source.dir}
+      contents:
+        repositories:
+          - deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg] https://packages.clickhouse.com/deb stable main
+        keyring:
+          - https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x3a9ea1193a97b548be1457d48919f6bd2b48d754
+        packages:
+          - apt
+          - bash
+          - ca-certificates
+          - coreutils
+          - debconf
+          - diffutils
+          - dpkg
+          - findutils
+          - locales
+          - sed
+          - tar
+        mappings:
+          clickhouse-keeper: pkg:deb/clickhouse/clickhouse-keeper@26.12.1.2964
+      pipeline:
+        - name: download and stage clickhouse-keeper
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            apt-get update
+            apt-get download "clickhouse-keeper=26.12.1.2964"
+            dpkg-deb -x "clickhouse-keeper_26.12.1.2964_${target.arch}.deb" "${target.dir}"
+
+            if [ "true" = true ]; then
+              apt-get download "clickhouse-common-static=26.12.1.2964"
+              install -d "${target.dir}/usr/lib/clickhouse-keeper"
+              dpkg-deb --fsys-tarfile "clickhouse-common-static_26.12.1.2964_${target.arch}.deb" \
+                | tar -x -C "${target.dir}/usr/lib/clickhouse-keeper" --strip-components=3 ./usr/bin/clickhouse
+              for command in clickhouse-keeper clickhouse-keeper-client clickhouse-keeper-converter; do
+                test "$(readlink "${target.dir}/usr/bin/$command")" = clickhouse
+                ln -sfn ../lib/clickhouse-keeper/clickhouse "${target.dir}/usr/bin/$command"
+              done
+            fi
+            test -x "${target.dir}/usr/bin/clickhouse-keeper"
+            test -x "${target.dir}/usr/bin/clickhouse-keeper-client"
+            test -x "${target.dir}/usr/bin/clickhouse-keeper-converter"
+
+            locale-gen en_US.UTF-8
+
+            if [ "/var/lib/clickhouse-keeper/coordination" != /var/lib/clickhouse/coordination ]; then
+              sed -i 's|/var/lib/clickhouse/coordination/|/var/lib/clickhouse-keeper/coordination/|g' \
+                "${target.dir}/etc/clickhouse-keeper/keeper_config.xml"
+            fi
+            mkdir -p \
+              "${target.dir}/var/lib/clickhouse-keeper" \
+              "${target.dir}/var/log/clickhouse-keeper"
+
+            touch "${target.dir}/var/lib/clickhouse-keeper/.keep"
+            touch "${target.dir}/var/log/clickhouse-keeper/.keep"
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: clickhouse-keeper
+            purl: pkg:deb/clickhouse/clickhouse-keeper@26.12.1.2964
+            version: 26.12.1.2964
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: clickhouse-common-static
+            purl: pkg:deb/clickhouse/clickhouse-common-static@26.12.1.2964
+            version: 26.12.1.2964
+        - name: stage upstream package sbom
+          runs: |
+            set -eux -o pipefail
+
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/clickhouse-keeper "${target.dir}/opt/docker/sbom/"
+            if [ "true" = true ]; then
+              cp -a /opt/docker/sbom/clickhouse-common-static "${target.dir}/opt/docker/sbom/"
+            fi
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - bash
+              - ca-certificates
+              - coreutils
+              - findutils
+              - locales
+              - tzdata
+            description: ClickHouse Keeper coordination service
+            files:
+              - etc/clickhouse-keeper
+              - lib
+              - opt/docker/sbom
+              - usr
+              - var/lib/clickhouse-keeper
+              - var/log/clickhouse-keeper
+            formats:
+              - deb
+            license: Apache-2.0
+            name: clickhouse-keeper-26.12
+            rel: 0
+            url: https://clickhouse.com/docs/guides/sre/keeper/clickhouse-keeper
+            version: 26.12.1.2964
+        - name: set runtime ownership and sign final deb
+          uses: dhi/buildpack-deps:trixie-debian13-dev@sha256:2064f755cfcfc211f3b0495cdb4b778ed29255df047a210091327de73f41522f
+          run-as: root
+          work-dir: ${target.dir}
+          shell: /bin/bash
+          secrets:
+            - id: deb_signing_key
+              env: DEB_SIGNING_KEY
+              optional: true
+            - id: deb_signing_key_id
+              env: DEB_SIGNING_KEY_ID
+              optional: true
+            - id: deb_signing_key_passphrase
+              env: DEB_SIGNING_KEY_PASSPHRASE
+              optional: true
+          runs: |
+            set -eux -o pipefail
+
+            set +x
+
+            deb="${target.dir}/packages/deb/13/clickhouse-keeper-26.12_26.12.1.2964-0_${target.arch}.deb"
+            work="$(mktemp -d)"
+            trap 'rm -rf "${work}"' EXIT
+            members="$(ar t "${deb}")"
+            sign=false
+            if grep -qx '_gpgorigin' <<< "${members}" \
+              || [ -n "${DEB_SIGNING_KEY:-}${DEB_SIGNING_KEY_ID:-}${DEB_SIGNING_KEY_PASSPHRASE:-}" ]; then
+              : "${DEB_SIGNING_KEY:?Missing Debian signing key}"
+              : "${DEB_SIGNING_KEY_ID:?Missing Debian signing key ID}"
+              sign=true
+            fi
+
+            payload="${work}/payload"
+            dpkg-deb -R "${deb}" "${payload}"
+            chmod 0755 "${payload}"
+            chown -R -h 65532:65532 "${payload}/var/lib/clickhouse-keeper" "${payload}/var/log/clickhouse-keeper"
+            install -d -m0770 -o 0 -g 65532 "${payload}/var/lib/clickhouse-keeper/coordination"
+            final="${work}/${deb##*/}"
+            dpkg-deb -Zgzip -b "${payload}" "${final}"
+
+            if "${sign}"; then
+              export GNUPGHOME="${work}/gnupg"
+              install -d -m 0700 "${GNUPGHOME}"
+              printf '%s\n' "${DEB_SIGNING_KEY}" | gpg --batch --import
+              ar p "${final}" debian-binary control.tar.gz data.tar.gz \
+                | gpg --batch --pinentry-mode loopback --passphrase-fd 3 \
+                  --local-user "${DEB_SIGNING_KEY_ID}" --digest-algo SHA256 \
+                  --output "${work}/_gpgorigin" --detach-sign \
+                  3<<< "${DEB_SIGNING_KEY_PASSPHRASE:-}"
+              ar r "${final}" "${work}/_gpgorigin"
+              ar p "${final}" _gpgorigin > "${work}/_gpgorigin"
+              ar p "${final}" debian-binary control.tar.gz data.tar.gz \
+                | gpg --batch --verify "${work}/_gpgorigin" -
+            fi
+            mv "${final}" "${deb}"
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
