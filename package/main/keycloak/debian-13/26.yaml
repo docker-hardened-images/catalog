@@ -4,9 +4,9 @@ image: dhi.io/pkg-keycloak
 variant: runtime
 tags:
   - 26.8.4
-  - 26.8.4-r0
+  - 26.8.4-r1
   - 26.8.4-debian13
-  - 26.8.4-r0-debian13
+  - 26.8.4-r1-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -25,7 +25,7 @@ vars:
   NODEJS_VERSION: 24.24.0-1
   PACKAGE_HOME: /usr/share/keycloak
   PACKAGE_NAME: keycloak-26
-  REL: "0"
+  REL: "1"
   SEMVER_MAJOR_MINOR_VERSION: "26.8"
   SEMVER_MAJOR_VERSION: "26"
   SEMVER_VERSION: 26.8.4
@@ -93,6 +93,16 @@ contents:
           - url: https://maven-central.storage-download.googleapis.com/maven2/io/netty/netty-transport-native-epoll/4.1.137.Final/netty-transport-native-epoll-4.1.137.Final-linux-aarch_64.jar
             checksum: sha256:82fb63a2dc90c0bddb81e04065a1c06fb4c5be722ad5d64b46491daf8b6f9a01
             path: ${source.dir}/patch/deps/netty-transport-native-epoll-4.1.137.Final-linux-aarch_64.jar
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/open-telemetry/opentelemetry-java/cc4f5f22aed0d69369941cde8029e73507cf438f/api/all/src/main/java/io/opentelemetry/api/trace/propagation/internal/W3CTraceContextEncoding.java
+            checksum: sha256:4f08525c7659a0296822cdd6a41c3a24e41bc8377f3dfe6a3354997b433600d5
+            path: ${source.dir}/otel-backport/W3CTraceContextEncoding.java
+            uid: 0
+            gid: 0
+          - url: https://repo.maven.apache.org/maven2/com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2.jar
+            checksum: sha256:766ad2a0783f2687962c8ad74ceecc38a28b9f72a2d085ee438b7813e928d0c7
+            path: ${source.dir}/otel-backport/jsr305.jar
             uid: 0
             gid: 0
       pipeline:
@@ -222,12 +232,32 @@ contents:
             set -eux -o pipefail
 
             mvn install -Dskip.pnpm -DskipTests -DskipExamples -DskipTestsuite -DskipProtoLock=true -Pdistribution
-        - name: install
+        - name: unpack distribution
           runs: |
             set -eux -o pipefail
 
             mkdir -p "${target.dir}/usr/share/keycloak"
             tar -xzf "${source.dir}/keycloak/quarkus/dist/target/keycloak-26.8.4.tar.gz" -C "${target.dir}/usr/share/keycloak" --strip-components=1
+        - name: backport OpenTelemetry parser fix
+          runs: |
+            set -eux -o pipefail
+
+            lib="${target.dir}/usr/share/keycloak/lib/lib/main"
+            api="${lib}/io.opentelemetry.opentelemetry-api-1.62.0.jar"
+            context="${lib}/io.opentelemetry.opentelemetry-context-1.62.0.jar"
+            backport="${source.dir}/otel-backport"
+            class=io/opentelemetry/api/trace/propagation/internal/W3CTraceContextEncoding.class
+
+            test -f "${api}"
+            test -f "${context}"
+            mkdir -p "${backport}/classes"
+            javac --release 8 -proc:none \
+              -classpath "${api}:${context}:${backport}/jsr305.jar" \
+              -d "${backport}/classes" "${backport}/W3CTraceContextEncoding.java"
+            jar --update --file "${api}" --date=2026-10-28T00:00:00Z -C "${backport}/classes" "${class}"
+        - name: install
+          runs: |
+            set -eux -o pipefail
 
             "${target.dir}/usr/share/keycloak/bin/kc.sh" build
         - name: patch native netty classifier jars
@@ -297,7 +327,7 @@ contents:
               - deb
             license: Apache-2.0
             name: keycloak-26
-            rel: 0
+            rel: 1
             url: https://www.keycloak.org/
             version: 26.8.4
       paths:
