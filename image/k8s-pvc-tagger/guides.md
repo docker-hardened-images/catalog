@@ -185,6 +185,33 @@ and `apt-get`. `dhi.io/k8s-pvc-tagger:1-alpine-dev` is Alpine with `bash` and `a
 docker run --rm --entrypoint bash dhi.io/k8s-pvc-tagger:1-dev -c 'command -v k8s-pvc-tagger && k8s-pvc-tagger --help'
 ```
 
+### FIPS variants
+
+`dhi.io/k8s-pvc-tagger:1-fips` is Debian 13 and `dhi.io/k8s-pvc-tagger:1-alpine-fips` is Alpine. The matching dev tags
+are `1-fips-dev` and `1-alpine-fips-dev`. They take the same flags, environment variables, and mounts as the other tags,
+so in the Helm values above you only change `image.tag`.
+
+The controller in these tags is built with the Go Cryptographic Module and runs in FIPS mode by default. Its connections
+to the Kubernetes API and to the AWS, Google Cloud, and Azure APIs use only TLS 1.2 or TLS 1.3 with FIPS-approved
+algorithms. Kubernetes API servers and the cloud APIs negotiate AES-GCM by default, so a standard deployment needs no
+change. An API server, or a proxy in front of it, that offers only non-approved cipher suites such as ChaCha20-Poly1305
+cannot be reached. The controller then logs `Error retrieving lease lock` with `remote error: tls: handshake failure`
+and does not tag volumes. The `/healthz` and `/metrics` endpoints are plain HTTP and work as in the other tags.
+
+Two optional settings use cryptography outside the validated module, so don't use them with the FIPS tags. For Azure
+client-certificate authentication, set `AZURE_CLIENT_CERTIFICATE_PATH` to an unencrypted PEM file containing both the
+certificate and private key, and leave `AZURE_CLIENT_CERTIFICATE_PASSWORD` unset. A nonempty password forces PKCS#12
+parsing even when the file contains PEM. For Google Cloud, leave `EXPERIMENTAL_GOOGLE_API_USE_S2A` unset.
+
+The controller does not use OpenSSL. Under the image's default configuration, the shipped `openssl` CLI loads the FIPS
+provider and rejects non-approved operations such as computing an MD5 digest. Linking to OpenSSL does not guarantee that
+another application loads this configuration. Verify provider activation and behavior separately for each application.
+To list the providers loaded by the shipped CLI:
+
+```bash
+docker run --rm --entrypoint openssl dhi.io/k8s-pvc-tagger:1-fips list -providers
+```
+
 ## Non-hardened images vs. Docker Hardened Images
 
 The upstream image runs as the named user `k8s-pvc-tagger` (uid 100, gid 101). Runtime tags of this image run as the
@@ -212,6 +239,10 @@ their tag.
   - Run as the root user
   - Include a shell and package manager
   - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
 
 To view the image variants and get more information about them, select the Tags tab for this repository, and then select
 a tag.
