@@ -196,6 +196,28 @@ environment the client gives the server instead of writing the token into the ar
 to a comma-separated list, such as `read_metadata`, to serve only some tool groups. By default, it serves all groups,
 including `write_metadata` and `ingestion`.
 
+## FIPS scope
+
+The FIPS variants use the OpenSSL FIPS provider for the workload's OpenSSL-backed operations. These include outbound
+HTTPS to DataHub through Python's `ssl`, SHA-256 hashing of caller tokens through `hashlib`, and operations through the
+`cryptography` package linked to the system OpenSSL. This does not cover all of `hashlib`: `hashlib.blake2b` and
+`hashlib.blake2s` still compute digests through CPython's built-in `_blake2` module, outside the OpenSSL FIPS provider.
+
+The TLS client offers only FIPS-approved cipher suites, so a DataHub endpoint that accepts only ChaCha20-Poly1305 fails
+the handshake. The service listens on plain HTTP; terminate TLS for it in a proxy or ingress.
+
+MD5 fails: `hashlib.md5()` raises `ValueError: [digital envelope routines] unsupported` unless the caller passes
+`usedforsecurity=False`, and MD5 through `cryptography` raises `InternalError`. The MCP tools don't use MD5, but some
+DataHub SDK and CLI code does, and fails in the FIPS variants:
+
+- `datahub.emitter.mce_builder.datahub_guid`, which derives container, domain and other key-based URNs (for example
+  through `datahub.emitter.mcp_builder` keys), and the `datahub` CLI and SDK commands that build those URNs.
+- Ingestion helpers that hash schemas or identifiers with MD5, such as the Confluent Schema Registry, Pulsar,
+  Elasticsearch, dbt, sqlmesh, Fivetran, Monte Carlo and BigQuery usage sources.
+- Parsing an Avro protocol with `avro.protocol`.
+
+Use the non-FIPS variants for workloads that need these code paths.
+
 ## Non-hardened images vs. Docker Hardened Images
 
 - Runtime variants have no shell, no package manager and no `pip`. Upstream's image ships `sh`, `apk` and `pip`. The
@@ -231,6 +253,10 @@ their tag.
   - Run as the root user
   - Include a shell and package manager
   - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations. For example, usage of MD5 fails in FIPS variants.
 
 To view the image variants and get more information about them, select the Tags tab for this repository, and then select
 a tag.
