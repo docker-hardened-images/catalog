@@ -21,9 +21,9 @@ This Docker Hardened Atlantis image includes:
 - `openssh-client` — for cloning repositories over SSH
 - GnuPG (`gpg`) — for verifying GPG-signed commits and tags
 
-The image runs as the nonroot user and does not include OpenTofu (`tofu`) or `conftest`, both of which upstream Atlantis
-images bundle. See [Non-hardened images vs Docker Hardened Images](#non-hardened-images-vs-docker-hardened-images) for
-details.
+The image runs as the `atlantis` non-root user (UID/GID 65532) and does not include OpenTofu (`tofu`) or `conftest`,
+both of which upstream Atlantis images bundle. See
+[Non-hardened images vs Docker Hardened Images](#non-hardened-images-vs-docker-hardened-images) for details.
 
 ### Run the atlantis container
 
@@ -47,7 +47,7 @@ pull request events. The following example configures Atlantis for GitHub:
 ```console
 $ docker run -d --name atlantis \
   -p 127.0.0.1:4141:4141 \
-  -v atlantis-data:/home/nonroot/.atlantis \
+  -v atlantis-data:/home/atlantis/.atlantis \
   -e ATLANTIS_GH_USER=<github-username> \
   -e ATLANTIS_GH_TOKEN=<github-personal-access-token> \
   -e ATLANTIS_GH_WEBHOOK_SECRET=<webhook-secret> \
@@ -81,14 +81,15 @@ checks, and more) see the upstream
 ### Persist Atlantis data
 
 Atlantis stores its database, checked-out repositories, Terraform plans, and downloaded Terraform binaries in
-`--data-dir`, which defaults to `~/.atlantis`. In this image, `HOME` is set to `/home/nonroot`, so the data directory
-resolves to `/home/nonroot/.atlantis`. Mount a volume there to persist state (including pull request locks) across
-container restarts:
+`--data-dir`, which defaults to `~/.atlantis`. In this image, `HOME` is set to `/home/atlantis` (with `/home/nonroot`
+symlinked to `/home/atlantis` for backwards compatibility), so the data directory resolves to
+`/home/atlantis/.atlantis`. Mount a volume there to persist state (including pull request locks) across container
+restarts:
 
 ```console
 $ docker run -d --name atlantis \
   -p 127.0.0.1:4141:4141 \
-  -v atlantis-data:/home/nonroot/.atlantis \
+  -v atlantis-data:/home/atlantis/.atlantis \
   -e ATLANTIS_GH_USER=<github-username> \
   -e ATLANTIS_GH_TOKEN=<github-personal-access-token> \
   -e ATLANTIS_GH_WEBHOOK_SECRET=<webhook-secret> \
@@ -107,7 +108,7 @@ $ docker run -d --name atlantis \
 | Terraform tooling  | Bundles Terraform, OpenTofu (`tofu`), and `conftest`                                           | Bundles a hardened Terraform build only; no `tofu` or `conftest`                                                                                                                                                                   |
 | Terraform download | Downloads a matching Terraform at runtime when a repo pins a different `required_version`      | `ATLANTIS_TF_DOWNLOAD` is set to `false`, so the image only ever runs the hardened build it ships. Set it to `true` to restore the upstream behaviour, which fetches the pinned version from releases.hashicorp.com at runtime     |
 | Shell              | Full shell available                                                                           | Minimal `/bin/sh` (dash on Debian, busybox on Alpine) and coreutils, kept so custom workflow `run:` steps and pre/post-workflow hooks work                                                                                         |
-| User               | Runs as `atlantis`, UID 100, GID 1000, with data in `/home/atlantis/.atlantis`                 | Runs as UID 65532 with data in `/home/nonroot/.atlantis`. Re-own existing data to 65532 (or set `fsGroup: 65532`), and set `--data-dir` explicitly if you need the old path                                                        |
+| User               | Runs as `atlantis`, UID 100, GID 1000, with data in `/home/atlantis/.atlantis`                 | Runs as `atlantis`, UID 65532, GID 65532, with data in `/home/atlantis/.atlantis` (`/home/nonroot` is symlinked to `/home/atlantis` for backwards compatibility). Re-own existing data to 65532 (or set `fsGroup: 65532`)          |
 | Health check       | Declares a `HEALTHCHECK` that runs `curl -f http://localhost:4141/healthz`                     | No `HEALTHCHECK`; the runtime image ships no `curl`. Probe `/healthz` from your orchestrator instead                                                                                                                               |
 
 ### Entry point
