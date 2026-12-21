@@ -1,0 +1,473 @@
+Subject: Integrate Keel with the hardened runtime
+
+Origin: DHI-internal
+Description: Align release-scoped resource names, narrow RBAC, and preserve writable data and temporary paths for the read-only container.
+Base-Tree: git https://github.com/keel-hq/keel.git bc640168f020ab1dc89842938d1883886242a40b
+Verify: cmd `dhi def test chart/keel/helm/1.yaml` expect "PASS: TestInstallAndNativeWebhook"
+Forwarded: not-needed (DHI chart integration)
+Drop-When: never: the catalog uses distinct image, security and feature defaults
+
+diff --git a/chart/keel/Chart.yaml b/chart/keel/Chart.yaml
+index c0ab741..7837bad 100644
+--- a/chart/keel/Chart.yaml
++++ b/chart/keel/Chart.yaml
+@@ -1,4 +1,4 @@
+-apiVersion: v1
++apiVersion: v2
+ name: keel
+ description: Open source tool for automating Kubernetes deployment updates.
+ # Increase this version for every chart change. Application releases publish the
+diff --git a/chart/keel/templates/_helpers.tpl b/chart/keel/templates/_helpers.tpl
+index 2138b6a..61a3bbd 100644
+--- a/chart/keel/templates/_helpers.tpl
++++ b/chart/keel/templates/_helpers.tpl
+@@ -10,7 +10,7 @@ Expand the name of the chart.
+ {{- if .Values.rbac.serviceAccount.name -}}
+ {{- .Values.rbac.serviceAccount.name -}}
+ {{- else -}}
+-{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
++{{- include "keel.fullname" . -}}
+ {{- end -}}
+ {{- end -}}
+ 
+@@ -51,20 +51,10 @@ Create chart name and version as used by the chart label.
+ {{- if and .Values.basicauth.enabled (or (empty .Values.basicauth.user) (empty .Values.basicauth.password)) -}}
+ {{- fail "basicauth.enabled=true requires non-empty basicauth.user and basicauth.password" -}}
+ {{- end -}}
+-{{- if eq $mode "external-proxy" -}}
+-{{- if .Values.basicauth.enabled -}}
+-{{- fail "auth.mode=external-proxy conflicts with basicauth.enabled=true" -}}
+-{{- end -}}
+-{{- if not .Values.oauth2Proxy.enabled -}}
+-{{- fail "auth.mode=external-proxy requires oauth2Proxy.enabled=true so the loopback-only Keel listener has an authenticated entrypoint" -}}
+-{{- end -}}
+-{{- if empty .Values.oauth2Proxy.existingSecret -}}
+-{{- fail "auth.mode=external-proxy requires oauth2Proxy.existingSecret" -}}
+-{{- end -}}
+-{{- if not .Values.service.enabled -}}
+-{{- fail "auth.mode=external-proxy requires service.enabled=true; the Service targets oauth2-proxy, never Keel directly" -}}
++{{- if or (eq $mode "external-proxy") .Values.oauth2Proxy.enabled -}}
++{{- fail "OAuth2 Proxy and external-proxy auth mode are not included in this chart" -}}
+ {{- end -}}
+-{{- else if .Values.oauth2Proxy.enabled -}}
+-{{- fail "oauth2Proxy.enabled=true requires auth.mode=external-proxy" -}}
++{{- if .Values.webhookRelay.enabled -}}
++{{- fail "Webhook Relay is not included in this chart; use the native webhook receiver" -}}
+ {{- end -}}
+ {{- end -}}
+diff --git a/chart/keel/templates/clusterrole.yaml b/chart/keel/templates/clusterrole.yaml
+index d217e87..8de5ec4 100644
+--- a/chart/keel/templates/clusterrole.yaml
++++ b/chart/keel/templates/clusterrole.yaml
+@@ -3,7 +3,7 @@
+ apiVersion: rbac.authorization.k8s.io/v1
+ kind: ClusterRole
+ metadata:
+-  name: {{ template "keel.name" . }}
++  name: {{ template "keel.fullname" . }}
+ rules:
+ {{- range .Values.rbac.clusterRole.rules }}
+   - apiGroups: {{ .apiGroups | toYaml | nindent 6 }}
+diff --git a/chart/keel/templates/clusterrolebinding.yaml b/chart/keel/templates/clusterrolebinding.yaml
+index 2e7ad2a..88bdc83 100644
+--- a/chart/keel/templates/clusterrolebinding.yaml
++++ b/chart/keel/templates/clusterrolebinding.yaml
+@@ -3,11 +3,11 @@
+ apiVersion: rbac.authorization.k8s.io/v1
+ kind: ClusterRoleBinding
+ metadata:
+-  name: {{ template "keel.name" . }}
++  name: {{ template "keel.fullname" . }}
+ roleRef:
+   apiGroup: rbac.authorization.k8s.io
+   kind: ClusterRole
+-  name: {{ template "keel.name" . }}
++  name: {{ template "keel.fullname" . }}
+ subjects:
+   - kind: ServiceAccount
+     name: {{ template "serviceAccount.name" . }}
+diff --git a/chart/keel/templates/deployment.yaml b/chart/keel/templates/deployment.yaml
+index 28c6fe6..86ab797 100644
+--- a/chart/keel/templates/deployment.yaml
++++ b/chart/keel/templates/deployment.yaml
+@@ -8,6 +8,7 @@ metadata:
+     app: {{ template "keel.name" . }}
+     chart: {{ template "keel.chart" . }}
+     release: {{ .Release.Name }}
++    app.kubernetes.io/instance: {{ .Release.Name }}
+     heritage: {{ .Release.Service }}
+ spec:
+   replicas: 1
+@@ -20,6 +21,7 @@ spec:
+       labels:
+         app: {{ template "keel.name" . }}
+         release: {{ .Release.Name }}
++        app.kubernetes.io/instance: {{ .Release.Name }}
+ {{- with .Values.podAnnotations }}
+       annotations:
+ {{ toYaml . | indent 8 }}
+@@ -54,10 +56,10 @@ spec:
+ {{- toYaml . | nindent 12 }}
+ {{- end }}
+           volumeMounts:
+-{{- if .Values.persistence.enabled }}
+             - name: storage-logs
+               mountPath: /data
+-{{- end }}
++            - name: tmp
++              mountPath: /tmp
+ {{- if .Values.googleApplicationCredentials }}
+             - name: secret
+               mountPath: "/secret"
+@@ -73,12 +75,6 @@ spec:
+                   fieldPath: metadata.namespace
+             - name: AUTH_MODE
+               value: {{ .Values.auth.mode | quote }}
+-{{- if eq .Values.auth.mode "external-proxy" }}
+-            - name: AUTH_PROXY_USER_HEADER
+-              value: {{ .Values.auth.proxyUserHeader | quote }}
+-            - name: AUTH_PROXY_LOGOUT_URL
+-              value: {{ .Values.auth.proxyLogoutURL | quote }}
+-{{- end }}
+ {{- if .Values.googleApplicationCredentials }}
+             - name: GOOGLE_APPLICATION_CREDENTIALS
+               value: /secret/google-application-credentials.json
+@@ -126,10 +122,14 @@ spec:
+ {{- end }}
+ {{- if .Values.ecr.enabled }}
+             # Enable AWS ECR
++  {{- if .Values.ecr.accessKeyId }}
+             - name: AWS_ACCESS_KEY_ID
+-              value: "{{ .Values.ecr.accessKeyId }}"
++              value: {{ .Values.ecr.accessKeyId | quote }}
++  {{- end }}
++  {{- with (.Values.ecr.region | default .Values.aws.region) }}
+             - name: AWS_REGION
+-              value: "{{ .Values.ecr.region }}"
++              value: {{ . | quote }}
++  {{- end }}
+ {{- end }}
+ {{- if .Values.dockerRegistry.enabled }}
+             - name: DOCKER_REGISTRY_CFG
+@@ -204,7 +204,7 @@ spec:
+             - name: INSECURE_REGISTRY
+               value: "{{ .Values.insecureRegistry }}"
+ {{- end }}
+-{{- if .Values.aws.region }}
++{{- if and .Values.aws.region (not .Values.ecr.enabled) }}
+             - name: AWS_REGION
+               value: "{{ .Values.aws.region }}"
+ {{- end }}
+@@ -222,13 +222,8 @@ spec:
+ {{- if .Values.startupProbe.enabled }}
+           startupProbe:
+             httpGet:
+-{{- if eq .Values.auth.mode "external-proxy" }}
+-              path: /ping
+-              port: 4180
+-{{- else }}
+               path: /healthz
+               port: 9300
+-{{- end }}
+             initialDelaySeconds: {{ .Values.startupProbe.initialDelaySeconds }}
+             periodSeconds: {{ .Values.startupProbe.periodSeconds }}
+             timeoutSeconds: {{ .Values.startupProbe.timeoutSeconds }}
+@@ -236,78 +231,28 @@ spec:
+ {{- end }}
+           livenessProbe:
+             httpGet:
+-{{- if eq .Values.auth.mode "external-proxy" }}
+-              path: /ping
+-              port: 4180
+-{{- else }}
+               path: /healthz
+               port: 9300
+-{{- end }}
+             initialDelaySeconds: 5
+             timeoutSeconds: 10
+           readinessProbe:
+             httpGet:
+-{{- if eq .Values.auth.mode "external-proxy" }}
+-              path: /ready
+-              port: 4180
+-{{- else }}
+               path: /healthz
+               port: 9300
+-{{- end }}
+             initialDelaySeconds: 5
+             timeoutSeconds: 10
+           resources:
+ {{ toYaml .Values.resources | indent 12 }}
+-{{- if .Values.oauth2Proxy.enabled }}
+-        - name: oauth2-proxy
+-          image: "{{ .Values.oauth2Proxy.image.repository }}@{{ .Values.oauth2Proxy.image.digest }}"
+-          imagePullPolicy: {{ .Values.oauth2Proxy.image.pullPolicy }}
+-          args:
+-            - --http-address=0.0.0.0:4180
+-            - --upstream=http://127.0.0.1:9300
+-            - --reverse-proxy=true
+-            - --set-xauthrequest=true
+-            - --pass-user-headers=true
+-{{- range .Values.oauth2Proxy.extraArgs }}
+-            - {{ . | quote }}
+-{{- end }}
+-          envFrom:
+-            - secretRef:
+-                name: {{ .Values.oauth2Proxy.existingSecret | quote }}
+-          ports:
+-            - name: oauth2-proxy
+-              containerPort: 4180
+-          resources:
+-{{ toYaml .Values.oauth2Proxy.resources | indent 12 }}
+-{{- end }}
+-{{- if .Values.webhookRelay.enabled }}
+-        - name: webhookrelayd
+-          image: "{{ .Values.webhookRelay.image.repository }}:{{ .Values.webhookRelay.image.tag }}"
+-          imagePullPolicy: {{ .Values.webhookRelay.image.pullPolicy }}
+-          command: ["/relayd"]
+-          env:
+-            - name: KEY
+-              valueFrom:
+-                secretKeyRef:
+-                  name: {{ template "keel.name" . }}-webhookrelay
+-                  key: key
+-            - name: SECRET
+-              valueFrom:
+-                secretKeyRef:
+-                  name: {{ template "keel.name" . }}-webhookrelay
+-                  key: secret
+-            - name: BUCKET
+-              value: "{{ .Values.webhookRelay.bucket }}"
+-          resources:
+-{{ toYaml .Values.resources | indent 12 }}
+-{{- end }}
+-{{- if or .Values.persistence.enabled .Values.googleApplicationCredentials .Values.extraVolumes }}
+       volumes:
+-{{- if .Values.persistence.enabled }}
+         - name: storage-logs
++{{- if .Values.persistence.enabled }}
+           persistentVolumeClaim:
+             claimName: {{ template "keel.fullname" . }}
++{{- else }}
++          emptyDir: {}
+ {{- end }}
++        - name: tmp
++          emptyDir: {}
+ {{- if .Values.googleApplicationCredentials }}
+         - name: secret
+           secret:
+@@ -315,7 +260,6 @@ spec:
+ {{- end }}
+ {{- if .Values.extraVolumes }}
+ {{ toYaml .Values.extraVolumes | indent 8 }}
+-{{- end }}
+ {{- end }}
+     {{- with .Values.nodeSelector }}
+       nodeSelector:
+diff --git a/chart/keel/templates/ingress.yaml b/chart/keel/templates/ingress.yaml
+index 5441c64..88667d7 100644
+--- a/chart/keel/templates/ingress.yaml
++++ b/chart/keel/templates/ingress.yaml
+@@ -1,4 +1,7 @@
+ {{- if .Values.ingress.enabled -}}
++{{- if not .Values.service.enabled -}}
++{{- fail "ingress.enabled requires service.enabled=true" -}}
++{{- end -}}
+ {{- $fullName := include "keel.fullname" . -}}
+ 
+ {{- if .Values.gcloud.managedCertificates.enabled }}
+@@ -38,9 +41,11 @@ spec:
+   ingressClassName: {{ .Values.ingress.ingressClassName }}
+   {{- end }}
+ {{- if not .Values.ingress.hosts }}
+-  backend:
+-    serviceName: {{ $fullName }}
+-    servicePort: keel
++  defaultBackend:
++    service:
++      name: {{ $fullName }}
++      port:
++        name: keel
+ {{- end }}
+ {{- if .Values.ingress.tls }}
+   tls:
+diff --git a/chart/keel/templates/pod-disruption-budget.yaml b/chart/keel/templates/pod-disruption-budget.yaml
+index fb5c068..9595e53 100644
+--- a/chart/keel/templates/pod-disruption-budget.yaml
++++ b/chart/keel/templates/pod-disruption-budget.yaml
+@@ -13,4 +13,5 @@ spec:
+   selector:
+     matchLabels:
+       app: {{ template "keel.name" . }}
++      release: {{ .Release.Name }}
+ {{- end }}
+diff --git a/chart/keel/templates/pvc.yaml b/chart/keel/templates/pvc.yaml
+index 2d0bdc4..c24d516 100644
+--- a/chart/keel/templates/pvc.yaml
++++ b/chart/keel/templates/pvc.yaml
+@@ -9,7 +9,11 @@ metadata:
+     app.kubernetes.io/instance: {{ .Release.Name }}
+     app.kubernetes.io/managed-by: {{ .Release.Service }}
+ spec:
+-  storageClassName: "{{ .Values.persistence.storageClass }}"
++{{- if eq .Values.persistence.storageClass "-" }}
++  storageClassName: ""
++{{- else if .Values.persistence.storageClass }}
++  storageClassName: {{ .Values.persistence.storageClass | quote }}
++{{- end }}
+   accessModes:
+     - ReadWriteOnce
+   resources:
+diff --git a/chart/keel/templates/role.yaml b/chart/keel/templates/role.yaml
+index 7b3fccd..5dd6a83 100644
+--- a/chart/keel/templates/role.yaml
++++ b/chart/keel/templates/role.yaml
+@@ -3,7 +3,7 @@
+ apiVersion: rbac.authorization.k8s.io/v1
+ kind: Role
+ metadata:
+-  name: {{ template "keel.name" . }}
++  name: {{ template "keel.fullname" . }}
+   namespace: {{ .Release.Namespace }}
+ rules:
+ {{- range .Values.rbac.role.rules }}
+diff --git a/chart/keel/templates/rolebinding.yaml b/chart/keel/templates/rolebinding.yaml
+index c4f853c..ea6588b 100644
+--- a/chart/keel/templates/rolebinding.yaml
++++ b/chart/keel/templates/rolebinding.yaml
+@@ -3,12 +3,12 @@
+ apiVersion: rbac.authorization.k8s.io/v1
+ kind: RoleBinding
+ metadata:
+-  name: {{ template "keel.name" . }}
++  name: {{ template "keel.fullname" . }}
+   namespace: {{ .Release.Namespace }}
+ roleRef:
+   apiGroup: rbac.authorization.k8s.io
+   kind: Role
+-  name: {{ template "keel.name" . }}
++  name: {{ template "keel.fullname" . }}
+ subjects:
+   - kind: ServiceAccount
+     name: {{ template "serviceAccount.name" . }}
+diff --git a/chart/keel/templates/secrets-webhookrelay.yaml b/chart/keel/templates/secrets-webhookrelay.yaml
+deleted file mode 100644
+index 4061d95..0000000
+--- a/chart/keel/templates/secrets-webhookrelay.yaml
++++ /dev/null
+@@ -1,16 +0,0 @@
+-{{- if (and .Values.webhookRelay.enabled .Values.webhookRelay.key .Values.webhookRelay.secret) }}
+-apiVersion: v1
+-kind: Secret
+-metadata:
+-  name: {{ template "keel.name" . }}-webhookrelay
+-  namespace: {{ .Release.Namespace }}
+-  labels:
+-    app: {{ template "keel.name" . }}
+-    chart: {{ template "keel.chart" . }}
+-    release: {{ .Release.Name }}
+-    heritage: {{ .Release.Service }}
+-type: Opaque
+-data:
+-  key: {{ .Values.webhookRelay.key | b64enc }}
+-  secret:  {{ .Values.webhookRelay.secret | b64enc }}
+-{{- end }}
+diff --git a/chart/keel/templates/service.yaml b/chart/keel/templates/service.yaml
+index 2a27efe..859c63b 100644
+--- a/chart/keel/templates/service.yaml
++++ b/chart/keel/templates/service.yaml
+@@ -2,7 +2,7 @@
+ apiVersion: v1
+ kind: Service
+ metadata:
+-  name: {{ template "keel.name" . }}
++  name: {{ template "keel.fullname" . }}
+   namespace: {{ .Release.Namespace }}
+   labels:
+     app: {{ template "keel.name" . }}
+@@ -25,11 +25,12 @@ spec:
+   ports:
+     - port: {{ .Values.service.externalPort }}
+   {{- if or (ne .Values.service.type "ClusterIP") (ne .Values.service.clusterIP "None") }}
+-      targetPort: {{ ternary 4180 9300 (eq .Values.auth.mode "external-proxy") }}
++      targetPort: 9300
+   {{- end }}
+       protocol: TCP
+       name: keel
+   selector:
+     app: {{ template "keel.name" . }}
++    release: {{ .Release.Name }}
+   sessionAffinity: None
+ {{- end }}
+diff --git a/chart/keel/values.yaml b/chart/keel/values.yaml
+index f92f012..28eb66f 100644
+--- a/chart/keel/values.yaml
++++ b/chart/keel/values.yaml
+@@ -252,52 +252,21 @@ rbac:
+   clusterRole:
+     create: true
+     rules:
+-    - apiGroups:
+-        - ""
+-      resources:
+-        - namespaces
+-        - nodes
+-      verbs:
+-        - get
+-        - watch
+-        - list
+-    - apiGroups:
+-        - ""
+-      resources:
+-        - secrets
+-      verbs:
+-        - get
+-        - watch
+-        - list
+-    - apiGroups:
+-        - ""
+-        - extensions
+-        - apps
+-        - batch
+-      resources:
+-        - pods
+-        - replicasets
+-        - replicationcontrollers
+-        - statefulsets
+-        - deployments
+-        - daemonsets
+-        - jobs
+-        - cronjobs
+-      verbs:
+-        - get
+-        - delete 
+-        - watch
+-        - list
+-        - update
+-    - apiGroups:
+-        - ""
+-      resources:
+-        - configmaps
+-        - pods/portforward
+-      verbs:
+-        - get
+-        - create
+-        - update
++      - apiGroups: ["apps"]
++        resources: ["deployments", "statefulsets", "daemonsets"]
++        verbs: ["get", "list", "watch", "update", "patch"]
++      - apiGroups: ["apps"]
++        resources: ["replicasets"]
++        verbs: ["get", "list", "watch"]
++      - apiGroups: ["batch"]
++        resources: ["cronjobs"]
++        verbs: ["get", "list", "watch", "update"]
++      - apiGroups: [""]
++        resources: ["namespaces", "nodes", "pods", "secrets"]
++        verbs: ["get", "list", "watch"]
++      - apiGroups: [""]
++        resources: ["events"]
++        verbs: ["create", "patch", "update"]
+   role:
+     create: false
+ 
