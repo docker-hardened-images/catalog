@@ -1,0 +1,113 @@
+# syntax=dhi.io/build:2-helm3
+
+name: Logging Operator Helm chart 6.x
+image: dhi.io/logging-operator-chart
+variant: helm
+tags:
+  - 6.10.0
+platforms:
+  - linux/amd64
+vars:
+  CHART_COMMIT_SHA: 0c3ddd965f067776af87045bada28667d5fe901c
+  CHART_HELM_NAME: logging-operator-chart
+  DHI_NAMESPACE: dhi
+  DHI_PREFIX: ""
+  DHI_REGISTRY: dhi.io
+  DHI_SKIP_CONTEXT_COPY: "true"
+  HELM_VERSION: 4.1.4-2
+  LOGGING_OPERATOR_REFERENCE: dhi/logging-operator:6.10.0-debian13@sha256:c67c06d4ccb21c8f6e636e2c2ee9b417b1dfb0725234ab3080adc79c4ef4a80a
+  SEMVER_MAJOR_MINOR_VERSION: "6.10"
+  SEMVER_MAJOR_VERSION: "6"
+  SEMVER_VERSION: 6.10.0
+  VERSION: 6.10.0
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  builds:
+    - name: logging-operator
+      work-dir: ${source.dir}/upstream/charts/logging-operator
+      contents:
+        packages:
+          - bash
+          - ca-certificates
+          - coreutils
+          - helm=4.1.4-2
+          - yq-go
+        files:
+          - url: git+https://github.com/kube-logging/logging-operator.git#6.10.0
+            checksum: 0c3ddd965f067776af87045bada28667d5fe901c
+            path: ${source.dir}/upstream
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: remove excluded templates and dependency artifacts
+          runs: |
+            set -eux -o pipefail
+
+            for path in Chart.lock charts/logging-operator-crds templates/logging templates/crds.yaml templates/test_receiver.yaml values-logging-example.yaml; do
+              if ! test -e "$path"; then
+                printf 'Expected upstream logging-operator chart path is missing: %s\n' "$path" >&2
+                exit 1
+              fi
+            done
+            rm -r charts/logging-operator-crds templates/logging
+            rm Chart.lock templates/crds.yaml templates/test_receiver.yaml values-logging-example.yaml
+        - name: prepare chart
+          uses: helm/rudder@v1
+          with:
+            chart:
+              appRef: logging-operator
+              chartVersion: 6.10.0
+              cleanRemovedDependencies: true
+              dependencies: []
+              description: Docker Hardened Images Helm chart for Logging Operator
+              images:
+                - name: logging-operator
+                  ref: dhi/logging-operator:6.10.0-debian13@sha256:c67c06d4ccb21c8f6e636e2c2ee9b417b1dfb0725234ab3080adc79c4ef4a80a
+              name: logging-operator-chart
+              notes: ${source.dir}/config/NOTES.txt
+              sourceUrl: https://github.com/kube-logging/logging-operator/tree/0c3ddd965f067776af87045bada28667d5fe901c/charts/logging-operator
+              upstreamMaintainer: Kube Logging
+            cmd: prepare
+            registry: dhi.io
+        - name: remove excluded configuration
+          uses: yq/patch@v1
+          with:
+            file: values.yaml
+            patches:
+              - del(.["logging-operator-crds"], .["telemetry-controller"], .createCustomResource, .logging, .testReceiver)
+        - name: relocate and harden chart
+          uses: helm/rudder@v1
+          with:
+            cmd: patch
+            patches:
+              from: ${source.dir}/config
+              mappings:
+                - file: templates/deployment.yaml
+                  raw: |-
+                    {{- if .Values.image.digest }}
+                              image: "{{ $repository }}@{{ .Values.image.digest }}"
+                              {{- else }}
+                              image: "{{ $repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+                              {{- end }}
+                  replaceWith: 'image: {{ ternary (printf "%s@%s" $repository .Values.image.digest) (printf "%s:%s" $repository (.Values.image.tag | default .Chart.AppVersion)) (not (empty .Values.image.digest)) | quote }}'
+            process-templates: true
+            registry: dhi.io
+        - name: lint
+          uses: helm/cmd@v1
+          with:
+            chart: .
+            cmd: lint .
+        - name: package
+          uses: helm/package@v1
+          with:
+            chart: .
+      paths:
+        - type: directory
+          path: ${source.dir}/config
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: chart/logging-operator/config
