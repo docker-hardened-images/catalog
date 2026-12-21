@@ -1,0 +1,136 @@
+Subject: Adapt data-prepper source-crawler and SaaS clients to Spring Framework 6 status code API
+Origin: DHI-internal (data-prepper Spring 6 migration)
+Base-Tree: git https://github.com/opensearch-project/data-prepper bf5ef7bf0ccec03424d393cf477a2c377a27e7f0
+Verify: cmd `dhi def test package/main/data-prepper/debian-13/2.yaml` expect "PASS"
+Forwarded: not-needed (DHI build-time dependency pins; applied after cve-bumps.patch)
+Drop-When: never: re-check on each Spring bump; drop once upstream adopts Spring 6 API
+
+Spring Framework 6 changed ResponseEntity/HttpStatusCodeException#getStatusCode()
+to return HttpStatusCode instead of the HttpStatus enum. Required by the Spring
+Framework 6.2.19 bump in cve-bumps.patch. Each call site converts the value via
+HttpStatus.resolve(code.value()), which keeps the enum comparisons and reason
+phrase keys used by the retry and metrics code. The resolve() result is
+null-safe for codes outside the enum.
+
+diff --git a/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/AtlassianRestClient.java b/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/AtlassianRestClient.java
+index 5eb2a25ff..fdf9aa8ce 100644
+--- a/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/AtlassianRestClient.java
++++ b/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/AtlassianRestClient.java
+@@ -62,7 +62,7 @@ public class AtlassianRestClient {
+             try {
+                 return restTemplate.getForEntity(uri, responseType);
+             } catch (HttpClientErrorException ex) {
+-                HttpStatus statusCode = ex.getStatusCode();
++                HttpStatus statusCode = HttpStatus.resolve(ex.getStatusCode().value());
+                 String statusMessage = ex.getMessage();
+                 log.error(NOISY, "HTTP client error while getting response from search API. Status: {}", statusCode, ex);
+                 if (statusCode == HttpStatus.FORBIDDEN) {
+diff --git a/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/auth/AtlassianOauthConfig.java b/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/auth/AtlassianOauthConfig.java
+index c66f8ac24..6652d7c0d 100644
+--- a/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/auth/AtlassianOauthConfig.java
++++ b/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/auth/AtlassianOauthConfig.java
+@@ -142,7 +142,7 @@ public class AtlassianOauthConfig implements AtlassianAuthConfig {
+             } catch (HttpClientErrorException ex) {
+                 this.expireTime = Instant.ofEpochMilli(0);
+                 this.expiresInSeconds = 0;
+-                HttpStatus statusCode = ex.getStatusCode();
++                HttpStatus statusCode = HttpStatus.resolve(ex.getStatusCode().value());
+                 log.error("Failed to renew access token. Status code: {}, Error Message: {}",
+                         statusCode, ex.getMessage());
+                 if (statusCode == HttpStatus.FORBIDDEN || statusCode == HttpStatus.UNAUTHORIZED) {
+diff --git a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeAuthClient.java b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeAuthClient.java
+index 87ccab534..c452e1087 100644
+--- a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeAuthClient.java
++++ b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeAuthClient.java
+@@ -88,7 +88,7 @@ public class CrowdStrikeAuthClient {
+                     return;
+                 } catch (HttpClientErrorException ex) {
+                     this.expireTime = Instant.ofEpochMilli(0);
+-                    HttpStatus statusCode = ex.getStatusCode();
++                    HttpStatus statusCode = HttpStatus.resolve(ex.getStatusCode().value());
+                     String statusMessage = ex.getMessage();
+                     log.error("Failed to acquire access token. Status code: {}, Error Message: {}",
+                             statusCode, statusMessage);
+diff --git a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeRestClient.java b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeRestClient.java
+index 81ec6cfd1..548d09073 100644
+--- a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeRestClient.java
++++ b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeRestClient.java
+@@ -72,7 +72,7 @@ public class CrowdStrikeRestClient {
+             try {
+                 return restTemplate.exchange(uri, HttpMethod.GET, requestEntity, responseType);
+             } catch (HttpClientErrorException ex) {
+-                HttpStatus statusCode = ex.getStatusCode();
++                HttpStatus statusCode = HttpStatus.resolve(ex.getStatusCode().value());
+                 String statusMessage = ex.getMessage();
+                 log.error("An exception has occurred while getting response from search API  {}", ex.getMessage());
+                 if (statusCode == HttpStatus.FORBIDDEN) {
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/metrics/VendorAPIMetricsRecorder.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/metrics/VendorAPIMetricsRecorder.java
+index b6dca199b..038da3dd6 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/metrics/VendorAPIMetricsRecorder.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/metrics/VendorAPIMetricsRecorder.java
+@@ -469,7 +469,7 @@ public class VendorAPIMetricsRecorder {
+     public void recordError(Exception exception) {
+         if (exception instanceof HttpClientErrorException) {
+             HttpClientErrorException httpE = (HttpClientErrorException) exception;
+-            HttpStatus status = httpE.getStatusCode();
++            HttpStatus status = HttpStatus.resolve(httpE.getStatusCode().value());
+             
+             if (HttpStatus.FORBIDDEN == status || HttpStatus.UNAUTHORIZED == status) {
+                 requestAccessDeniedCounter.increment();
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/MetricsHelper.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/MetricsHelper.java
+index 5edfdcc06..496dfcd16 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/MetricsHelper.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/MetricsHelper.java
+@@ -78,10 +78,12 @@ public class MetricsHelper {
+         Optional<String> statusCode = Optional.empty();
+         if (ex instanceof HttpClientErrorException) {
+             HttpClientErrorException httpE = (HttpClientErrorException) ex;
+-            statusCode = Optional.ofNullable(httpE.getStatusCode().getReasonPhrase());
++            statusCode = Optional.ofNullable(HttpStatus.resolve(httpE.getStatusCode().value()))
++                    .map(HttpStatus::getReasonPhrase);
+         } else if (ex instanceof HttpServerErrorException) {
+             HttpServerErrorException httpE = (HttpServerErrorException) ex;
+-            statusCode = Optional.ofNullable(httpE.getStatusCode().getReasonPhrase());
++            statusCode = Optional.ofNullable(HttpStatus.resolve(httpE.getStatusCode().value()))
++                    .map(HttpStatus::getReasonPhrase);
+         } else if (ex instanceof SecurityException) { // FORBIDDEN throws SecurityException in RetryHandler
+             statusCode = Optional.ofNullable(HttpStatus.FORBIDDEN.getReasonPhrase());
+         } // ignore for others
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryStrategy.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryStrategy.java
+index e3a47dc56..eabadda61 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryStrategy.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryStrategy.java
+@@ -44,9 +44,9 @@ public interface RetryStrategy {
+ 
+     static Optional<HttpStatus> getStatusCode(final Exception ex) {
+         if (ex instanceof HttpClientErrorException) {
+-            return Optional.of(((HttpClientErrorException) ex).getStatusCode());
++            return Optional.ofNullable(HttpStatus.resolve(((HttpClientErrorException) ex).getStatusCode().value()));
+         } else if (ex instanceof HttpServerErrorException) {
+-            return Optional.of(((HttpServerErrorException) ex).getStatusCode());
++            return Optional.ofNullable(HttpStatus.resolve(((HttpServerErrorException) ex).getStatusCode().value()));
+         }
+         return Optional.empty();
+     }
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/test/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryHandlerTest.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/test/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryHandlerTest.java
+index 114cf2f15..913adb5d2 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/test/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryHandlerTest.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/test/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryHandlerTest.java
+@@ -166,7 +166,7 @@ class RetryHandlerTest {
+         final HttpServerErrorException exception = assertThrows(HttpServerErrorException.class,
+                 () -> retryHandler.executeWithRetry(operation, credentialRenewal));
+ 
+-        assertThat(exception.getStatusCode(), equalTo(HttpStatus.SERVICE_UNAVAILABLE));
++        assertThat(exception.getStatusCode().value(), equalTo(HttpStatus.SERVICE_UNAVAILABLE.value()));
+         verify(statusCodeHandler, times(MAX_RETRIES)).handleStatusCode(
+                 any(HttpServerErrorException.class), anyInt(), eq(credentialRenewal));
+     }
+@@ -339,7 +339,7 @@ class RetryHandlerTest {
+         final HttpServerErrorException exception = assertThrows(HttpServerErrorException.class,
+                 () -> handlerWithLimitedRetries.executeWithRetry(operation, credentialRenewal));
+ 
+-        assertThat(exception.getStatusCode(), equalTo(HttpStatus.INTERNAL_SERVER_ERROR));
++        assertThat(exception.getStatusCode().value(), equalTo(HttpStatus.INTERNAL_SERVER_ERROR.value()));
+         verify(statusCodeHandler, times(2)).handleStatusCode(any(HttpServerErrorException.class),
+                 anyInt(), eq(credentialRenewal));
+     }
