@@ -1,0 +1,346 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-kubevirt-gpu-device-plugin
+variant: runtime
+tags:
+  - 1.6.1
+  - 1.6.1-r0
+  - 1.6.1-debian13
+  - 1.6.1-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2022-02-23"
+vars:
+  COMMIT_SHA: 3abe1ff1dfb83fdd1a177ef344b3def40f9c8c45
+  GO_RELEASE: 1.26.12
+  GOLANG_MAJOR_MINOR_VERSION: "1.26"
+  GOLANG_VERSION: 1.26.12-3
+  PACKAGE_NAME: kubevirt-gpu-device-plugin-1
+  PCI_IDS_SHA256: a96cd22db83c10d9141ecd7b14325ed9c936de5ef01d78e7e7e43f070184270b
+  PCI_IDS_VERSION: 2025.07.11
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.6"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.6.1
+  VERSION: 1.6.1
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: kubevirt-gpu-device-plugin-1
+      work-dir: /go/src/kubevirt-gpu-device-plugin
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - bash
+          - build-essential
+          - ca-certificates-bundle
+          - coreutils
+          - diffutils
+          - findutils
+          - grep
+          - jq
+          - libc6-dev
+          - mawk
+          - sed
+          - golang-1.26=1.26.12-3
+          - golang-1.26-oci-config=1.26.12-3
+        files:
+          - url: git+https://github.com/NVIDIA/kubevirt-gpu-device-plugin.git#v1.6.1
+            checksum: 3abe1ff1dfb83fdd1a177ef344b3def40f9c8c45
+            path: /go/src/kubevirt-gpu-device-plugin
+            spdx:
+              name: kubevirt-gpu-device-plugin
+              version: 1.6.1
+              packages:
+                - name: kubevirt-gpu-device-plugin
+                  purl: pkg:golang/kubevirt-gpu-device-plugin@1.6.1
+                  license: BSD-3-Clause
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.12/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.12/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            vendor: true
+        - uses: go/hermetic@v1
+        - name: test
+          environment:
+            CGO_ENABLED: "1"
+          runs: |
+            set -eux -o pipefail
+
+            go test -count=1 ./pkg/...
+        - name: build
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -w
+            output: ${target.dir}/usr/bin/nvidia-kubevirt-gpu-device-plugin
+            packages: ./cmd
+        - name: build dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -w
+            output: ${target.dir}/usr/bin/nvidia-kubevirt-gpu-device-plugin-dev
+            packages: ./cmd
+            strip: false
+        - name: verify build info
+          environment:
+            FIPS: "false"
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/nvidia-kubevirt-gpu-device-plugin
+            devbin=${target.dir}/usr/bin/nvidia-kubevirt-gpu-device-plugin-dev
+            test -x "$runtime"
+            test -x "$devbin"
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+            cat /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt
+
+            for info in /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt; do
+              test "$(head -n 1 "$info" | sed 's/^.*: //')" = "go1.26.12"
+              grep -qP '^\tbuild\tCGO_ENABLED=1$' "$info"
+              if grep -F -- '-X ' "$info"; then
+                echo "the build must not inject -X flags" >&2
+                exit 1
+              fi
+              if [ "$FIPS" = true ]; then
+                grep -qP '^\tbuild\tGOFIPS140=v1\.0\.0(-[0-9a-f]+)?$' "$info"
+                grep -qP '^\tbuild\tDefaultGODEBUG=.*fips140=on' "$info"
+              elif grep -E 'GOFIPS140=|fips140=on' "$info"; then
+                echo "the base build must not enable FIPS 140-3 mode" >&2
+                exit 1
+              fi
+            done
+            grep -qF -- '-trimpath=true' /tmp/runtime-buildinfo.txt
+            if grep -E -- '-ldflags=.*-(s|w)( |"|$)' /tmp/dev-buildinfo.txt; then
+              echo "the -dev build must keep its symbols and DWARF" >&2
+              exit 1
+            fi
+            if grep -F -- '-trimpath=true' /tmp/dev-buildinfo.txt; then
+              echo "the -dev build must keep its source paths" >&2
+              exit 1
+            fi
+            go tool nm "$runtime" > /dev/null
+            go tool nm "$devbin" > /dev/null
+            readelf -S --wide "$runtime" > /tmp/runtime-sections.txt
+            readelf -S --wide "$devbin" > /tmp/dev-sections.txt
+            if grep -qF '.debug_info' /tmp/runtime-sections.txt; then
+              echo "the runtime build must be linked with -w" >&2
+              exit 1
+            fi
+            grep -qF '.debug_info' /tmp/dev-sections.txt
+
+            for bin in "$runtime" "$devbin"; do
+              if [ "$FIPS" = true ]; then
+                grep -qaF 'crypto/internal/fips140/v1.0.0' "$bin"
+              elif grep -qaF 'crypto/internal/fips140/v1.0.0' "$bin"; then
+                echo "$bin embeds the frozen FIPS module" >&2
+                exit 1
+              fi
+            done
+
+            binmods() {
+              go version -m "$1" | awk '
+                $1 == "dep" { n++; path[n] = $2; ver[n] = $3; next }
+                $1 == "=>" && n > 0 {
+                  if ($2 != path[n]) { print "path-changing replace: " path[n] " => " $2 > "/dev/stderr"; bad = 1 }
+                  ver[n] = $3
+                  next
+                }
+                END { for (i = 1; i <= n; i++) print path[i], ver[i]; exit bad }
+              ' | LC_ALL=C sort -u
+            }
+            binmods "$runtime" > /tmp/bin-mods.txt
+            binmods "$devbin" > /tmp/dev-mods.txt
+            test -s /tmp/bin-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dev-mods.txt
+            grep -qxF 'golang.org/x/net v0.64.0' /tmp/bin-mods.txt
+
+            CGO_ENABLED=1 go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}}{{end}}{{end}}' ./cmd \
+              | awk 'NF' | LC_ALL=C sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+        - name: check pci.ids
+          runs: |
+            set -eux -o pipefail
+
+            test "$(sha256sum utils/pci.ids | cut -d' ' -f1)" = "a96cd22db83c10d9141ecd7b14325ed9c936de5ef01d78e7e7e43f070184270b"
+            grep -qxP '#\tVersion: \Q2025.07.11\E' utils/pci.ids
+            grep -qxF 'var pciIdsFilePath = "/usr/pci.ids"' pkg/device_plugin/device_plugin.go
+        - name: pci.ids sbom
+          uses: spdx@v1
+          with:
+            license: GPL-2.0-or-later OR BSD-3-Clause
+            name: pci.ids
+            purl: pkg:generic/pci.ids@2025.07.11
+            version: 2025.07.11
+        - name: stage notices, sbom and data
+          environment:
+            OUTPUT: kubevirt-gpu-device-plugin-1
+          runs: |
+            set -eux -o pipefail
+
+            notices=/tmp/THIRD_PARTY_NOTICES.txt
+
+            section() {
+              printf '\n================================================================================\n'
+              printf '%s\n' "$1"
+              printf '================================================================================\n'
+            }
+            emit_dir() {
+              find "$2" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' -o -iname 'AUTHORS*' \) \
+                | LC_ALL=C sort > /tmp/notice-files.txt
+              if [ ! -s /tmp/notice-files.txt ]; then
+                echo "no license text for $1 in $2" >&2
+                exit 1
+              fi
+              if grep -qF 'Apache License' "$2"/LICENSE*; then
+                echo Apache-2.0 >> /tmp/license-families.txt
+              elif grep -qF 'Redistribution and use in source and binary forms' "$2"/LICENSE* \
+                && grep -qiE 'Neither the name of .* nor the names of' "$2"/LICENSE*; then
+                echo BSD-3-Clause >> /tmp/license-families.txt
+              else
+                echo "unclassified license for $1" >&2
+                exit 1
+              fi
+              section "$1"
+              while read -r f; do
+                printf '\n--- %s ---\n\n' "$(basename "$f")"
+                cat "$f"
+              done < /tmp/notice-files.txt
+            }
+
+            test "$(go env GOVERSION)" = "go1.26.12"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+            test -s /go/src/go-license/PATENTS
+            awk '/^### pci\.ids$/ { found = 1 } found' THIRD_PARTY_NOTICES.md > /tmp/pci-ids-notice.md
+            grep -qF "SHA-256: \`a96cd22db83c10d9141ecd7b14325ed9c936de5ef01d78e7e7e43f070184270b\`" /tmp/pci-ids-notice.md
+            grep -qF 'Chosen license: BSD-3-Clause' /tmp/pci-ids-notice.md
+            : > /tmp/license-families.txt
+
+            {
+              printf 'Third-party notices for kubevirt-gpu-device-plugin v%s\n' "1.6.1"
+              printf '(/usr/bin/nvidia-kubevirt-gpu-device-plugin and /usr/pci.ids).\n'
+              printf 'Each section reproduces the license and notice files of one component compiled\n'
+              printf 'into the binary or shipped beside it: the Go standard library, every Go module\n'
+              printf 'in the binary'"'"'s build info, and the PCI ID database. kubevirt-gpu-device-plugin\n'
+              printf 'itself is licensed under BSD-3-Clause; see LICENSE next to this file.\n'
+
+              section "Go standard library and runtime go1.26.12"
+              printf '\n--- LICENSE ---\n\n'
+              cat /go/src/go-license/LICENSE
+              printf '\n--- PATENTS ---\n\n'
+              cat /go/src/go-license/PATENTS
+
+              while read -r path version; do
+                emit_dir "$path@$version" "vendor/$path"
+              done < /tmp/bin-mods.txt
+
+              section "pci.ids 2025.07.11 (/usr/pci.ids)"
+              printf '\nAs published by NVIDIA in THIRD_PARTY_NOTICES.md at v%s:\n\n' "1.6.1"
+              cat /tmp/pci-ids-notice.md
+            } > "$notices"
+
+            test "$(LC_ALL=C sort -u /tmp/license-families.txt | tr '\n' ' ')" = 'Apache-2.0 BSD-3-Clause '
+            test "$(grep -c '^--- LICENSE ---$' "$notices")" -eq "$(($(wc -l < /tmp/bin-mods.txt) + 1))"
+
+            jq -s '. as $all | $all[0] | .packages = ([$all[].packages // []] | add)' \
+              /opt/docker/sbom/kubevirt-gpu-device-plugin/.spdx.kubevirt-gpu-device-plugin.json \
+              /opt/docker/sbom/pci.ids/.spdx.pci.ids.json \
+              | jq --arg sum "a96cd22db83c10d9141ecd7b14325ed9c936de5ef01d78e7e7e43f070184270b" '(.packages[] | select(.name == "pci.ids")) |= . + {checksums: [{algorithm: "SHA256", checksumValue: $sum}]}' \
+                > /tmp/sbom.json
+            jq -r '.packages[] | [(.externalRefs[]? | select(.referenceType == "purl") | .referenceLocator), .licenseDeclared] | @tsv' /tmp/sbom.json \
+              | LC_ALL=C sort > /tmp/sbom-rows.tsv
+            cat /tmp/sbom-rows.tsv
+            printf 'pkg:generic/pci.ids@%s\tGPL-2.0-or-later OR BSD-3-Clause\npkg:golang/kubevirt-gpu-device-plugin@%s\tBSD-3-Clause\n' "2025.07.11" "1.6.1" \
+              | diff - /tmp/sbom-rows.tsv
+
+            install -D -m 0644 utils/pci.ids "${target.dir}/usr/pci.ids"
+            install -D -m 0644 utils/pci.ids "${target.dir}/usr/pci.ids-dev"
+            for name in "$OUTPUT" "$OUTPUT-dev"; do
+              install -D -m 0644 LICENSE "${target.dir}/usr/share/licenses/$name/LICENSE"
+              install -D -m 0644 "$notices" "${target.dir}/usr/share/licenses/$name/THIRD_PARTY_NOTICES.txt"
+              install -D -m 0644 /tmp/sbom.json "${target.dir}/opt/docker/sbom/$name/.spdx.$name.json"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            commit: 3abe1ff1dfb83fdd1a177ef344b3def40f9c8c45
+            deb:
+              conflicts:
+                - kubevirt-gpu-device-plugin-1-dev
+                - kubevirt-gpu-device-plugin-1-fips
+                - kubevirt-gpu-device-plugin-1-fips-dev
+              replaces:
+                - kubevirt-gpu-device-plugin-1-dev
+                - kubevirt-gpu-device-plugin-1-fips
+                - kubevirt-gpu-device-plugin-1-fips-dev
+            depends:
+              - libc6
+            description: NVIDIA device plugin that advertises passthrough GPUs and vGPUs to KubeVirt virtual machines
+            files:
+              - usr/bin/nvidia-kubevirt-gpu-device-plugin
+              - usr/pci.ids
+              - usr/share/licenses/kubevirt-gpu-device-plugin-1
+              - opt/docker/sbom/kubevirt-gpu-device-plugin-1
+            formats:
+              - deb
+            license: BSD-3-Clause AND Apache-2.0 AND (GPL-2.0-or-later OR BSD-3-Clause)
+            name: kubevirt-gpu-device-plugin-1
+            rel: 0
+            subpackages:
+              - deb:
+                  conflicts:
+                    - kubevirt-gpu-device-plugin-1
+                    - kubevirt-gpu-device-plugin-1-fips
+                    - kubevirt-gpu-device-plugin-1-fips-dev
+                  replaces:
+                    - kubevirt-gpu-device-plugin-1
+                    - kubevirt-gpu-device-plugin-1-fips
+                    - kubevirt-gpu-device-plugin-1-fips-dev
+                depends:
+                  - libc6
+                description: NVIDIA KubeVirt GPU device plugin debug build with symbols and DWARF
+                files:
+                  - path: usr/bin/nvidia-kubevirt-gpu-device-plugin
+                    source: usr/bin/nvidia-kubevirt-gpu-device-plugin-dev
+                  - path: usr/pci.ids
+                    source: usr/pci.ids-dev
+                  - usr/share/licenses/kubevirt-gpu-device-plugin-1-dev
+                  - opt/docker/sbom/kubevirt-gpu-device-plugin-1-dev
+                name: kubevirt-gpu-device-plugin-1-dev
+            url: https://github.com/NVIDIA/kubevirt-gpu-device-plugin
+            version: 1.6.1
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
