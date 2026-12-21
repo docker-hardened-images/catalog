@@ -262,6 +262,11 @@ their tag.
   - Include a shell and package manager
   - Are used to build or compile applications
 
+- The `fips` and `fips-dev` variants use a FIPS 140-validated OpenSSL module. Python's `ssl` and `hashlib` and the
+  `cryptography` package use the provider. MD5, Ed25519 and X25519 are refused, and TLS cannot negotiate
+  ChaCha20-Poly1305. The app uses the FIPS RNG for CSRF cookies without changing its cookie or header behavior. In
+  custom Python code, BLAKE2, `hashlib.md5(usedforsecurity=False)` and `secrets` run outside the provider.
+
 To view the image variants and get more information about them, select the Tags tab for this repository, and then select
 a tag.
 
