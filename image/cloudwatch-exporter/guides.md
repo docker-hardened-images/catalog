@@ -15,7 +15,8 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 This image runs the [Prometheus CloudWatch Exporter](https://github.com/prometheus/cloudwatch_exporter) on the Eclipse
 Temurin 25 JRE. It serves metrics on port 9106 and reads its configuration from `/config/config.yml`, with the same
 entrypoint and default command as the upstream `prom/cloudwatch-exporter` image. Tags without a distro suffix, such as
-`0` or `0.19.0`, are Debian 13; Alpine 3.24 tags contain `alpine`, such as `0-alpine`.
+`0` or `0.19.0`, are Debian 13; Alpine 3.24 tags contain `alpine`, such as `0-alpine`. FIPS tags contain `fips`, such as
+`0-fips` or `0-alpine-fips`; see [Use the FIPS variants](#use-the-fips-variants).
 
 The image already bundles the Java runtime, so you don't need to install one. If you copy the exporter JAR,
 `/usr/share/cloudwatch-exporter/cloudwatch_exporter.jar`, out of the image to run it elsewhere, use Java 17 or later.
@@ -90,7 +91,8 @@ $ docker run --rm -v "$(pwd)/config.yml:/config/config.yml:ro" \
 ```
 
 The command prints `OK` and exits with `0` for a valid file, and prints `Invalid configuration: ...` and exits with `1`
-otherwise.
+otherwise. On FIPS variants, the JVM first writes the `JDK_JAVA_OPTIONS` and `JAVA_TOOL_OPTIONS` it picked up to
+standard error.
 
 ### Reload the configuration
 
@@ -142,10 +144,11 @@ command, or pass the credentials as environment variables instead.
 
 ### Use AWS FIPS endpoints
 
-This image has no FIPS variant. The AWS SDK setting `AWS_USE_FIPS_ENDPOINT=true` only makes the exporter call the AWS
-FIPS endpoint `monitoring-fips.<region>.amazonaws.com`. It doesn't make the exporter or its Java runtime FIPS validated.
-AWS offers this endpoint only in some regions, such as `us-east-1`, so set `region` in the configuration file
-accordingly. In other regions, such as `eu-west-1`, scrapes fail and the log shows an `UnknownHostException`.
+The AWS SDK setting `AWS_USE_FIPS_ENDPOINT=true` makes the exporter call the AWS FIPS endpoint
+`monitoring-fips.<region>.amazonaws.com`. It selects the endpoint only; the exporter's own TLS connection uses FIPS
+validated cryptography only in the [FIPS variants](#use-the-fips-variants), so use both together. AWS offers this
+endpoint only in some regions, such as `us-east-1`, so set `region` in the configuration file accordingly. In other
+regions, such as `eu-west-1`, scrapes fail and the log shows an `UnknownHostException`.
 
 ```bash
 $ docker run -d --name cloudwatch-exporter -p 9106:9106 \
@@ -153,7 +156,7 @@ $ docker run -d --name cloudwatch-exporter -p 9106:9106 \
   -e AWS_ACCESS_KEY_ID=<access-key-id> \
   -e AWS_SECRET_ACCESS_KEY=<secret-access-key> \
   -e AWS_USE_FIPS_ENDPOINT=true \
-  dhi.io/cloudwatch-exporter:0
+  dhi.io/cloudwatch-exporter:0-fips
 ```
 
 ### Trust a private certificate authority
@@ -174,6 +177,42 @@ COPY --from=truststore /usr/lib/jvm/temurin-25/lib/security/cacerts /usr/lib/jvm
 ```
 
 The public CA certificates stay in the trust store. Rebuild the image when you update to a new image tag.
+
+FIPS variants read a BCFKS trust store instead: `/usr/lib/bouncycastle/cacerts.bcfks` on Debian and
+`/usr/lib/jvm/temurin-25/lib/security/cacerts.bcfks` on Alpine, with the password `changeit`. Import into it with the
+Bouncy Castle FIPS provider, from a `fips-dev` stage of the same distro, and copy it into the matching `fips` tag. For
+Debian:
+
+```dockerfile
+FROM dhi.io/cloudwatch-exporter:0-fips-dev AS truststore
+COPY my-ca.crt /tmp/my-ca.crt
+RUN keytool -importcert -noprompt -alias my-private-ca -file /tmp/my-ca.crt \
+      -keystore /usr/lib/bouncycastle/cacerts.bcfks -storetype BCFKS -storepass changeit \
+      -providerclass org.bouncycastle.jcajce.provider.BouncyCastleFipsProvider \
+      -providerpath /usr/lib/bouncycastle/current/bc-fips.jar
+
+FROM dhi.io/cloudwatch-exporter:0-fips
+COPY --from=truststore /usr/lib/bouncycastle/cacerts.bcfks /usr/lib/bouncycastle/cacerts.bcfks
+```
+
+For Alpine, use `0-alpine-fips-dev` and `0-alpine-fips`, and the Alpine store path in `-keystore` and `COPY`.
+
+### Use the FIPS variants
+
+FIPS variants run the exporter's JVM with the Bouncy Castle FIPS provider first, in approved-only mode, so the TLS
+connections to AWS and the request signing use FIPS validated cryptography. The TLS client offers only approved cipher
+suites: against an endpoint that accepts only a non-approved suite, such as ChaCha20-Poly1305, the scrape fails with
+`cloudwatch_exporter_scrape_error` set to `1` and the log shows `handshake_failure(40)`. The `openssl` command in the
+image uses the OpenSSL FIPS provider.
+
+- Keep `JDK_JAVA_OPTIONS` as the image sets it: it puts the Bouncy Castle FIPS provider on the JVM's class path and
+  names the BCFKS trust store. Replacing it, even with `-Xmx256m`, stops the exporter at startup with
+  `TLS SSLContext not available`. Put JVM options in `JAVA_TOOL_OPTIONS` or on the `java` command line instead.
+- With a read-only root file system, mount `/tmp` with execution allowed, for example `--read-only --tmpfs /tmp:exec`.
+  With Docker's default `noexec` tmpfs, on linux/amd64 the exporter stops at startup with an `UnsatisfiedLinkError` for
+  `libbc-probe.so`. On Debian, it also stops with `JENT RNG failed` when `/tmp` is not writable.
+- To trust a private certificate authority, extend the BCFKS store as described in
+  [Trust a private certificate authority](#trust-a-private-certificate-authority).
 
 ### Bake the configuration into an image
 
@@ -220,8 +259,8 @@ and `fsGroup` lets the exporter read a projected IAM roles for service accounts 
 - **Java runtime location**: `JAVA_HOME` is `/usr/lib/jvm/temurin-25` instead of `/opt/java/openjdk`. Update Dockerfiles
   that reference JRE paths, such as the trust store. `java` and `keytool` are on the `PATH`.
 
-Dev tags, such as `0-dev` or `0-alpine-dev`, run as root and add `bash`, `coreutils`, `findutils` and the system package
-manager (`apt` on Debian, `apk` on Alpine). They use the same entrypoint.
+Dev tags, such as `0-dev`, `0-alpine-dev` or `0-fips-dev`, run as root and add `bash`, `coreutils`, `findutils` and the
+system package manager (`apt` on Debian, `apk` on Alpine). They use the same entrypoint.
 
 ## Image variants
 
@@ -241,6 +280,10 @@ their tag.
   - Run as the root user
   - Include a shell and package manager
   - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
 
 To view the image variants and get more information about them, select the Tags tab for this repository, and then select
 a tag.
