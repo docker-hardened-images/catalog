@@ -1,0 +1,434 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-mongodb-search
+variant: runtime
+tags:
+  - 1.80.0
+  - 1.80.0-r0
+  - 1.80.0-debian13
+  - 1.80.0-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-07-14"
+vars:
+  ARCH: '#{ target.arch == "amd64" ? "x86_64" : "arm64" }'
+  BAZEL_VERSION: 8.2.1
+  BITSHUFFLE_VERSION: 0.3.4
+  FASTDOUBLEPARSER_VERSION: 1.0.90
+  GRPC_JAVA_VERSION: 1.70.0
+  INSTALL_DIR: /usr/lib/mongodb-search
+  JACKSON_CORE_VERSION: 2.18.12
+  JDK_MAJOR_VERSION: "21"
+  JDK_VERSION: 1:21.0.13.1+2-0
+  JNA_VERSION: 5.18.1
+  LIBFFI_VERSION: 3.4.4
+  PACKAGE_NAME: mongodb-search-1
+  PROTOBUF_JAVA_VERSION: 4.29.1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.80"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.80.0
+  SHADED_PROTOBUF_JAVA_VERSION: 4.33.0
+  SNAPPY_VERSION: 1.1.10
+  VERSION: 1.80.0
+  ZSTD_VERSION: 1.5.7
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: mongodb-search
+      work-dir: ${source.dir}/mongot
+      environment:
+        BAZEL: /opt/bazel/bin/bazel
+        BAZEL_FLAGS: --java_runtime_version=local_jdk --tool_java_runtime_version=local_jdk --extra_toolchains=@@rules_cc++cc_configure_extension+local_config_cc_toolchains//:all --extra_toolchains=@rules_python//python/runtime_env_toolchains:all --embed_label=1.80.0 --//bazel/config:version=1.80.0 --curses=no --color=no --show_progress_rate_limit=60
+        BAZEL_TARGETS: //:mongot_community_deploy.jar //:fips-jars //src/main/c:mongot_vecsim //deploy:generate_community_version_file
+        JAVA_HOME: /usr/lib/jvm/temurin-21
+      contents:
+        packages:
+          - bash
+          - binutils
+          - ca-certificates
+          - coreutils
+          - diffutils
+          - eclipse-temurin-21-jdk=1:21.0.13.1+2-0
+          - findutils
+          - g++
+          - gcc
+          - git
+          - grep
+          - gzip
+          - jq
+          - libc6-dev
+          - mawk
+          - patch
+          - sed
+          - tar
+          - trivy
+          - unzip
+          - zip
+        files:
+          - url: https://github.com/mongodb/mongot/releases/download/v1.80.0/mongot-community-source-1.80.0.tar.gz
+            checksum: https://github.com/mongodb/mongot/releases/download/v1.80.0/mongot-community-source-1.80.0.tar.gz.sha256
+            path: ${source.dir}/mongot-community-source.tar.gz
+            spdx:
+              name: mongodb-search
+              version: 1.80.0
+              packages:
+                - name: mongot
+                  purl: pkg:github/mongodb/mongot@v1.80.0
+                  license: SSPL-1.0
+            uid: 0
+            gid: 0
+          - url: https://github.com/bazelbuild/bazel/releases/download/8.2.1/bazel-8.2.1-linux-${ARCH}
+            checksum: https://github.com/bazelbuild/bazel/releases/download/8.2.1/bazel-8.2.1-linux-${ARCH}.sha256
+            path: /opt/bazel/bin/bazel
+            uid: 0
+            gid: 0
+            mode: "0755"
+      pipeline:
+        - name: unpack source
+          work-dir: ${source.dir}
+          runs: |
+            set -eux -o pipefail
+
+            mkdir mongot
+            tar -xzf mongot-community-source.tar.gz -C mongot --strip-components=1
+            [ "$(head -n 1 mongot/.bazelversion)" = "8.2.1" ]
+        - name: build the java toolchain from source on the local jdk
+          uses: patch@v1
+          with:
+            options: -p1
+            patch: ${source.dir}/patch/java-toolchain-local.patch
+        - name: add the missing spi service overrides tool
+          uses: patch@v1
+          with:
+            options: -p1
+            patch: ${source.dir}/patch/spi-service-overrides-tool.patch
+        - name: pin the buf toolchain download
+          uses: patch@v1
+          with:
+            options: -p1
+            patch: ${source.dir}/patch/buf-toolchain-sha256.patch
+        - name: resolve protobuf's guava to the version mongot pins
+          uses: patch@v1
+          with:
+            options: -p1
+            patch: ${source.dir}/patch/protobuf-maven-guava.patch
+        - name: load the certificate key file without a pkcs12 keystore
+          uses: patch@v1
+          with:
+            options: -p1
+            patch: ${source.dir}/patch/ssl-key-manager-without-keystore.patch
+        - name: build
+          privileged: true
+          secrets:
+            - id: maven_user
+              env: MAVEN_USER
+              optional: true
+            - id: maven_password
+              env: MAVEN_PASSWORD
+              optional: true
+          runs: |
+            set -eux -o pipefail
+
+            mirror=$(bash ${source.dir}/bin/bazel-maven-mirror.sh /tmp/bazel-maven)
+
+            "${BAZEL}" --batch build ${BAZEL_FLAGS} ${mirror} ${BAZEL_TARGETS} 2>&1 | tee /tmp/bazel-build.log
+            rm -rf /tmp/bazel-maven
+
+            if grep -F 'canonical reproducible form' /tmp/bazel-build.log; then
+              exit 1
+            fi
+        - name: check bazel graph
+          runs: |
+            set -eux -o pipefail
+
+            check=${source.dir}/bin/check-bazel-graph.sh
+            bash "${check}" graph ${source.dir}/expected-repos.txt
+            bash "${check}" closure /tmp/closure
+
+            ext=$(ls -d "$("${BAZEL}" --batch info output_base 2> /dev/null)"/external/*+io_grpc_grpc_java)
+            grep -qF 'version = "1.70.0",' "${ext}/MODULE.bazel"
+            bash "${check}" contains protobuf+/protobuf_version.bzl 'PROTOBUF_JAVA_VERSION = "4.29.1"'
+        - name: check build outputs
+          runs: |
+            set -eux -o pipefail
+
+            [ "$(cat bazel-bin/deploy/VERSION.txt)" = "MongoDb Search Community Version 1.80.0" ]
+            unzip -p bazel-bin/mongot_community_deploy.jar build-data.properties | grep -qx 'build.label=1.80.0'
+            unzip -p bazel-bin/mongot_community_deploy.jar META-INF/MANIFEST.MF | tr -d '\r' \
+              | grep -qx 'Implementation-Version: 1.80.0'
+
+            for artifact in bc-fips bctls-fips; do
+              version=$(jq -er --arg a "org.bouncycastle:${artifact}" '.artifacts[$a].version' bazel/java/maven_pin_info.json)
+              sha=$(jq -er --arg a "org.bouncycastle:${artifact}" '.artifacts[$a].shasums.jar' bazel/java/maven_pin_info.json)
+              echo "${sha}  bazel-bin/external/rules_jvm_external++maven+maven/org/bouncycastle/${artifact}/${version}/processed_${artifact}-${version}.jar" \
+                | sha256sum -c -
+            done
+
+            if unzip -Z1 bazel-bin/mongot_community_deploy.jar | grep -i boringssl; then
+              exit 1
+            fi
+
+            unzip -Z1 bazel-bin/mongot_community_deploy.jar > /tmp/deploy-entries
+            grep -q "^io/prometheus/metrics/shaded/com_google_protobuf_$(echo '4.33.0' | tr . _)/" /tmp/deploy-entries
+            grep -q "^com/fasterxml/jackson/core/internal/shaded/fdp/v$(echo '2.18.12' | tr . _)/" /tmp/deploy-entries
+            grep -q "/libzstd-jni-1.5.7-[0-9]*\.so$" /tmp/deploy-entries
+            unzip -p bazel-bin/mongot_community_deploy.jar org/xerial/snappy/VERSION > /tmp/snappy-version
+            grep -qx 'SNAPPY_VERSION=1.1.10' /tmp/snappy-version
+            grep -qx 'BITSHUFFLE_VERSION=0.3.4' /tmp/snappy-version
+            [ "$(jq -er '.artifacts["net.java.dev.jna:jna-jpms"].version' bazel/java/maven_pin_info.json)" = "5.18.1" ]
+
+            readelf -d bazel-bin/src/main/c/libmongot_vecsim.so | grep NEEDED
+            nm -D --defined-only bazel-bin/src/main/c/libmongot_vecsim.so > /tmp/vecsim-symbols
+            for symbol in dot_i8 l2_i8 cos_i8 i8_accelerated dot_i8_bulk4 l2_i8_bulk4; do
+              grep -qw "mongot_vecsim_${symbol}" /tmp/vecsim-symbols
+            done
+        - name: maven sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: java-archive-cataloger
+            prefix: mongodb-search-maven
+            source: /tmp/closure/jars
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: mongodb-search-grpc-api
+            purl: pkg:maven/io.grpc/grpc-api@1.70.0
+            version: 1.70.0
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: mongodb-search-grpc-core
+            purl: pkg:maven/io.grpc/grpc-core@1.70.0
+            version: 1.70.0
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: mongodb-search-grpc-netty
+            purl: pkg:maven/io.grpc/grpc-netty@1.70.0
+            version: 1.70.0
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: mongodb-search-grpc-protobuf
+            purl: pkg:maven/io.grpc/grpc-protobuf@1.70.0
+            version: 1.70.0
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: mongodb-search-grpc-protobuf-lite
+            purl: pkg:maven/io.grpc/grpc-protobuf-lite@1.70.0
+            version: 1.70.0
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: mongodb-search-grpc-services
+            purl: pkg:maven/io.grpc/grpc-services@1.70.0
+            version: 1.70.0
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: mongodb-search-grpc-stub
+            purl: pkg:maven/io.grpc/grpc-stub@1.70.0
+            version: 1.70.0
+        - uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: mongodb-search-grpc-util
+            purl: pkg:maven/io.grpc/grpc-util@1.70.0
+            version: 1.70.0
+        - uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: mongodb-search-protobuf-java
+            purl: pkg:maven/com.google.protobuf/protobuf-java@4.29.1
+            version: 4.29.1
+        - uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: mongodb-search-protobuf-java-util
+            purl: pkg:maven/com.google.protobuf/protobuf-java-util@4.29.1
+            version: 4.29.1
+        - uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: mongodb-search-shaded-protobuf-java
+            purl: pkg:maven/com.google.protobuf/protobuf-java@4.33.0
+            version: 4.33.0
+        - uses: spdx@v1
+          with:
+            license: MIT AND BSD-2-Clause AND BSL-1.0
+            name: mongodb-search-fastdoubleparser
+            purl: pkg:maven/ch.randelshofer/fastdoubleparser@1.0.90
+            version: 1.0.90
+        - uses: spdx@v1
+          with:
+            license: BSD-3-Clause OR GPL-2.0-only
+            name: mongodb-search-zstd
+            purl: pkg:github/facebook/zstd@v1.5.7
+            version: 1.5.7
+        - uses: spdx@v1
+          with:
+            license: BSD-3-Clause
+            name: mongodb-search-snappy
+            purl: pkg:github/google/snappy@1.1.10
+            version: 1.1.10
+        - uses: spdx@v1
+          with:
+            license: MIT
+            name: mongodb-search-bitshuffle
+            purl: pkg:github/kiyo-masui/bitshuffle@0.3.4
+            version: 0.3.4
+        - uses: spdx@v1
+          with:
+            license: MIT
+            name: mongodb-search-libffi
+            purl: pkg:github/libffi/libffi@v3.4.4
+            version: 3.4.4
+        - name: license inventory
+          runs: |
+            set -eux -o pipefail
+
+            ext=$("${BAZEL}" --batch info output_base 2> /dev/null)/external
+            inventory=${source.dir}/bin/license-inventory.sh
+            bash "${inventory}" collect /tmp/licenses ${source.dir} /tmp/closure \
+              deploy/community-resources/LICENSE/THIRD_PARTY_NOTICES.txt bazel-bin/mongot_community_deploy.jar \
+              "grpc-java@1.70.0=$(ls -d "${ext}"/*+io_grpc_grpc_java)" \
+              "protobuf-java@4.29.1=${ext}/protobuf+"
+            bash "${inventory}" check /tmp/licenses ${source.dir} \
+              "${target.dir}/usr/share/licenses/mongodb-search-1" /opt/docker/sbom/mongodb-search-maven
+        - name: stage payload
+          runs: |
+            set -eux -o pipefail
+
+            root=${target.dir}/usr/lib/mongodb-search
+            resources=deploy/community-resources
+            install -D -m 0755 ${resources}/mongot "${root}/mongot"
+            install -m 0755 deploy/bc-fips-env.sh "${root}/bc-fips-env.sh"
+            install -m 0644 ${resources}/config.default.yml ${resources}/README.md \
+              ${resources}/mongot.example.logrotate bazel-bin/deploy/VERSION.txt "${root}/"
+            install -D -m 0644 -t "${root}/LICENSE" ${resources}/LICENSE/LICENSE ${resources}/LICENSE/THIRD_PARTY_NOTICES.txt
+            install -D -m 0644 bazel-bin/mongot_community_deploy.jar "${root}/bin/mongot_community_deploy.jar"
+            ln -s /usr/lib/jvm/temurin-21 "${root}/bin/jdk"
+            install -D -m 0755 bazel-bin/src/main/c/libmongot_vecsim.so "${root}/lib/libmongot_vecsim.so"
+            for artifact in bc-fips bctls-fips; do
+              version=$(jq -er --arg a "org.bouncycastle:${artifact}" '.artifacts[$a].version' bazel/java/maven_pin_info.json)
+              install -m 0644 -t "${root}/lib" \
+                "bazel-bin/external/rules_jvm_external++maven+maven/org/bouncycastle/${artifact}/${version}/processed_${artifact}-${version}.jar"
+            done
+
+            (cd "${root}" && find . ! -type d | sed -e 's|^\./||' -e 's|-[0-9][0-9.]*\.jar$|.jar|' | LC_ALL=C sort) > /tmp/staged
+            printf '%s\n' LICENSE/LICENSE LICENSE/THIRD_PARTY_NOTICES.txt README.md VERSION.txt bc-fips-env.sh \
+              bin/jdk bin/mongot_community_deploy.jar config.default.yml lib/libmongot_vecsim.so \
+              lib/processed_bc-fips.jar lib/processed_bctls-fips.jar mongot mongot.example.logrotate \
+              | LC_ALL=C sort | diff -u - /tmp/staged
+
+            licdir="${target.dir}/usr/share/licenses/mongodb-search-1"
+            install -D -m 0644 LICENSE "${licdir}/LICENSE"
+
+            mkdir -p "${target.dir}/opt/docker/sbom"
+            for sbom in mongodb-search mongodb-search-maven mongodb-search-grpc-api mongodb-search-grpc-core \
+              mongodb-search-grpc-netty mongodb-search-grpc-protobuf mongodb-search-grpc-protobuf-lite \
+              mongodb-search-grpc-services mongodb-search-grpc-stub mongodb-search-grpc-util mongodb-search-protobuf-java \
+              mongodb-search-protobuf-java-util mongodb-search-shaded-protobuf-java mongodb-search-fastdoubleparser \
+              mongodb-search-zstd mongodb-search-snappy mongodb-search-bitshuffle mongodb-search-libffi; do
+              cp -a "/opt/docker/sbom/${sbom}" "${target.dir}/opt/docker/sbom/"
+            done
+        - name: unit tests
+          privileged: true
+          secrets:
+            - id: maven_user
+              env: MAVEN_USER
+              optional: true
+            - id: maven_password
+              env: MAVEN_PASSWORD
+              optional: true
+          runs: |
+            set -eux -o pipefail
+
+            mirror=$(bash ${source.dir}/bin/bazel-maven-mirror.sh /tmp/bazel-maven)
+
+            "${BAZEL}" --batch test ${BAZEL_FLAGS} ${mirror} --test_tag_filters=unit --build_tests_only --test_output=errors \
+              --test_timeout=180,900,2700,10800 \
+              --flaky_test_attempts=//src/test/unit/java/com/xgen/mongot/replication/mongodb/steadystate/changestream:ChangeStreamIndexManagerTest@3 \
+              -- //... -//scripts/ci:affected_tests_test \
+              -//src/test/unit/java/com/xgen/mongot/config/provider/community:CommunityServerIdProviderTest \
+              2>&1 | tee /tmp/bazel-test.log
+            rm -rf /tmp/bazel-maven
+
+            if grep -F 'canonical reproducible form' /tmp/bazel-test.log; then
+              exit 1
+            fi
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - bash
+              - coreutils
+              - eclipse-temurin-21-jre
+              - libapr1t64
+              - libc6
+              - libssl3t64
+              - libudev1
+            description: MongoDB Search (mongot), the full-text and vector search server for MongoDB Community
+            files:
+              - /usr/lib/mongodb-search
+              - usr/share/licenses/mongodb-search-1
+              - opt/docker/sbom
+            formats:
+              - deb
+            license: SSPL-1.0
+            name: mongodb-search-1
+            rel: 0
+            url: https://github.com/mongodb/mongot
+            version: 1.80.0
+      paths:
+        - type: directory
+          path: ${source.dir}/bin
+          uid: 0
+          gid: 0
+          source: package/main/mongodb-search/bin
+        - type: directory
+          path: ${source.dir}/patch
+          uid: 0
+          gid: 0
+          source: package/main/mongodb-search/patch
+        - type: file
+          path: ${source.dir}/expected-repos.txt
+          uid: 0
+          gid: 0
+          source: package/main/mongodb-search/expected-repos.txt
+        - type: file
+          path: ${source.dir}/licenses.tsv
+          uid: 0
+          gid: 0
+          source: package/main/mongodb-search/licenses.tsv
+        - type: file
+          path: ${source.dir}/license-allowlist.txt
+          uid: 0
+          gid: 0
+          source: package/main/mongodb-search/license-allowlist.txt
+        - type: file
+          path: ${source.dir}/license-exceptions.tsv
+          uid: 0
+          gid: 0
+          source: package/main/mongodb-search/license-exceptions.tsv
+        - type: file
+          path: ${source.dir}/license-natives.tsv
+          uid: 0
+          gid: 0
+          source: package/main/mongodb-search/license-natives.tsv
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/

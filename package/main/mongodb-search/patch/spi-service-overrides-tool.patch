@@ -1,0 +1,65 @@
+Subject: Add the missing //scripts/deploy:apply_spi_service_overrides tool
+Description: bazel/java/package.bzl runs //scripts/deploy:apply_spi_service_overrides when it stamps the deploy jar, but the published community source archive and the GitHub tag do not contain scripts/deploy, so //:mongot_community_deploy.jar cannot be built from them. This adds a tool that applies bazel/java/spi_service_overrides.tsv as that file documents: for each row it fails unless both the source and the target entry are lines of the service file, then removes the source line. The resulting META-INF/services/org.apache.lucene.codecs.KnnVectorsFormat equals the one in upstream's 1.80.0 image.
+Origin: DHI-internal (replacement for a tool missing from the published source)
+Base-Tree: tarball https://github.com/mongodb/mongot/releases/download/v1.80.0/mongot-community-source-1.80.0.tar.gz sha256:e27b015c19b6ca181a8170d4575f0e1547309127defb83c44bccaf4015aff358
+Forwarded: no
+Drop-When: upstream >= 1.81.0 (re-check whether the source archive ships scripts/deploy)
+Verify: cmd `unzip -p mongot_community_deploy.jar META-INF/services/org.apache.lucene.codecs.KnnVectorsFormat` expect "com.xgen.mongot.index.lucene.vector.Lucene99NativeHnswVectorsFormat"
+
+diff --git a/scripts/deploy/BUILD b/scripts/deploy/BUILD
+new file mode 100644
+index 0000000..1d83ee5
+--- /dev/null
++++ b/scripts/deploy/BUILD
+@@ -0,0 +1,9 @@
++load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
++
++# Applies bazel/java/spi_service_overrides.tsv to a stamped deploy jar; called by
++# java_binary_stamped_manifest in bazel/java/package.bzl.
++sh_binary(
++    name = "apply_spi_service_overrides",
++    srcs = ["apply_spi_service_overrides.sh"],
++    visibility = ["//visibility:public"],
++)
+diff --git a/scripts/deploy/apply_spi_service_overrides.sh b/scripts/deploy/apply_spi_service_overrides.sh
+new file mode 100755
+index 0000000..86c58a4
+--- /dev/null
++++ b/scripts/deploy/apply_spi_service_overrides.sh
+@@ -0,0 +1,36 @@
++#!/bin/bash
++# apply_spi_service_overrides.sh <jar> <overrides.tsv>
++#
++# For each "<service-file> <source> <target>" row, fails unless both entries are lines of the
++# service file in the jar, then removes the source line so the target is the only provider.
++set -euo pipefail
++
++jar=$1
++overrides=$2
++work=$(mktemp -d)
++trap 'rm -rf "${work}"' EXIT
++
++fail() {
++  echo "apply_spi_service_overrides: $*" >&2
++  exit 1
++}
++
++rows=0
++while read -r path source target extra; do
++  case "${path}" in
++    '' | '#'*) continue ;;
++  esac
++  [ -n "${target}" ] && [ -z "${extra}" ] || fail "malformed row for ${path}"
++  if [ ! -f "${work}/${path}" ]; then
++    mkdir -p "${work}/$(dirname "${path}")"
++    unzip -p "${jar}" "${path}" > "${work}/${path}" || fail "${path} is not in ${jar}"
++  fi
++  grep -qxF "${source}" "${work}/${path}" || fail "${path} has no ${source}"
++  grep -qxF "${target}" "${work}/${path}" || fail "${path} has no ${target}"
++  grep -vxF "${source}" "${work}/${path}" > "${work}/${path}.new"
++  mv "${work}/${path}.new" "${work}/${path}"
++  rows=$((rows + 1))
++done < "${overrides}"
++
++[ "${rows}" -gt 0 ] || fail "no rows in ${overrides}"
++(cd "${work}" && find . -type f | sed 's#^\./##' | sort | xargs zip -q -X "${jar}")
