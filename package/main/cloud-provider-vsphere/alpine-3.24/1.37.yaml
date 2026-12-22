@@ -1,0 +1,401 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-cloud-provider-vsphere
+variant: runtime
+tags:
+  - 1.37.0-alpine3.24
+  - 1.37.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-08-28"
+vars:
+  COMMIT_SHA: 26afdddaa7c641f50ec5823c3e4fbe390ea894d4
+  GOLANG_MAJOR_MINOR_VERSION: "1.27"
+  GOLANG_VERSION: 1.27.5-r3
+  PACKAGE_NAME: cloud-provider-vsphere-1.37
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.37"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.37.0
+  VERSION: 1.37.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: cloud-provider-vsphere-1.37
+      work-dir: /go/src/k8s.io/cloud-provider-vsphere
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - mawk
+          - sed
+          - golang-1.27=1.27.5-r3
+          - golang-1.27-oci-config=1.27.5-r3
+        files:
+          - url: git+https://github.com/kubernetes/cloud-provider-vsphere.git#v1.37.0
+            checksum: 26afdddaa7c641f50ec5823c3e4fbe390ea894d4
+            path: /go/src/k8s.io/cloud-provider-vsphere
+            spdx:
+              name: cloud-provider-vsphere
+              version: 1.37.0
+              packages:
+                - name: cloud-provider-vsphere
+                  purl: pkg:golang/k8s.io/cloud-provider-vsphere@1.37.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/vmware/vsphere-automation-sdk-go/lib/v0.7.0/LICENSE.txt
+            checksum: sha256:bb637a9fa8c3a5a4f2ede61acab590af60a4fa2defbf5323290698914ea7cc01
+            path: /go/src/github.com/vmware/vsphere-automation-sdk-go/LICENSE.txt
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/vmware/vsphere-automation-sdk-go/lib/v0.7.0/NOTICE.txt
+            checksum: sha256:074f6380fd9695fcb42cc73e9aaa229335f88943cd5d05e50f79357cf6301ae1
+            path: /go/src/github.com/vmware/vsphere-automation-sdk-go/NOTICE.txt
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies (1.35 to 1.37)
+          uses: go/bump@v3
+          with:
+            deps:
+              - go.opentelemetry.io/otel@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.47.0
+              - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel/trace@v1.47.0
+              - golang.org/x/crypto@v0.60.0
+              - golang.org/x/net@v0.64.0
+              - google.golang.org/grpc@v1.83.2
+            pin-only: true
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - github.com/beevik/etree@v1.8.1
+            download: true
+            pin-only: true
+        - uses: go/hermetic@v1
+        - name: test
+          environment:
+            CGO_ENABLED: "0"
+            GODEBUG: ""
+          runs: |
+            set -eux -o pipefail
+
+            go test -tags=unit -count=1 ./pkg/...
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s
+              - -X main.version=v1.37.0
+            output: ${target.dir}/usr/bin/vsphere-cloud-controller-manager
+            packages: ./cmd/vsphere-cloud-controller-manager
+        - name: build dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X main.version=v1.37.0
+            output: ${target.dir}/usr/bin/vsphere-cloud-controller-manager-dev
+            packages: ./cmd/vsphere-cloud-controller-manager
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/vsphere-cloud-controller-manager
+            devbin=${target.dir}/usr/bin/vsphere-cloud-controller-manager-dev
+            sdk=1.27.5-r3
+            compiler=go${sdk%-r*}
+
+            at_least() {
+              awk -v a="$1" -v b="$2" 'BEGIN {
+                sub(/^v/, "", a); sub(/^v/, "", b)
+                n = split(a, x, "."); split(b, y, ".")
+                for (i = 1; i <= 3; i++) {
+                  if (x[i] + 0 > y[i] + 0) exit 0
+                  if (x[i] + 0 < y[i] + 0) exit 1
+                }
+                exit 0
+              }'
+            }
+
+            for bin in "$runtime" "$devbin"; do
+              test -x "$bin"
+              info="/tmp/buildinfo.$(basename "$bin").txt"
+              go version -m "$bin" > "$info"
+              test "$(awk 'NR == 1 {print $NF}' "$info")" = "$compiler"
+              grep -qE '^[[:space:]]+build[[:space:]]+CGO_ENABLED=0$' "$info"
+              awk '$1 == "mod" && $2 == "k8s.io/cloud-provider-vsphere" {found=1} END {exit !found}' "$info"
+              if grep -qE '^[[:space:]]+=>' "$info"; then
+                echo "$bin: unexpected module replacement" >&2
+                exit 1
+              fi
+              grep -qF -- "-X main.version=v1.37.0" "$info"
+              test "$(awk '$1 == "dep" && $2 == "github.com/beevik/etree" {print $3}' "$info")" = "v1.8.1"
+              net=$(awk '$1 == "dep" && $2 == "golang.org/x/net" {print $3}' "$info")
+              test -n "$net"
+              at_least "$net" v0.64.0
+              test "$("$bin" --version)" = "vsphere-cloud-controller-manager v1.37.0"
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=v1\.0\.0(-[0-9a-f]+)?$' "$info"
+                grep -qE '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)' "$info"
+              elif grep -q fips140 "$info"; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+            done
+
+            grep -qE '^[[:space:]]+build[[:space:]]+-trimpath=true[[:space:]]*$' /tmp/buildinfo.vsphere-cloud-controller-manager.txt
+            if go tool nm "$runtime" > /dev/null 2>&1; then
+              echo "$runtime: runtime binary must be stripped (-s -w)" >&2
+              exit 1
+            fi
+            go tool nm "$devbin" > /dev/null
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+            src=/go/src/k8s.io/cloud-provider-vsphere
+            sdkgo=/go/src/github.com/vmware/vsphere-automation-sdk-go
+            runtime=${target.dir}/usr/bin/vsphere-cloud-controller-manager
+            devbin=${target.dir}/usr/bin/vsphere-cloud-controller-manager-dev
+            out=${target.dir}/usr/share/licenses/cloud-provider-vsphere
+            want='Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT'
+            supplement='github.com/vmware/vsphere-automation-sdk-go/lib@v0.7.0
+            github.com/vmware/vsphere-automation-sdk-go/runtime@v0.7.0
+            github.com/vmware/vsphere-automation-sdk-go/services/nsxt@v0.12.0'
+            work=$(mktemp -d)
+
+            cd "$src"
+            rm -rf "$out"
+            install -d "$out/modules" "$out/go"
+            grep -q 'applies to all parts of the vsphere-automation-sdk-go project' "$sdkgo/LICENSE.txt"
+            test -s "$sdkgo/NOTICE.txt"
+            printf '%s\n' "$supplement" | sed 's/^[[:space:]]*//' | LC_ALL=C sort -u > "$work/supplement"
+
+            go list -deps -f '{{if not .Standard}}{{.ImportPath}}|{{.Module.Path}}|{{.Module.Version}}|{{.Module.Main}}|{{.Module.Dir}}|{{.Dir}}{{end}}' ./cmd/vsphere-cloud-controller-manager \
+              | grep . | LC_ALL=C sort -u > "$work/rows"
+            test -s "$work/rows"
+            grep -q '|true|' "$work/rows"
+
+            awk -F'|' '$4 == "false" {print $2 "@" $3}' "$work/rows" | LC_ALL=C sort -u > "$work/modules.txt"
+            test -s "$work/modules.txt"
+            LC_ALL=C comm -23 "$work/supplement" "$work/modules.txt" > "$work/unused"
+            if [ -s "$work/unused" ]; then
+              echo "license supplement keyed to modules the binary no longer links; re-pin the sdk-go texts:" >&2
+              cat "$work/unused" >&2
+              exit 1
+            fi
+
+            : > "$work/files"
+            : > "$work/packages"
+            while IFS='|' read -r imp mod ver main root dir; do
+              if [ "$main" = "true" ]; then
+                printf '%s\tLICENSE\n' "$imp" >> "$work/packages"
+                continue
+              fi
+              test -n "$mod" && test -n "$ver" && test -d "$root"
+              case "$dir" in
+                "$root" | "$root"/*) ;;
+                *)
+                  echo "package dir $dir is outside its module root $root" >&2
+                  exit 1
+                  ;;
+              esac
+              found=0
+              nested=0
+              d=$dir
+              while :; do
+                for f in $(find "$d" -maxdepth 1 -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'notice*' -o -iname 'patents*' -o -iname 'authors*' -o -iname 'copyright*' \) ! -name '*.go' | LC_ALL=C sort); do
+                  rel=${f#"$root"/}
+                  printf '%s\t%s\t%s\n' "$mod@$ver" "$rel" "$f" >> "$work/files"
+                  printf '%s\tmodules/%s/%s\n' "$imp" "$mod@$ver" "$rel" >> "$work/packages"
+                  case "$(basename "$f" | tr '[:upper:]' '[:lower:]')" in
+                    licen[cs]e* | copying*)
+                      found=1
+                      case "$rel" in */*) nested=1 ;; esac
+                      ;;
+                  esac
+                done
+                [ "$d" = "$root" ] && break
+                d=$(dirname "$d")
+              done
+              if [ "$found" != 1 ] && grep -qxF "$mod@$ver" "$work/supplement"; then
+                for f in LICENSE.txt NOTICE.txt; do
+                  printf '%s\t%s\t%s\n' "$mod@$ver" "$f" "$sdkgo/$f" >> "$work/files"
+                  printf '%s\tmodules/%s/%s\n' "$imp" "$mod@$ver" "$f" >> "$work/packages"
+                done
+                found=1
+              fi
+              if [ "$found" != 1 ]; then
+                echo "no license file between $dir and $root for $imp" >&2
+                exit 1
+              fi
+              case "${dir#"$root"}" in
+                */third_party/* | */goyaml.v2 | */goyaml.v2/*)
+                  if [ "$nested" != 1 ]; then
+                    echo "no nested license for $imp" >&2
+                    exit 1
+                  fi
+                  ;;
+              esac
+            done < "$work/rows"
+
+            LC_ALL=C sort -u "$work/files" > "$work/files.txt"
+            test -s "$work/files.txt"
+            while IFS=$'\t' read -r key rel abs; do
+              install -D -m 0644 "$abs" "$out/modules/$key/$rel"
+            done < "$work/files.txt"
+            while IFS= read -r key; do
+              test -s "$out/modules/$key/LICENSE.txt"
+              test -s "$out/modules/$key/NOTICE.txt"
+            done < "$work/supplement"
+
+            goroot=$(go env GOROOT)
+            for lic in LICENSE PATENTS; do
+              f=$goroot/$lic
+              if [ ! -s "$f" ]; then
+                f=$goroot/src/vendor/golang.org/x/crypto/$lic
+              fi
+              test -s "$f"
+              case "$lic" in
+                LICENSE) grep -q 'The Go Authors' "$f" ;;
+                PATENTS) grep -q 'Additional IP Rights Grant' "$f" ;;
+              esac
+              install -m 0644 "$f" "$out/go/$lic"
+            done
+            install -m 0644 "$src/LICENSE" "$out/LICENSE"
+            LC_ALL=C sort -u "$work/packages" > "$out/packages.txt"
+            install -m 0644 "$work/modules.txt" "$out/modules.txt"
+
+            bin_deps() {
+              go version -m "$1" | awk '
+                function emit() { if (p != "") print p "@" v }
+                $1 == "dep" { emit(); p = $2; v = $3; next }
+                $1 == "=>" { v = $3; next }
+                END { emit() }' | LC_ALL=C sort -u
+            }
+            bin_deps "$runtime" > "$work/runtime.txt"
+            bin_deps "$devbin" > "$work/dev.txt"
+            test -s "$work/runtime.txt"
+            for set in runtime dev; do
+              LC_ALL=C comm -3 "$work/modules.txt" "$work/$set.txt" > "$work/diff.$set"
+              if [ -s "$work/diff.$set" ]; then
+                echo "module set differs between modules.txt and the $set binary:" >&2
+                cat "$work/diff.$set" >&2
+                exit 1
+              fi
+            done
+
+            : > "$work/families"
+            find "$out" -type f | LC_ALL=C sort > "$work/bundle"
+            while IFS= read -r f; do
+              case "$(basename "$f" | tr '[:upper:]' '[:lower:]')" in
+                licen[cs]e* | copying*) ;;
+                *) continue ;;
+              esac
+              text=$(tr -s '[:space:]' ' ' < "$f")
+              matched=0
+              case "$text" in
+                *"Apache License"*"Version 2.0"*)
+                  echo Apache-2.0 >> "$work/families"
+                  matched=1
+                  ;;
+              esac
+              case "$text" in
+                *"Redistribution and use in source and binary forms"*)
+                  case "$text" in
+                    *"Neither the name"* | *"may be used to endorse or promote"*) echo BSD-3-Clause >> "$work/families" ;;
+                    *) echo BSD-2-Clause >> "$work/families" ;;
+                  esac
+                  matched=1
+                  ;;
+              esac
+              case "$text" in
+                *"Permission is hereby granted, free of charge"*)
+                  echo MIT >> "$work/families"
+                  matched=1
+                  ;;
+              esac
+              case "$text" in
+                *"Permission to use, copy, modify, and"*"distribute this software for any purpose with or without fee"*)
+                  echo ISC >> "$work/families"
+                  matched=1
+                  ;;
+              esac
+              if [ "$matched" != 1 ]; then
+                echo "unclassified license file: $f" >&2
+                exit 1
+              fi
+            done < "$work/bundle"
+            got=$(LC_ALL=C sort -u "$work/families" | awk 'NR > 1 {printf " AND "} {printf "%s", $0} END {print ""}')
+            if [ "$got" != "$want" ]; then
+              echo "bundle license expression '$got' differs from the package license '$want'" >&2
+              exit 1
+            fi
+
+            if grep -rlE 'GNU (Lesser |Affero )?General Public License|Mozilla Public License|Eclipse Public License|Common Development and Distribution License' "$out" >&2; then
+              echo "copyleft license text in the bundle; decide before shipping" >&2
+              exit 1
+            fi
+        - name: stage sbom and licenses
+          runs: |
+            set -eux -o pipefail
+
+            test -f /opt/docker/sbom/cloud-provider-vsphere/.spdx.cloud-provider-vsphere.json
+            install -d "${target.dir}/opt/docker/sbom" "${target.dir}/opt/docker/sbom-dev"
+            cp -a /opt/docker/sbom/cloud-provider-vsphere "${target.dir}/opt/docker/sbom/"
+            cp -a /opt/docker/sbom/cloud-provider-vsphere "${target.dir}/opt/docker/sbom-dev/"
+            cp -a "${target.dir}/usr/share/licenses/cloud-provider-vsphere" "${target.dir}/usr/share/licenses/cloud-provider-vsphere-dev"
+        - uses: dhi/build-pkg:0
+          with:
+            description: Kubernetes Cloud Provider for vSphere
+            files:
+              - usr/bin/vsphere-cloud-controller-manager
+              - opt/docker/sbom/cloud-provider-vsphere
+              - usr/share/licenses/cloud-provider-vsphere
+            license: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT
+            name: cloud-provider-vsphere-1.37
+            rel: 0
+            subpackages:
+              - files:
+                  - path: usr/bin/vsphere-cloud-controller-manager
+                    source: usr/bin/vsphere-cloud-controller-manager-dev
+                  - path: opt/docker/sbom/cloud-provider-vsphere
+                    source: opt/docker/sbom-dev/cloud-provider-vsphere
+                  - path: usr/share/licenses/cloud-provider-vsphere
+                    source: usr/share/licenses/cloud-provider-vsphere-dev
+                name: cloud-provider-vsphere-1.37-dev
+            url: https://github.com/kubernetes/cloud-provider-vsphere
+            version: 1.37.0
+      paths:
+        - type: file
+          path: ${source.dir}/patch/1.35-go-directive.patch
+          uid: 0
+          gid: 0
+          source: package/main/cloud-provider-vsphere/patch/1.35-go-directive.patch
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
