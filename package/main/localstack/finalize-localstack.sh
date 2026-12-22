@@ -10,6 +10,21 @@ PYTHON_MINOR="$("${PYTHON_BIN}" -c 'import sys; print(f"{sys.version_info.major}
 
 "${VENV}/bin/python3" -m pip uninstall -y pip
 
+# awscli renders `aws help` through docutils; the docutils pin in patch/python-bumps.json
+# must keep that rendering path working (awscli's own docutils<=0.19 cap is in README.md).
+# Runs awscli's docutils calls directly: `aws help` itself also needs groff or mandoc,
+# which the build image does not ship.
+"${VENV}/bin/python3" -c '
+import awscli.help, awscli.topictags, awscli.bcdoc.textwriter
+from docutils.core import publish_string
+from docutils.writers import manpage
+from awscli.help import PosixHelpRenderer
+out = publish_string("Title\n=====\n\nbody with `link <https://example.com>`__\n",
+    writer=manpage.Writer(),
+    settings_overrides=PosixHelpRenderer._DEFAULT_DOCUTILS_SETTINGS_OVERRIDES)
+assert b".SH" in out
+'
+
 # Fixes CVE-2025-55163
 rm -rf "${VENV}/lib/python${PYTHON_MINOR}/site-packages/amazon_kclpy/jars"
 
