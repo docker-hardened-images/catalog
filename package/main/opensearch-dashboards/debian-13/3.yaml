@@ -4,9 +4,9 @@ image: dhi.io/pkg-opensearch-dashboards
 variant: runtime
 tags:
   - 3.10.0
-  - 3.10.0-r9
+  - 3.10.0-r10
   - 3.10.0-debian13
-  - 3.10.0-r9-debian13
+  - 3.10.0-r10-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -46,7 +46,7 @@ vars:
   QUERY_INSIGHTS_DASHBOARDS_VERSION: 3.10.0.0
   QUERY_WORKBENCH_DASHBOARDS_COMMIT_SHA: 34aac899b789b12f5b9f720d203f1f30b4e34794
   QUERY_WORKBENCH_DASHBOARDS_VERSION: 3.10.0.0
-  REL: "9"
+  REL: "10"
   REPORTS_DASHBOARDS_COMMIT_SHA: daa6d752355379b125ef4428c3acf2b6988ea101
   REPORTS_DASHBOARDS_VERSION: 3.10.0.0
   SEARCH_RELEVANCE_DASHBOARDS_COMMIT_SHA: ba25ecb393907943357ff812a8f6e1593f88a097
@@ -254,6 +254,22 @@ contents:
             grep -q 'brace-expansion-2.1.7.tgz' yarn.lock
             grep -q 'brace-expansion-5.0.12.tgz' yarn.lock
             ! grep -Eq 'brace-expansion-(1\.1\.(16|18)|2\.(0\.3|1\.(2|4))|5\.0\.(7|9))\.tgz' yarn.lock
+        - name: remove the upstream wildcard semver resolution
+          run-as: opensearch-dashboards
+          work-dir: ${source.dir}/opensearch-dashboards
+          runs: |
+            set -eux -o pipefail
+
+            jq -e 'del(.resolutions["**/semver"])' package.json > package.json.tmp
+            mv package.json.tmp package.json
+        - name: isolate the root semver lockfile selector
+          uses: patch@v1
+          run-as: opensearch-dashboards
+          work-dir: ${source.dir}/opensearch-dashboards
+          with:
+            options: -p1 --fuzz=0
+            patches:
+              - ${source.dir}/patch/split-root-semver-selector.patch
         - name: patch opensearch-dashboards (including osd-ui-shared-deps)
           uses: yarn/bump@v2
           run-as: opensearch-dashboards
@@ -284,6 +300,22 @@ contents:
 
             ! grep -Eq 'joi-18\.2\.(8|9)\.tgz' yarn.lock
             grep -q 'joi-18.3.1.tgz' yarn.lock
+        - name: move plugin dompurify and semver declarations past locked ranges
+          run-as: opensearch-dashboards
+          work-dir: ${source.dir}/opensearch-dashboards/plugins
+          runs: |
+            set -eux -o pipefail
+
+            sed -i 's/"dompurify": "\^3\.4\.16"/"dompurify": "^3.5.0"/' assistantDashboards/package.json
+            sed -i 's/"semver": "\^7\.5\.3"/"semver": "^7.8.6"/' searchRelevanceDashboards/package.json
+            sed -i 's/"semver": "\^7\.5\.3"/"semver": "^7.8.6"/' investigationDashboards/package.json
+
+            ! grep -Eq '"dompurify": "\^3\.4\.16"' assistantDashboards/package.json
+            ! grep -Eq '"semver": "\^7\.5\.3"' searchRelevanceDashboards/package.json
+            ! grep -Eq '"semver": "\^7\.5\.3"' investigationDashboards/package.json
+            grep -q '"dompurify": "\^3\.5\.0"' assistantDashboards/package.json
+            grep -q '"semver": "\^7\.8\.6"' searchRelevanceDashboards/package.json
+            grep -q '"semver": "\^7\.8\.6"' investigationDashboards/package.json
         - name: patch observabilityDashboards
           uses: yarn/bump@v2
           run-as: opensearch-dashboards
@@ -358,6 +390,13 @@ contents:
           with:
             bumps: ${source.dir}/patch/dashboards-security-analytics-bumps.json
             yarn-root: ${source.dir}/opensearch-dashboards/plugins/securityAnalyticsDashboards
+        - name: check the securityDashboards semver selector
+          run-as: opensearch-dashboards
+          work-dir: ${source.dir}/opensearch-dashboards/plugins/securityDashboards
+          runs: |
+            set -eux -o pipefail
+
+            grep -Fxq 'semver@^7.5.3:' yarn.lock
         - name: patch securityDashboards
           uses: yarn/bump@v2
           run-as: opensearch-dashboards
@@ -400,6 +439,13 @@ contents:
           with:
             bumps: ${source.dir}/patch/query-insights-dashboards-bumps.json
             yarn-root: ${source.dir}/opensearch-dashboards/plugins/queryInsightsDashboards
+        - name: check the investigationDashboards dompurify selector
+          run-as: opensearch-dashboards
+          work-dir: ${source.dir}/opensearch-dashboards/plugins/investigationDashboards
+          runs: |
+            set -eux -o pipefail
+
+            grep -Fxq 'dompurify@^3.4.16:' yarn.lock
         - name: patch investigationDashboards
           uses: yarn/bump@v2
           run-as: opensearch-dashboards
@@ -468,6 +514,8 @@ contents:
             ls -la ${source.dir}/opensearch-dashboards/build/opensearch-dashboards-3.10.0-${OPENSEARCH_DIST_ARCH}
             install -d "${target.dir}/usr/share"
             cp -r ${source.dir}/opensearch-dashboards/build/opensearch-dashboards ${target.dir}/usr/share/opensearch-dashboards
+
+            test "$(jq -r .version "${target.dir}/usr/share/opensearch-dashboards/node_modules/semver/package.json")" = "7.8.6"
         - name: extract plugin builds to target
           work-dir: ${source.dir}/opensearch-dashboards/plugins
           runs: |
@@ -571,7 +619,7 @@ contents:
               - deb
             license: Apache-2.0
             name: opensearch-dashboards
-            rel: 9
+            rel: 10
             url: https://opensearch.org/
             version: 3.10.0
         - name: set runtime ownership in payload
