@@ -28,9 +28,9 @@ ServiceAccount's RBAC allows.
 
 ## Start a kubernetes-remediation-mcp image
 
-The HTTP endpoint is unauthenticated unless you set `MCP_AUTH_TOKEN`. The human approval step lives in HolmesGPT, not in
-the server, so without the token anyone who can reach port 8000 can call every tool, including cluster changes with the
-server's credentials. The server logs a warning at startup when the token isn't set. Always set `MCP_AUTH_TOKEN`:
+Set `MCP_AUTH_TOKEN` when using HTTP transport. Starting with 1.6.0, the server refuses to start in HTTP mode without a
+token by default. Older releases can start without authentication, allowing any client that reaches the endpoint to call
+tools with the server's credentials. The human approval step lives in HolmesGPT, not in the server.
 
 ```bash
 export MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
@@ -83,7 +83,7 @@ full list, including the diagnostic-image, file-read, and GPU diagnostics settin
 
 | Variable                           | Description                                                                                                | Default                                                                               | Required |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | -------- |
-| `MCP_AUTH_TOKEN`                   | Bearer token required on every HTTP request. Unset means unauthenticated.                                  | unset                                                                                 | Yes      |
+| `MCP_AUTH_TOKEN`                   | Bearer token for the HTTP transport. Not needed for stdio.                                                 | unset                                                                                 | HTTP     |
 | `KUBECTL_ALLOWED_COMMANDS`         | Verbs that `run_kubectl_command` accepts.                                                                  | `edit,patch,delete,scale,rollout,cordon,uncordon,drain,taint,label,annotate,run,exec` | No       |
 | `KUBECTL_ALLOW_ARBITRARY_COMMANDS` | Set to `false` to disable `run_kubectl_command`, so only the auto-approved tools work.                     | `true`                                                                                | No       |
 | `KUBECTL_DANGEROUS_FLAGS`          | Extra flags to block on `run_kubectl_command`, added to the built-in list of credential and context flags. | empty                                                                                 | No       |
