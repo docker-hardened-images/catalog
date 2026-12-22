@@ -31,12 +31,16 @@ HIVE_JDBC_313="${PATCH_DIR}/hive-jdbc-3.1.3.jar"
 HIVE_EXEC_401_CORE="${PATCH_DIR}/hive-exec-4.0.1-core.jar"
 COMMONS_LANG3="${PATCH_DIR}/commons-lang3-3.18.0.jar"
 NIMBUS_JOSE_JWT="${PATCH_DIR}/nimbus-jose-jwt-10.0.2.jar"
+GUAVA="${PATCH_DIR}/guava-33.7.2-jre.jar"
+FAILUREACCESS="${PATCH_DIR}/failureaccess-1.0.3.jar"
+KERBY_ASN1="${PATCH_DIR}/kerby-asn1-2.1.2.jar"
 
 for jar in \
     "$JACKSON_CORE" "$JACKSON_DATABIND" "$JACKSON_ANNOTATIONS" \
     "$COMMONS_CONFIGURATION2" "$JLINE_REMOTE_TELNET" "$JLINE_UBER_JAR" "$JARJAR_JAR" \
     "$DERBY" "$DERBYSHARED" "$DERBYTOOLS" "$LIBTHRIFT" \
-    "$HIVE_JDBC_313" "$HIVE_EXEC_401_CORE" "$COMMONS_LANG3" "$NIMBUS_JOSE_JWT"; do
+    "$HIVE_JDBC_313" "$HIVE_EXEC_401_CORE" "$COMMONS_LANG3" "$NIMBUS_JOSE_JWT" \
+    "$GUAVA" "$FAILUREACCESS" "$KERBY_ASN1"; do
     if [ ! -f "$jar" ]; then
         echo "missing patch dependency: $jar" >&2
         exit 1
@@ -104,21 +108,19 @@ copy_relocated_tree() {
 }
 
 assert_shaded_class_loads() {
-    local classname="$1"
     local dir
     dir="$(mktemp -d)"
     cat >"$dir/LoadShaded.java" <<'EOF'
 public class LoadShaded {
     public static void main(String[] args) throws Exception {
-        Class<?> loaded = Class.forName(args[0], false, ClassLoader.getSystemClassLoader());
-        if (!loaded.getName().equals(args[0])) {
-            throw new AssertionError(loaded.getName());
+        for (String name : args) {
+            Class.forName(name, false, ClassLoader.getSystemClassLoader());
         }
     }
 }
 EOF
     javac -d "$dir" "$dir/LoadShaded.java"
-    java -cp "$dir:." LoadShaded "$classname"
+    java -cp "$dir:." LoadShaded "$@"
     rm -rf "$dir"
 }
 
@@ -209,6 +211,78 @@ install_shaded_commons_configuration2() {
     rm -rf "$work_dir"
 }
 
+# Maven property pins do not reach Guava embedded in Hadoop or Curator.
+# Keep each namespace so caller descriptors and Guava's references to
+# failureaccess and publicsuffix still match.
+relocate_guava_jars() {
+    local outdir="$1"
+    local namespace="$2"
+    local rules src reloc
+    rules="$(mktemp)"
+    printf 'rule com.google.common.** %s.com.google.common.@1\nrule com.google.thirdparty.** %s.com.google.thirdparty.@1\n' \
+        "$namespace" "$namespace" >"$rules"
+    for src in "$GUAVA" "$FAILUREACCESS"; do
+        reloc="$(mktemp -d)"
+        java -jar "$JARJAR_JAR" process "$rules" "$src" "$reloc/reloc.jar"
+        (cd "$outdir" && jar xf "$reloc/reloc.jar")
+        rm -rf "$reloc"
+    done
+    rm -f "$rules"
+}
+
+install_shaded_guava() {
+    local namespace prefix work_dir class
+    for namespace in "$@"; do
+        prefix="${namespace//.//}/com/google"
+        work_dir="$(mktemp -d)"
+        relocate_guava_jars "$work_dir" "$namespace"
+
+        copy_relocated_tree "$work_dir/$prefix/common" "$prefix/common"
+        copy_relocated_tree "$work_dir/$prefix/thirdparty" "$prefix/thirdparty"
+
+        for class in CompactHashMap CompactHashSet MapMakerInternalMap; do
+            cmp "$work_dir/$prefix/common/collect/$class.class" "$prefix/common/collect/$class.class"
+        done
+        assert_shaded_class_loads \
+            "$namespace.com.google.common.collect.CompactHashMap" \
+            "$namespace.com.google.common.collect.CompactHashSet" \
+            "$namespace.com.google.common.collect.MapMakerInternalMap" \
+            "$namespace.com.google.common.collect.ImmutableList" \
+            "$namespace.com.google.common.util.concurrent.internal.InternalFutureFailureAccess"
+
+        rm -rf "$work_dir"
+    done
+    write_pom_properties "$PWD" com.google.guava guava 33.7.2-jre
+    write_pom_properties "$PWD" com.google.guava failureaccess 1.0.3
+}
+
+# kerby-asn1 2.0.3 is shaded inside hadoop-client-runtime under
+# org/apache/hadoop/shaded/org/apache/kerby/asn1. kerby-asn1 2.1.2 has no
+# runtime dependencies, so relocating its package is self-contained.
+install_shaded_kerby_asn1() {
+    local work_dir rules prefix
+    work_dir="$(mktemp -d)"
+    rules="$(mktemp)"
+    cat >"$rules" <<'EOF'
+rule org.apache.kerby.asn1.** org.apache.hadoop.shaded.org.apache.kerby.asn1.@1
+EOF
+    java -jar "$JARJAR_JAR" process "$rules" "$KERBY_ASN1" "$work_dir/reloc.jar"
+    rm -f "$rules"
+    (cd "$work_dir" && jar xf reloc.jar)
+
+    prefix="org/apache/hadoop/shaded/org/apache/kerby/asn1"
+    copy_relocated_tree "$work_dir/$prefix" "$prefix"
+
+    assert_shaded_class_loads org.apache.hadoop.shaded.org.apache.kerby.asn1.Asn1
+    if ! javap -verbose -classpath . org.apache.hadoop.shaded.org.apache.kerby.asn1.Asn1 \
+        | grep -q 'this_class:.*org/apache/hadoop/shaded/org/apache/kerby/asn1/Asn1'; then
+        echo "Asn1 this_class is not the Hadoop shaded name" >&2
+        exit 1
+    fi
+
+    rm -rf "$work_dir"
+}
+
 write_pom_properties() {
     local workdir="$1"
     local group="$2"
@@ -225,6 +299,7 @@ EOF
 repack_jar() {
     local jarpath="$1"
     local patch_fn="$2"
+    local jar_flags="${3:-cf}"
     local work
     work="$(mktemp -d)"
 
@@ -234,7 +309,7 @@ repack_jar() {
         "$patch_fn"
     )
     rm -f "$jarpath"
-    (cd "$work" && jar cf "$jarpath" .)
+    (cd "$work" && jar "$jar_flags" "$jarpath" .)
     rm -rf "$work"
 }
 
@@ -244,6 +319,11 @@ patch_hadoop_jar() {
     relocate_tree "$PWD" "$JACKSON_ANNOTATIONS" com/fasterxml/jackson/annotation org/apache/hadoop/shaded/com/fasterxml/jackson/annotation
     install_shaded_commons_configuration2
     install_shaded_jline
+    install_shaded_guava \
+        org.apache.hadoop.shaded \
+        org.apache.hadoop.thirdparty \
+        org.apache.hadoop.shaded.org.apache.curator.shaded
+    install_shaded_kerby_asn1
     relocate_tree "$PWD" "$COMMONS_LANG3" org/apache/commons/lang3 org/apache/hadoop/shaded/org/apache/commons/lang3
     relocate_tree "$PWD" "$NIMBUS_JOSE_JWT" com/nimbusds org/apache/hadoop/shaded/com/nimbusds
     rm -rf org/apache/hadoop/shaded/org/eclipse/jetty
@@ -260,6 +340,11 @@ patch_hadoop_jar() {
     grep -q '^version=3.30.17$' META-INF/maven/org.jline/jline-reader/pom.properties
     grep -q '^version=3.30.17$' META-INF/maven/org.jline/jline-builtins/pom.properties
     write_pom_properties "$PWD" com.nimbusds nimbus-jose-jwt 10.0.2
+    write_pom_properties "$PWD" org.apache.kerby kerby-asn1 2.1.2
+}
+
+patch_curator_jar() {
+    install_shaded_guava org.apache.curator.shaded
 }
 
 patch_parquet_jar() {
@@ -308,6 +393,13 @@ if [ -n "$HADOOP_JAR" ] && [ -f "$HADOOP_JAR" ]; then
     echo "repacking shaded dependencies in ${HADOOP_JAR}"
     repack_jar "$HADOOP_JAR" patch_hadoop_jar
 fi
+
+for curator_jar in "${JARS_DIR}"/curator-client-*.jar; do
+    [ -f "$curator_jar" ] || continue
+    echo "repacking shaded Guava in ${curator_jar}"
+    # Keep Curator's original bundle manifest and implementation metadata.
+    repack_jar "$curator_jar" patch_curator_jar cMf
+done
 
 PARQUET_JAR="$(find "${JARS_DIR}" -maxdepth 1 -name 'parquet-jackson-*.jar' -print -quit)"
 if [ -n "$PARQUET_JAR" ] && [ -f "$PARQUET_JAR" ]; then
