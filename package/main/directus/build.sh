@@ -293,11 +293,9 @@ probe=$(node --input-type=module -e '
   const tarVersion = JSON.parse(readFileSync(realpathSync(r.resolve("tar/package.json")), "utf8")).version;
   if (Number(tarVersion.split(".")[0]) !== 8) throw new Error("installed tar is " + tarVersion + ", expected major 8");
   const { create } = r("tar");
-  // download() first asks the registry for its API version and refuses any
-  // mismatch, so the fixture answers with the version the installed client expects.
-  const registryText = readFileSync(realpathSync(r.resolve("@directus/extensions-registry")), "utf8");
-  const supported = /SUPPORTED_VERSION = "([^"]+)"/.exec(registryText);
-  if (!supported) throw new Error("extensions-registry does not declare SUPPORTED_VERSION");
+  // The fixture serves the protocol in packages/extensions-registry/src/constants.ts.
+  // The shipped client still checks compatibility; do not depend on bundled variable names.
+  const registryVersion = "2024-01-29";
   const work = mkdtempSync(join(tmpdir(), "dhi-mkt-"));
   const src = join(work, "src");
   mkdirSync(join(src, "package", "dist"), { recursive: true });
@@ -309,14 +307,15 @@ probe=$(node --input-type=module -e '
   const archive = join(work, "fixture.tgz");
   await create({ gzip: true, file: archive, cwd: src }, ["package"]);
   const archiveBytes = readFileSync(archive);
-  const versionId = "dhi-smoke-extension-1.0.0";
+  // The registry version ID is a folder name, not the manifest SemVer.
+  const versionId = "dhi-smoke-extension-1-0-0";
   const server = createServer((req, res) => {
     // download() adds ?sandbox=true when MARKETPLACE_TRUST is the sandbox default,
     // so the route is matched on the path alone.
     const path = new URL(req.url, "http://127.0.0.1").pathname;
     if (path === "/version") {
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ version: supported[1] }));
+      res.end(JSON.stringify({ version: registryVersion }));
       return;
     }
     if (path === "/download/" + versionId) {
