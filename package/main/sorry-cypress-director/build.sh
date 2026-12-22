@@ -19,10 +19,8 @@ rm -rf packages/api packages/dashboard
 node -e '
   const fs = require("fs");
   const file = "packages/director/package.json";
-  const DIRECT = { "@octokit/rest": "20.1.2", "@octokit/auth-app": "6.1.4" };
   const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
   for (const d of ["pm2", "@azure/identity", "graphql", "clone-deep"]) delete pkg.dependencies[d];
-  Object.assign(pkg.dependencies, DIRECT);
   fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
 '
 
@@ -30,8 +28,10 @@ node -e '
 # the range its dependents declare, except axios (director declares ^0.21.3), qs
 # (express declares ~6.15.1), the form-data 3.x copy under @types/node-fetch, and
 # decode-uri-component (query-string declares ^0.2.2; 0.5.1 keeps the single-function API).
-# uuid, fast-xml-parser, node-forge, typescript, mongodb and @types/node are
-# pinned by the yarn/bump@v2 step in patch/yarn-bumps.json, which runs before this script.
+# uuid, fast-xml-parser, node-forge, typescript, mongodb, @types/node, semver and the Octokit packages
+# (@octokit/rest, auth-app, request, endpoint, request-error) are pinned by the yarn/bump@v2 step in
+# patch/yarn-bumps.json, which runs before this script. The reporter's @octokit/rest and auth-app are
+# workspace dependencies of packages/director, so they take a workspace-wide resolution rather than a direct yarn add.
 node -e '
   const fs = require("fs");
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
@@ -73,14 +73,11 @@ node -e '
     "browserify-sign": "4.2.6",
     // CVE-2023-26159, CVE-2024-28849, CVE-2026-111755, CVE-2026-111756, CVE-2026-116689
     "follow-redirects": "1.16.2",
-    // CVE-2022-23539, CVE-2022-23540, CVE-2022-23541 (jsonwebtoken 9 via universal-github-app-jwt)
-    "universal-github-app-jwt": "1.2.0",
-    "jsonwebtoken": "9.0.3",
+    // CVE-2022-23539, CVE-2022-23540, CVE-2022-23541: jsonwebtoken is no longer in the production tree. Its only
+    // consumer was universal-github-app-jwt 1.x, which @octokit/auth-app 7 replaces with 2.x (no dependencies).
+    // The absence is asserted with the other removed packages below.
     // CVE-2025-65945
     "jws": "4.0.1",
-    // Keep the published request line within @octokit/auth-app and @octokit/core compatibility ranges.
-    // It resolves the patched CommonJS endpoint 9.0.6 and request-error 5.1.1.
-    "@octokit/request": "8.4.1",
     // CVE-2026-2739: bump the ^4 bn.js tree to 4.12.5, keep browserify-sign on its own 5.2.5 (already >= 5.2.3).
     "bn.js": "4.12.5",
     "browserify-sign/bn.js": "5.2.5",
@@ -117,6 +114,33 @@ test "$(node -p 'require("typescript/package.json").version')" = 5.9.3
 test "$(node -p 'require("mongodb/package.json").version')" = 7.9.0
 test "$(node -p 'require("@types/node/package.json").version')" = 18.19.130
 
+# @octokit/rest 21 and @octokit/auth-app 7 are ESM-only, and so are their own @octokit/* and helper dependencies. Jest
+# 27 loads CommonJS by default, so the director's test suite runs these files through babel-jest with preset-env. The
+# list below is the ESM-only set resolved for those two majors. The upstream jest.config.js is asserted before it is
+# replaced; only the transform lines are added.
+test "$(cat packages/director/jest.config.js)" = "$(printf "module.exports = {\n  testPathIgnorePatterns: ['dist'],\n};")"
+cat > packages/director/jest.config.js <<'EOF'
+module.exports = {
+  testPathIgnorePatterns: ['dist'],
+  transform: {
+    '/node_modules/(@octokit|before-after-hook|toad-cache|universal-github-app-jwt|universal-user-agent)/.+\\.js$': [
+      'babel-jest',
+      { babelrc: false, configFile: false, presets: [['@babel/preset-env', { targets: { node: 'current' } }]] },
+    ],
+    '\\.[jt]sx?$': 'babel-jest',
+  },
+  transformIgnorePatterns: [
+    '/node_modules/(?!(@octokit|before-after-hook|toad-cache|universal-github-app-jwt|universal-user-agent)/)',
+  ],
+  // universal-github-app-jwt 2 picks its Node crypto module through a package "imports" entry, which Jest 27 does not
+  // resolve. Node resolves the same entry to lib/crypto-node.js at runtime; the test maps it to that file.
+  moduleNameMapper: {
+    '^#crypto$': 'universal-github-app-jwt/lib/crypto-node.js',
+  },
+};
+EOF
+node -e 'require("./packages/director/jest.config.js")'
+
 yarn workspace @sorry-cypress/common build
 yarn workspace @sorry-cypress/mongo build
 yarn workspace @sorry-cypress/logger build
@@ -128,7 +152,7 @@ rm -rf node_modules packages/*/node_modules
 yarn install --production --non-interactive --ignore-engines --network-timeout 600000
 rm -f node_modules/.yarn-integrity
 
-for d in pm2 typescript @babel/core @babel/cli jest esbuild turbo husky wsrun eslint @azure/identity graphql clone-deep; do
+for d in pm2 typescript @babel/core @babel/cli jest esbuild turbo husky wsrun eslint @azure/identity graphql clone-deep jsonwebtoken; do
   test -z "$(find . -path "*/node_modules/${d}" -not -path '*/.cache/*')"
 done
 test ! -e node_modules/.bin/pm2-runtime
@@ -138,7 +162,7 @@ for bad in bn.js@4.12.0 debug@4.2.0; do
   test -z "$(find . -path "*/node_modules/${n}/package.json" -exec node -p "require(process.argv[1]).version" {} \; | grep -x "${v}")"
 done
 
-for pin in axios@0.34.0 express@4.22.2 body-parser@1.20.9 path-to-regexp@0.1.13 qs@6.16.1 form-data@4.0.6 node-forge@1.4.4 lodash@4.18.1 fast-xml-parser@5.12.1 uuid@11.1.1 async@3.2.6 cipher-base@1.0.7 sha.js@2.4.12 pbkdf2@3.1.7 proxy-addr@2.0.8 elliptic@6.6.1 browserify-sign@4.2.6 follow-redirects@1.16.2 universal-github-app-jwt@1.2.0 jsonwebtoken@9.0.3 jws@4.0.1 @octokit/rest@20.1.2 @octokit/auth-app@6.1.4 @octokit/request@8.4.1 @octokit/endpoint@9.0.6 @octokit/request-error@5.1.1 @octokit/plugin-paginate-rest@11.4.4-cjs.2 @tootallnate/once@2.0.1 decode-uri-component@0.5.1; do
+for pin in axios@0.34.0 express@4.22.2 body-parser@1.20.9 path-to-regexp@0.1.13 qs@6.16.1 form-data@4.0.6 node-forge@1.4.4 lodash@4.18.1 fast-xml-parser@5.12.1 uuid@11.1.1 async@3.2.6 cipher-base@1.0.7 sha.js@2.4.12 pbkdf2@3.1.7 proxy-addr@2.0.8 elliptic@6.6.1 browserify-sign@4.2.6 follow-redirects@1.16.2 universal-github-app-jwt@2.2.2 jws@4.0.1 @octokit/rest@21.1.1 @octokit/auth-app@7.2.1 @octokit/request@9.2.4 @octokit/endpoint@10.1.4 @octokit/request-error@6.1.8 @octokit/plugin-paginate-rest@11.6.0 @tootallnate/once@2.0.1 decode-uri-component@0.5.1 semver@7.8.6; do
   name="${pin%@*}"
   want="${pin##*@}"
   found="$(find . -path "*/node_modules/${name}/package.json" -exec node -p "require(process.argv[1]).version" {} \; | sort -u | tr '\n' ' ')"
@@ -195,10 +219,12 @@ node -e '
   const assert = require("node:assert/strict");
   const { generateKeyPairSync } = require("node:crypto");
   const http = require("node:http");
-  const modules = process.argv[1] + "/node_modules";
-  const { Octokit } = require(modules + "/@octokit/rest");
-  const { createAppAuth } = require(modules + "/@octokit/auth-app");
-  const { RequestError } = require(modules + "/@octokit/request-error");
+  // @octokit/rest 21, @octokit/auth-app 7 and @octokit/request-error 6 are ESM-only and expose no main entry: resolve them
+  // by package name through their exports map, as the reporter does, rather than by directory path.
+  const packaged = require("node:module").createRequire(process.argv[1] + "/package.json");
+  const { Octokit } = packaged("@octokit/rest");
+  const { createAppAuth } = packaged("@octokit/auth-app");
+  const { RequestError } = packaged("@octokit/request-error");
   const { privateKey } = generateKeyPairSync("rsa", {
     modulusLength: 2048,
     privateKeyEncoding: { type: "pkcs8", format: "pem" },
