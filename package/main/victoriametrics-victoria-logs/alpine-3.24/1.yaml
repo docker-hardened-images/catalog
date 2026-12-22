@@ -1,0 +1,568 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-victoriametrics-victoria-logs
+variant: runtime
+tags:
+  - 1.56.0-alpine3.24
+  - 1.56.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 99ed97d1bf195663bf712cd2b61dd7d4845aa394
+  GOLANG_VERSION: 1.27.5-r3
+  LICENSE_EXPRESSION: Apache-2.0 AND BSD-3-Clause AND MIT AND (MPL-2.0 OR Apache-2.0)
+  NODEJS_VERSION: 22.24.0-r1
+  NPM_VERSION: 11.21.3-r5
+  PACKAGE_NAME: victoriametrics-victoria-logs-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.56"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.56.0
+  VERSION: 1.56.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: victoriametrics-victoria-logs-1
+      work-dir: /go/src/github.com/VictoriaMetrics/VictoriaLogs
+      caches:
+        - path: /root/.cache/go-build
+        - path: /root/.npm
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - file
+          - findutils
+          - grep
+          - jq
+          - golang-1.27=1.27.5-r3
+          - golang-1.27-oci-config=1.27.5-r3
+          - nodejs-22=22.24.0-r1
+          - npm=11.21.3-r5
+        files:
+          - url: git+https://github.com/VictoriaMetrics/VictoriaLogs.git#v1.56.0
+            checksum: 99ed97d1bf195663bf712cd2b61dd7d4845aa394
+            path: /go/src/github.com/VictoriaMetrics/VictoriaLogs
+            spdx:
+              name: victoria-logs
+              version: 1.56.0
+              packages:
+                - name: victoria-logs
+                  purl: pkg:golang/github.com/VictoriaMetrics/VictoriaLogs@1.56.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps: []
+            download: true
+            vendor: true
+        - uses: go/hermetic@v1
+        - name: verify vendored snappy decode limits
+          runs: |
+            set -eux -o pipefail
+
+            lib=vendor/github.com/VictoriaMetrics/VictoriaMetrics/lib
+            grep -qF 'dstLen > maxDataSizeBytes' "$lib/encoding/snappy/snappy.go"
+            reader=$lib/protoparser/protoparserutil/compress_reader.go
+            grep -qF 'snappy.Decode(dst, src, maxDataSize.IntN())' "$reader"
+            grep -qF 'snappy.Decode(sr.b, cbb.B, maxSnappyBlockSize)' "$reader"
+            test "$(grep -c 'snappy\.Decode(' "$reader")" = 2
+
+            importers=$(CGO_ENABLED=0 GOFLAGS=-mod=vendor go list -tags netgo,osusergo -deps \
+              -f '{{if not .Standard}}{{.ImportPath}} {{join .Imports " "}}{{end}}' ./app/victoria-logs \
+              | awk '{for (i = 2; i <= NF; i++) if ($i == "github.com/golang/snappy") print $1}')
+            test "$importers" = "github.com/VictoriaMetrics/VictoriaMetrics/lib/encoding/snappy"
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+            CGO_ENABLED=0 go test -count=1 -tags synctest ./lib/... ./app/...
+        - name: bump vmui dependencies
+          uses: npm/bump@v2
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/npm-bumps.json
+            npm-root: /go/src/github.com/VictoriaMetrics/VictoriaLogs/app/vmui/packages/vmui
+        - name: build vmui
+          work-dir: /go/src/github.com/VictoriaMetrics/VictoriaLogs/app/vmui/packages/vmui
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            dest=/go/src/github.com/VictoriaMetrics/VictoriaLogs/app/vlselect/vmui
+            unhash() { sed -E 's#-[A-Za-z0-9_-]{8}\.(js|css)$#.\1#' | LC_ALL=C sort; }
+            (cd "$dest" && find . -type f | sed 's#^\./##' | grep -v '^dashboards/' | unhash) > /tmp/vmui-committed.txt
+            test -s /tmp/vmui-committed.txt
+            npm ci --ignore-scripts --fund=false --audit=false
+            npm run build
+            npx --no-install vite build --sourcemap hidden --outDir /tmp/vmui-maps
+
+            find build -type f \( -name '*.js' -o -name '*.css' \) | LC_ALL=C sort > /tmp/vmui-emitted.txt
+            test -s /tmp/vmui-emitted.txt
+            while IFS= read -r f; do
+              cmp "$f" "/tmp/vmui-maps/${f#build/}"
+            done < /tmp/vmui-emitted.txt
+            (cd /tmp/vmui-maps && find . -type f \( -name '*.js' -o -name '*.css' \) | sed 's#^\./##' | LC_ALL=C sort) > /tmp/vmui-maps.txt
+            sed 's#^build/##' /tmp/vmui-emitted.txt | cmp - /tmp/vmui-maps.txt
+
+            rm -r "$dest"/*
+            mv build/* "$dest"/
+            rm -r "$dest/dashboards"
+            if ! (cd "$dest" && find . -type f | sed 's#^\./##' | unhash) | diff -u /tmp/vmui-committed.txt -; then
+              echo "rebuilt vmui files differ from upstream's committed app/vlselect/vmui" >&2
+              exit 1
+            fi
+
+            (cd /tmp/vmui-maps && find . -type f -name '*.map' | sed 's#^\./##') > /tmp/vmui-maplist.txt
+            test -s /tmp/vmui-maplist.txt
+            while IFS= read -r f; do
+              install -d "$(dirname "/tmp/vmui-evidence/$f")"
+              mv "/tmp/vmui-maps/$f" "/tmp/vmui-evidence/$f"
+            done < /tmp/vmui-maplist.txt
+        - name: inventory vmui npm packages
+          work-dir: /go/src/github.com/VictoriaMetrics/VictoriaLogs/app/vmui/packages/vmui
+          runs: |
+            set -eux -o pipefail
+
+            node - /go/src/github.com/VictoriaMetrics/VictoriaLogs/app/vlselect/vmui /tmp/vmui-evidence /tmp/vmui-maps ${source.dir}/patch/npm-bumps.json << 'NODE'
+            const fs = require("fs");
+            const path = require("path");
+            const [shipped, evidence, mapsOut, bumpsFile] = process.argv.slice(2);
+            const root = process.cwd();
+            const src = path.join(root, "src") + "/";
+            const fail = (msg) => { console.error(msg); process.exit(1); };
+            const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+              e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]);
+            const spdxToken = /^(\(|\)|AND|OR|WITH|[A-Za-z0-9.+-]+)$/;
+            const validSpdx = (expr) => {
+              if (typeof expr !== "string" || expr.trim() === "") return false;
+              const tokens = expr.replace(/[()]/g, " $& ").trim().split(/\s+/);
+              let depth = 0;
+              for (const t of tokens) {
+                if (!spdxToken.test(t)) return false;
+                depth += t === "(" ? 1 : t === ")" ? -1 : 0;
+                if (depth < 0) return false;
+              }
+              return depth === 0;
+            };
+
+            const inventory = new Map();
+            const add = (dir, why) => {
+              const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+              const rel = path.relative(path.join(root, "node_modules"), dir);
+              const name = rel.split("/node_modules/").pop();
+              if (pkg.name !== name) fail(dir + ": package.json name " + pkg.name + " != " + name);
+              if (!validSpdx(pkg.license)) fail(name + "@" + pkg.version + ": license " + JSON.stringify(pkg.license) + " is not an SPDX expression");
+              const entry = inventory.get(rel) || { name, version: pkg.version, dir: rel, license: pkg.license, sources: 0, via: [] };
+              entry.sources += 1;
+              if (!entry.via.includes(why)) entry.via.push(why);
+              inventory.set(rel, entry);
+            };
+            const nm = (name) => path.join(root, "node_modules", name);
+            const virtual = {
+              "\0rolldown/runtime": "rolldown",
+              "\0rolldown/runtime.js": "rolldown",
+              "\0vite/preload-helper": "vite",
+              "\0vite/preload-helper.js": "vite",
+              "\0vite/modulepreload-polyfill": "vite",
+              "\0vite/modulepreload-polyfill.js": "vite",
+              "__vite-browser-external": "vite",
+            };
+
+            const maps = walk(evidence).filter((f) => f.endsWith(".map"));
+            if (maps.length === 0) fail("no source maps");
+            const mapped = new Set();
+            for (const map of maps) {
+              const rel = path.relative(evidence, map);
+              mapped.add(rel.replace(/\.map$/, ""));
+              const data = JSON.parse(fs.readFileSync(map, "utf8"));
+              const base = path.resolve(path.dirname(path.join(mapsOut, rel)), data.sourceRoot || "");
+              for (const s of data.sources) {
+                const key = Object.keys(virtual).find((v) => s === v || s.endsWith("/" + v));
+                if (key) { add(nm(virtual[key]), "virtual:" + key.replace("\0", "\\0")); continue; }
+                if (s.includes("\0")) fail(rel + ": unknown virtual source " + JSON.stringify(s));
+                const abs = path.resolve(base, s);
+                const at = abs.lastIndexOf("/node_modules/");
+                if (at >= 0) {
+                  const parts = abs.slice(at + 14).split("/");
+                  const name = parts[0].startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+                  add(abs.slice(0, at + 14) + name, "map:" + rel);
+                } else if (!abs.startsWith(src)) {
+                  fail(rel + ": source " + s + " is neither under src/ nor node_modules");
+                }
+              }
+            }
+
+            const emitted = walk(shipped).map((f) => path.relative(shipped, f)).filter((f) => /\.(js|css)$/.test(f));
+            const css = emitted.filter((f) => f.endsWith(".css")).map((f) => fs.readFileSync(path.join(shipped, f), "utf8")).join("\n");
+            for (const f of emitted.filter((f) => f.endsWith(".js") && !mapped.has(f))) {
+              if (!/^assets\/rolldown-runtime-[A-Za-z0-9_-]+\.js$/.test(f)) fail(f + ": emitted JS without a source map");
+              add(nm("rolldown"), "chunk:" + f);
+            }
+
+            const imports = /(?:import\s+|@import\s+|@use\s+)["']([^."'/][^"']*\.css)["']/g;
+            for (const f of walk(src).filter((f) => /\.(tsx?|jsx?|s?css)$/.test(f))) {
+              for (const m of fs.readFileSync(f, "utf8").matchAll(imports)) {
+                const file = nm(m[1]);
+                const sheet = fs.readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+                const sentinel = sheet.split("{")[0].split(",")[0].trim();
+                if (!sentinel || (!css.includes(sentinel + ",") && !css.includes(sentinel + "{"))) {
+                  fail(m[1] + ": sentinel selector " + JSON.stringify(sentinel) + " not in the emitted CSS");
+                }
+                const parts = m[1].split("/");
+                add(nm(m[1].startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]), "css:" + m[1]);
+              }
+            }
+
+            const names = [...inventory.values()].map((e) => e.name);
+            for (const f of emitted) {
+              const text = fs.readFileSync(path.join(shipped, f), "utf8");
+              for (const c of text.match(/\/\*![\s\S]*?\*\/|\/\*[^*]*@(?:license|preserve)[\s\S]*?\*\//g) || []) {
+                const lc = c.toLowerCase();
+                if (!names.some((n) => lc.includes(n.toLowerCase()) || lc.includes(n.split("/").pop().toLowerCase()))) {
+                  fail(f + ": legal comment names no inventoried package: " + c.slice(0, 200));
+                }
+              }
+            }
+
+            const list = [...inventory.values()].sort((a, b) => a.dir.localeCompare(b.dir));
+            for (const b of JSON.parse(fs.readFileSync(bumpsFile, "utf8"))) {
+              const stale = list.filter((e) => e.name === b.package && e.version !== b.version);
+              if (stale.length) fail(b.package + " ships at " + stale.map((e) => e.version).join(", ") + ", not the bumped " + b.version);
+            }
+            if (!list.some((e) => e.name === "preact")) fail("preact is not in the shipped bundle");
+            const banned = list.filter((e) => /^(esbuild|@esbuild\/.*|sass-embedded.*|lightningcss.*|typescript|@types\/.*)$/.test(e.name));
+            if (banned.length) fail("build-only packages attributed to shipped bytes: " + banned.map((e) => e.name).join(", "));
+
+            for (const e of list) {
+              const from = path.join(root, "node_modules", e.dir);
+              const to = path.join("/tmp/vmui-bundle/node_modules", e.dir);
+              fs.mkdirSync(to, { recursive: true });
+              for (const f of fs.readdirSync(from)) {
+                if (f === "package.json" || /^(licen[cs]e|copying|notice)/i.test(f) || (e.name === "rolldown" && f === "THIRD-PARTY-LICENSE")) {
+                  fs.copyFileSync(path.join(from, f), path.join(to, f));
+                }
+              }
+            }
+            fs.writeFileSync("/tmp/vmui-inventory.json", JSON.stringify(list, null, 2) + "\n");
+            for (const e of list) console.log(e.name + "@" + e.version + " " + e.license + " sources=" + e.sources + " via=" + e.via.join(","));
+            NODE
+
+            test -s /tmp/vmui-inventory.json
+        - name: vmui sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: javascript-package-cataloger
+            prefix: victoria-logs-vmui
+            source: /tmp/vmui-bundle/node_modules
+        - name: verify vmui sbom
+          runs: |
+            set -eux -o pipefail
+
+            sbom=/opt/docker/sbom/victoria-logs-vmui/.spdx.victoria-logs-vmui.json
+            test -s "$sbom"
+            jq -r '.packages[].externalRefs[]? | select(.referenceType == "purl") | .referenceLocator | select(startswith("pkg:npm/"))' "$sbom" \
+              | sed -e 's#^pkg:npm/##' -e 's#?.*$##' -e 's#%40#@#g' | LC_ALL=C sort -u > /tmp/vmui-sbom.txt
+            jq -r '.[] | "\(.name)@\(.version)"' /tmp/vmui-inventory.json | LC_ALL=C sort -u > /tmp/vmui-inventory.txt
+            test -s /tmp/vmui-inventory.txt
+            if ! diff -u /tmp/vmui-inventory.txt /tmp/vmui-sbom.txt; then
+              echo "vmui SBOM npm rows differ from the shipped-bytes inventory" >&2
+              exit 1
+            fi
+        - name: build
+          uses: go/build@v1
+          with:
+            extra-env: GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOFLAGS=-mod=vendor
+            fips: false
+            ldflags:
+              - -X 'github.com/VictoriaMetrics/VictoriaMetrics/lib/buildinfo.Version=victoria-logs-tags-v1.56.0'
+            output: ${target.dir}/usr/bin/victoria-logs
+            packages: ./app/victoria-logs
+            tags: netgo,osusergo
+        - name: build dev
+          uses: go/build@v1
+          with:
+            extra-env: GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOFLAGS=-mod=vendor
+            fips: false
+            ldflags:
+              - -X 'github.com/VictoriaMetrics/VictoriaMetrics/lib/buildinfo.Version=victoria-logs-tags-v1.56.0'
+            output: ${target.dir}/usr/bin/victoria-logs-dev
+            packages: ./app/victoria-logs
+            strip: false
+            tags: netgo,osusergo
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            sdk=1.27.5-r3
+            compiler=go${sdk%-r*}
+            for bin in ${target.dir}/usr/bin/victoria-logs ${target.dir}/usr/bin/victoria-logs-dev; do
+              test -x "$bin"
+              info="/tmp/buildinfo.$(basename "$bin").txt"
+              go version -m "$bin" > "$info"
+              test "$(awk 'NR == 1 {print $NF}' "$info")" = "$compiler"
+              grep -qE '^[[:space:]]+build[[:space:]]+CGO_ENABLED=0$' "$info"
+              if grep -q 'github.com/valyala/gozstd' "$info"; then
+                echo "$bin: links gozstd" >&2
+                exit 1
+              fi
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+-tags=netgo,osusergo,fips140v1\.0$' "$info"
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=v1\.0\.0(-[0-9a-f]+)?$' "$info"
+                grep -qE '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)' "$info"
+              elif grep -q fips140 "$info"; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              else
+                grep -qE '^[[:space:]]+build[[:space:]]+-tags=netgo,osusergo$' "$info"
+              fi
+              test "$("$bin" -version)" = "victoria-logs-tags-v1.56.0"
+              (cd /go/src/github.com/VictoriaMetrics/VictoriaLogs/app/vlselect && find vmui -type f) | while IFS= read -r f; do
+                grep -qF "$f" "$bin"
+              done
+            done
+
+            grep -qE '^[[:space:]]+build[[:space:]]+-trimpath=true$' /tmp/buildinfo.victoria-logs.txt
+            if grep -qE '^[[:space:]]+build[[:space:]]+-trimpath=true' /tmp/buildinfo.victoria-logs-dev.txt; then
+              echo "dev binary must keep paths" >&2
+              exit 1
+            fi
+            file ${target.dir}/usr/bin/victoria-logs | grep -q 'statically linked'
+            file ${target.dir}/usr/bin/victoria-logs-dev | grep -q 'with debug_info, not stripped'
+        - name: verify go module inventory
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 GOFLAGS=-mod=vendor go list -tags netgo,osusergo -deps \
+              -f '{{if not .Standard}}{{.ImportPath}}|{{.Dir}}|{{with .Module}}{{.Path}}|{{.Version}}|{{.Main}}{{end}}{{end}}' \
+              ./app/victoria-logs | grep . | LC_ALL=C sort -u > /tmp/go-rows.txt
+            test -s /tmp/go-rows.txt
+            test "$(awk -F'|' '$5 == "true" {print $3}' /tmp/go-rows.txt | LC_ALL=C sort -u)" = "github.com/VictoriaMetrics/VictoriaLogs"
+            awk -F'|' '$5 == "false" {print $3 "@" $4}' /tmp/go-rows.txt | LC_ALL=C sort -u > /tmp/go-modules.txt
+            test -s /tmp/go-modules.txt
+            if awk -F'|' '$5 != "true" && $5 != "false"' /tmp/go-rows.txt | grep .; then
+              echo "linked package outside any module" >&2
+              exit 1
+            fi
+
+            for bin in victoria-logs victoria-logs-dev; do
+              info=/tmp/buildinfo.$bin.txt
+              test "$(awk '$1 == "mod" {print $2 " " $3}' "$info")" = "github.com/VictoriaMetrics/VictoriaLogs (devel)"
+              awk '
+                function emit() { if (p != "") print p "@" v }
+                $1 == "dep" { emit(); p = $2; v = $3; next }
+                $1 == "=>" { p = $2; v = $3; next }
+                END { emit() }' "$info" | LC_ALL=C sort -u > "/tmp/deps.$bin.txt"
+              if ! diff -u /tmp/go-modules.txt "/tmp/deps.$bin.txt"; then
+                echo "go list module set differs from go version -m of $bin" >&2
+                exit 1
+              fi
+            done
+
+            sbom=/opt/docker/sbom/victoria-logs
+            find "$sbom" -maxdepth 1 -type f -name '*.json' -exec grep -lF 'pkg:golang/github.com/VictoriaMetrics/VictoriaLogs@1.56.0' {} + | grep -q .
+            install -d ${target.dir}/opt/docker/sbom ${target.dir}/opt/docker/sbom-dev
+            for d in victoria-logs victoria-logs-vmui; do
+              test -n "$(find "/opt/docker/sbom/$d" -maxdepth 1 -type f -name '*.json')"
+              cp -a "/opt/docker/sbom/$d" ${target.dir}/opt/docker/sbom/
+              cp -a "/opt/docker/sbom/$d" ${target.dir}/opt/docker/sbom-dev/
+            done
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/VictoriaMetrics/VictoriaLogs
+            vmui=$src/app/vmui/packages/vmui
+            out=${target.dir}/usr/share/licenses/victoriametrics-victoria-logs-1
+            work=$(mktemp -d)
+            install -d "$out/go" "$out/go-modules" "$out/npm"
+
+            : > "$work/families"
+            : > "$work/groups"
+            : > "$work/go-files"
+            classify() {
+              text=$(tr -s '[:space:]' ' ' < "$1")
+              matched=0
+              case "$text" in
+                *"Apache License"*"Version 2.0"*)
+                  echo Apache-2.0 >> "$work/families"
+                  matched=1
+                  ;;
+              esac
+              case "$text" in
+                *"Redistribution and use in source and binary forms"*)
+                  case "$text" in
+                    *"Neither the name"* | *"may be used to endorse or promote"*) echo BSD-3-Clause >> "$work/families" ;;
+                    *) echo BSD-2-Clause >> "$work/families" ;;
+                  esac
+                  matched=1
+                  ;;
+              esac
+              case "$text" in
+                *"Permission is hereby granted, free of charge"*)
+                  echo MIT >> "$work/families"
+                  matched=1
+                  ;;
+              esac
+              if [ "$matched" != 1 ]; then
+                echo "unclassified license file: $1" >&2
+                exit 1
+              fi
+            }
+
+            while IFS='|' read -r imp dir mod ver main; do
+              test "$main" = false || continue
+              root=$src/vendor/$mod
+              case "$dir" in
+                "$root" | "$root"/*) ;;
+                *)
+                  echo "package dir $dir is outside its module root $root" >&2
+                  exit 1
+                  ;;
+              esac
+              found=0
+              d=$dir
+              while :; do
+                for f in $(find "$d" -maxdepth 1 -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'notice*' -o -iname 'patents*' \) ! -name '*.go' | LC_ALL=C sort); do
+                  printf '%s\t%s\n' "$mod@$ver/${f#"$root"/}" "$f" >> "$work/go-files"
+                  case "$(basename "$f" | tr '[:upper:]' '[:lower:]')" in
+                    licen[cs]e* | copying*) found=1 ;;
+                  esac
+                done
+                [ "$d" = "$root" ] && break
+                d=$(dirname "$d")
+              done
+              if [ "$found" != 1 ]; then
+                echo "no license file between $dir and $root for $imp" >&2
+                exit 1
+              fi
+            done < /tmp/go-rows.txt
+            LC_ALL=C sort -u "$work/go-files" > "$work/go-files.txt"
+            while IFS=$'\t' read -r key abs; do
+              install -D -m 0644 "$abs" "$out/go-modules/$key"
+              case "$(basename "$abs" | tr '[:upper:]' '[:lower:]')" in
+                licen[cs]e* | copying*) classify "$abs" ;;
+              esac
+            done < "$work/go-files.txt"
+            test -s "$out/go-modules/github.com/klauspost/compress@$(awk -F'|' '$3 == "github.com/klauspost/compress" {print $4; exit}' /tmp/go-rows.txt)/gzhttp/LICENSE"
+            test -n "$(find "$out/go-modules" -path '*/zstd/internal/xxhash/LICENSE*' -type f)"
+
+            goroot=$(go env GOROOT)
+            for lic in LICENSE PATENTS; do
+              f=$goroot/$lic
+              if [ ! -s "$f" ]; then
+                f=$goroot/src/vendor/golang.org/x/crypto/$lic
+              fi
+              test -s "$f"
+              echo "Go distribution $lic from $f"
+              case "$lic" in
+                LICENSE)
+                  grep -q 'The Go Authors' "$f"
+                  classify "$f"
+                  ;;
+                PATENTS) grep -q 'Additional IP Rights Grant' "$f" ;;
+              esac
+              install -m 0644 "$f" "$out/go/$lic"
+            done
+            install -m 0644 "$src/LICENSE" "$out/LICENSE"
+            classify "$src/LICENSE"
+
+            jq -r '.[] | [.dir, .name, .version, .license] | @tsv' /tmp/vmui-inventory.json > "$work/npm.tsv"
+            test -s "$work/npm.tsv"
+            while IFS=$'\t' read -r dir name ver spdx; do
+              dest=$out/npm/$name@$ver
+              install -d "$dest"
+              staged=0
+              for f in $(find "$vmui/node_modules/$dir" -maxdepth 1 -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'notice*' \) | LC_ALL=C sort); do
+                install -m 0644 "$f" "$dest/"
+                staged=1
+              done
+              if [ "$staged" != 1 ]; then
+                echo "no license file in npm package $name@$ver" >&2
+                exit 1
+              fi
+              if [ "$name" = rolldown ]; then
+                echo "rolldown: staging THIRD-PARTY-LICENSE; the emitted rolldown runtime chunk is derived from the esbuild runtime it names"
+                install -m 0644 "$vmui/node_modules/$dir/THIRD-PARTY-LICENSE" "$dest/"
+              fi
+              case "$spdx" in
+                *" OR "*) echo "($(echo "$spdx" | tr -d '()'))" >> "$work/groups" ;;
+                *) echo "$spdx" | tr -d '()' | awk '{gsub(/ AND /, "\n"); print}' >> "$work/families" ;;
+              esac
+            done < "$work/npm.tsv"
+
+            got=$( (
+              LC_ALL=C sort -u "$work/families"
+              LC_ALL=C sort -u "$work/groups"
+            ) | awk 'NR > 1 {printf " AND "} {printf "%s", $0} END {print ""}')
+            if [ "$got" != "Apache-2.0 AND BSD-3-Clause AND MIT AND (MPL-2.0 OR Apache-2.0)" ]; then
+              echo "inventory license expression '$got' differs from LICENSE_EXPRESSION 'Apache-2.0 AND BSD-3-Clause AND MIT AND (MPL-2.0 OR Apache-2.0)'" >&2
+              exit 1
+            fi
+
+            (cd "$out" && find . -type f | sed 's#^\./##' | LC_ALL=C sort) > "$work/files.txt"
+            jq -n \
+              --arg expr "$got" \
+              --rawfile files "$work/files.txt" \
+              --rawfile gomods /tmp/go-modules.txt \
+              --slurpfile npm /tmp/vmui-inventory.json \
+              '{
+                license: $expr,
+                go_modules: ($gomods | split("\n") | map(select(. != "")) | map(split("@") | {path: .[0], version: .[1]})),
+                npm: ($npm[0] | map({name, version, license})),
+                files: ($files | split("\n") | map(select(. != "")) + ["inventory.json"] | sort)
+              }' > "$out/inventory.json"
+            cp -a "$out" "${target.dir}/usr/share/licenses/victoriametrics-victoria-logs-1-dev"
+        - uses: dhi/build-pkg:0
+          with:
+            description: VictoriaLogs log database server
+            files:
+              - usr/bin/victoria-logs
+              - opt/docker/sbom/victoria-logs
+              - opt/docker/sbom/victoria-logs-vmui
+              - usr/share/licenses/victoriametrics-victoria-logs-1
+            license: Apache-2.0 AND BSD-3-Clause AND MIT AND (MPL-2.0 OR Apache-2.0)
+            name: victoriametrics-victoria-logs-1
+            rel: 0
+            subpackages:
+              - depends: []
+                files:
+                  - path: usr/bin/victoria-logs
+                    source: usr/bin/victoria-logs-dev
+                  - path: opt/docker/sbom/victoria-logs
+                    source: opt/docker/sbom-dev/victoria-logs
+                  - path: opt/docker/sbom/victoria-logs-vmui
+                    source: opt/docker/sbom-dev/victoria-logs-vmui
+                  - path: usr/share/licenses/victoriametrics-victoria-logs-1
+                    source: usr/share/licenses/victoriametrics-victoria-logs-1-dev
+                name: victoriametrics-victoria-logs-1-dev
+            url: https://github.com/VictoriaMetrics/VictoriaLogs
+            version: 1.56.0
+      paths:
+        - type: file
+          path: ${source.dir}/patch/npm-bumps.json
+          uid: 0
+          gid: 0
+          source: package/main/victoriametrics-victoria-logs/patch/npm-bumps.json
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
