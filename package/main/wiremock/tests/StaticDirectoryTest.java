@@ -1,11 +1,18 @@
 import com.github.tomakehurst.wiremock.standalone.WireMockServerRunner;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyStore;
 import java.time.Duration;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
 
 class StaticDirectoryTest {
   public static void main(String[] args) throws Exception {
@@ -68,8 +75,53 @@ class StaticDirectoryTest {
       checkContentType(client, base, "/content-type", 200, "content type matched");
       checkContentType(client, base, "/content-type-unnormalised", 404, null);
       System.out.println("Content-Type charset matching checks passed");
+      checkHttpsProxy(client, base, root.resolve("https-origin.p12"));
     } finally {
       server.stop();
+    }
+  }
+
+  private static void checkHttpsProxy(HttpClient client, URI base, Path keyStorePath)
+      throws Exception {
+    char[] password = "changeit".toCharArray();
+    KeyStore keyStore = KeyStore.getInstance(keyStorePath.toFile(), password);
+    KeyManagerFactory keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+    keys.init(keyStore, password);
+    SSLContext tls = SSLContext.getInstance("TLS");
+    tls.init(keys.getKeyManagers(), null, null);
+
+    String body = "response from HTTPS origin";
+    byte[] response = body.getBytes(StandardCharsets.UTF_8);
+    HttpsServer origin = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    try {
+      origin.setHttpsConfigurator(new HttpsConfigurator(tls));
+      origin.createContext(
+          "/https-proxy",
+          exchange -> {
+            try (exchange) {
+              exchange.sendResponseHeaders(200, response.length);
+              exchange.getResponseBody().write(response);
+            }
+          });
+      origin.start();
+
+      var mapping =
+          HttpRequest.newBuilder(base.resolve("/__admin/mappings"))
+              .timeout(Duration.ofSeconds(5))
+              .header("Content-Type", "application/json")
+              .POST(
+                  HttpRequest.BodyPublishers.ofString(
+                      """
+                      {"request":{"method":"GET","url":"/https-proxy"},
+                       "response":{"proxyBaseUrl":"https://127.0.0.1:%d"}}
+                      """
+                          .formatted(origin.getAddress().getPort())))
+              .build();
+      check(client, mapping, 201, null);
+      check(client, base, "/https-proxy", 200, body);
+      System.out.println("Outbound HTTPS proxy check passed");
+    } finally {
+      origin.stop(0);
     }
   }
 
