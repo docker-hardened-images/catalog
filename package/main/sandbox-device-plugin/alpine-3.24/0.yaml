@@ -1,0 +1,369 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-sandbox-device-plugin
+variant: runtime
+tags:
+  - 0.0.7-alpine3.24
+  - 0.0.7-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 361410f5c68a4ce9fd141472f25df9241e1d08d3
+  GOLANG_VERSION: 1.27.5-r3
+  MUSL_SOURCE_CHECKSUM: sha256:d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a
+  MUSL_SOURCE_VERSION: 1.2.6
+  MUSL_UPSTREAM_VERSION: 1.2.6
+  MUSL_VERSION: 1.2.6-r3
+  PACKAGE_NAME: sandbox-device-plugin-0
+  PCI_IDS_VERSION: 2026.07.31
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.0"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.0.7
+  VERSION: 0.0.7
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: sandbox-device-plugin-0
+      work-dir: /go/src/github.com/nvidia/sandbox-device-plugin
+      contents:
+        packages:
+          - busybox
+          - bash
+          - binutils
+          - ca-certificates-bundle
+          - coreutils
+          - diffutils
+          - findutils
+          - gcc
+          - golang-1.27=1.27.5-r3
+          - golang-1.27-oci-config=1.27.5-r3
+          - musl-dev=1.2.6-r3
+        files:
+          - url: git+https://github.com/NVIDIA/sandbox-device-plugin.git#v0.0.7
+            checksum: 361410f5c68a4ce9fd141472f25df9241e1d08d3
+            path: /go/src/github.com/nvidia/sandbox-device-plugin
+            spdx:
+              name: sandbox-device-plugin
+              version: 0.0.7
+              packages:
+                - name: sandbox-device-plugin
+                  purl: pkg:golang/github.com/nvidia/sandbox-device-plugin@0.0.7
+                  license: BSD-3-Clause
+            uid: 0
+            gid: 0
+          - url: https://distfiles.alpinelinux.org/distfiles/v3.24/musl-1.2.6.tar.gz
+            checksum: sha256:d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a
+            path: ${source.dir}/musl-1.2.6.tar.gz
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            tidy: true
+            vendor: true
+        - uses: go/hermetic@v1
+        - name: test
+          environment:
+            CGO_ENABLED: "1"
+            GODEBUG: ""
+          runs: |
+            set -eux -o pipefail
+
+            test "$(go env GOTOOLCHAIN)" = local
+            go test -count=1 ./pkg/... ./cmd/...
+        - name: build
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -linkmode=external
+              - -extldflags=-static
+            output: ${target.dir}/usr/bin/nvidia-sandbox-device-plugin
+            packages: ./cmd
+        - name: build dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -linkmode=external
+              - -extldflags=-static
+            output: ${target.dir}/usr/bin/nvidia-sandbox-device-plugin-dev
+            packages: ./cmd
+            strip: false
+        - name: verify build info
+          environment:
+            FIPS: "false"
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/nvidia-sandbox-device-plugin
+            devbin=${target.dir}/usr/bin/nvidia-sandbox-device-plugin-dev
+            goversion=$(go env GOVERSION)
+            test -n "$goversion"
+            for bin in "$runtime" "$devbin"; do
+              test -x "$bin"
+              go version -m "$bin" > /tmp/buildinfo.txt
+              head -n 1 /tmp/buildinfo.txt | grep -qF ": $goversion"
+              grep -qxF "$(printf '\tbuild\tCGO_ENABLED=1')" /tmp/buildinfo.txt
+              grep -qE -- '-ldflags=.*-linkmode=external.*-extldflags=-static' /tmp/buildinfo.txt
+              go tool nm "$bin" > /tmp/symbols.txt
+              grep -qE ' x_cgo_init$' /tmp/symbols.txt
+              grep -qE ' __libc_start_main$' /tmp/symbols.txt
+              if [ "$FIPS" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=' /tmp/buildinfo.txt
+              elif grep -q 'GOFIPS140' /tmp/buildinfo.txt; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+              xnet=$(awk '$1 == "dep" && $2 == "golang.org/x/net" { print $3 }' /tmp/buildinfo.txt)
+              test -n "$xnet"
+              if [ "$(printf '%s\nv0.64.0\n' "$xnet" | sort -V | head -n 1)" != v0.64.0 ]; then
+                echo "$bin: golang.org/x/net $xnet is older than v0.64.0" >&2
+                exit 1
+              fi
+              readelf -d "$bin" > /tmp/dynamic.txt
+              readelf -l "$bin" > /tmp/segments.txt
+              if grep -q NEEDED /tmp/dynamic.txt; then
+                echo "$bin: dynamically linked" >&2
+                exit 1
+              fi
+              if grep -q INTERP /tmp/segments.txt; then
+                echo "$bin: requests a program interpreter" >&2
+                exit 1
+              fi
+            done
+            go version -m "$runtime" > /tmp/buildinfo-runtime.txt
+            go version -m "$devbin" > /tmp/buildinfo-dev.txt
+            grep -qxF "$(printf '\tbuild\t-trimpath=true')" /tmp/buildinfo-runtime.txt
+            grep -qE -- '-ldflags=.*-w( |"|$)' /tmp/buildinfo-runtime.txt
+            if grep -E -- '-trimpath=true|-w( |"|$)' /tmp/buildinfo-dev.txt; then
+              echo "$devbin: dev binary must keep symbols and paths" >&2
+              exit 1
+            fi
+        - uses: spdx@v1
+          with:
+            license: GPL-2.0-or-later OR BSD-3-Clause
+            name: pci.ids
+            purl: pkg:generic/pci.ids@2026.07.31
+            version: 2026.07.31
+        - uses: spdx@v1
+          with:
+            license: MIT
+            name: musl
+            purl: pkg:apk/alpine/musl@1.2.6-r3?os_name=alpine&os_version=3.24
+            version: 1.2.6-r3
+        - name: repair musl purl
+          runs: |
+            set -eux -o pipefail
+
+            sed -i 's/\\\\u0026/\&/g' /opt/docker/sbom/musl/.spdx.musl.json
+            grep -qF '"pkg:apk/alpine/musl@1.2.6-r3?os_name=alpine&os_version=3.24"' /opt/docker/sbom/musl/.spdx.musl.json
+        - name: stage module licences
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/nvidia-sandbox-device-plugin
+            devbin=${target.dir}/usr/bin/nvidia-sandbox-device-plugin-dev
+            out=/tmp/licenses
+            mkdir "$out" "$out/modules"
+
+            go version -m "$runtime" | awk '$1 == "dep" || $1 == "=>"' > /tmp/deps-runtime.txt
+            go version -m "$devbin" | awk '$1 == "dep" || $1 == "=>"' > /tmp/deps-dev.txt
+            test -s /tmp/deps-runtime.txt
+            diff -u /tmp/deps-runtime.txt /tmp/deps-dev.txt
+
+            awk '
+              $1 == "dep" { if (line != "") print line; line = $2 " " $3 }
+              $1 == "=>" { line = line " => " $2 " " $3 }
+              END { if (line != "") print line }
+            ' /tmp/deps-runtime.txt > "$out/modules.txt"
+            test -s "$out/modules.txt"
+
+            awk '{ print $1 }' "$out/modules.txt" > /tmp/module-paths.txt
+            owned_by() {
+              awk -v mod="$1" '
+                NR == FNR { paths[$1] = 1; next }
+                {
+                  owner = ""
+                  for (m in paths) {
+                    if (index($0, m "/") == 1 && length(m) > length(owner)) {
+                      owner = m
+                    }
+                  }
+                  if (owner == mod) {
+                    print
+                  }
+                }
+              ' /tmp/module-paths.txt -
+            }
+            licence_files() {
+              find "$@" -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'notice*' \) ! -name '*.go'
+            }
+
+            while read -r mod ver rest; do
+              if [ -n "$rest" ]; then
+                grep -qxF "# $mod $ver $rest" vendor/modules.txt
+              else
+                grep -qxF "# $mod $ver" vendor/modules.txt
+              fi
+              if [ -z "$(licence_files "vendor/$mod" -maxdepth 1)" ]; then
+                echo "$mod $ver: no licence file at the module root in vendor/" >&2
+                exit 1
+              fi
+              licence_files "vendor/$mod" | sed 's|^vendor/||' | owned_by "$mod" > /tmp/modfiles.txt
+              while read -r f; do
+                install -D -m 0644 "vendor/$f" "$out/modules/$f"
+              done < /tmp/modfiles.txt
+            done < "$out/modules.txt"
+            echo "linked modules: $(wc -l < "$out/modules.txt"), licence files: $(find "$out/modules" -type f | wc -l)"
+
+            trim() {
+              awk '
+                { line[NR] = $0 }
+                END {
+                  s = 1
+                  e = NR
+                  while (s <= e && line[s] ~ /^[[:space:]]*$/) s++
+                  while (e >= s && line[e] ~ /^[[:space:]]*$/) e--
+                  for (i = s; i <= e; i++) print line[i]
+                }
+              ' "$1"
+            }
+            while read -r mod ver rest; do
+              find "$out/modules/$mod" -type f | sed "s|^$out/modules/||" | owned_by "$mod" > /tmp/shipped.txt
+              while read -r f; do
+                rm -rf /tmp/baseline
+                mkdir /tmp/baseline
+                awk -v mod="$mod" -v name="$(basename "$f")" -v dir=/tmp/baseline '
+                  /^```/ {
+                    if (fenced) {
+                      fenced = 0
+                      if (out != "") close(out)
+                      out = ""
+                    } else {
+                      fenced = 1
+                      if (inmod && infile) { n++; out = dir "/" n }
+                    }
+                    next
+                  }
+                  fenced { if (out != "") print > out; next }
+                  /^### / { inmod = 0; infile = 0; next }
+                  $0 == "* Module: " mod { inmod = 1; next }
+                  /^#### / { infile = inmod && $0 == "#### " name; next }
+                ' THIRD_PARTY_NOTICES.md
+                trim "$out/modules/$f" > /tmp/shipped-text.txt
+                state="not in THIRD_PARTY_NOTICES.md"
+                for b in /tmp/baseline/*; do
+                  [ -e "$b" ] || break
+                  state=changed
+                  if trim "$b" | cmp -s - /tmp/shipped-text.txt; then
+                    state=unchanged
+                    break
+                  fi
+                done
+                echo "notice baseline: $f ($ver) $state"
+              done < /tmp/shipped.txt
+            done < "$out/modules.txt"
+            rm -r /tmp/baseline
+
+            pciids=vendor/github.com/NVIDIA/go-nvlib/pkg/pciids/default_pci.ids
+            sed -n '4p' "$pciids" | grep -qxF "$(printf '#\tVersion: 2026.07.31')"
+            sed -n '13p' "$pciids" | grep -qF 'GNU General Public License'
+            sed -n '14p' "$pciids" | grep -qF '(version 2 or higher) or the 3-clause BSD License.'
+            sed -n '18p' "$pciids" | grep -qF 'Martin Mares and Albert Pool.'
+            sed -n '19p' "$pciids" | grep -qxF '#'
+            sed -n '1,19p' "$pciids" > "$out/PCI-IDS-NOTICE"
+        - name: stage sbom and license
+          runs: |
+            set -eux -o pipefail
+
+            grep -q 'NVIDIA CORPORATION' LICENSE
+            grep -q 'Neither the name of NVIDIA CORPORATION' LICENSE
+            test -s THIRD_PARTY_NOTICES.md
+            test "1.2.6" = "1.2.6"
+            musl=musl-1.2.6
+            test "$(tar -xzOf "${source.dir}/$musl.tar.gz" "$musl/VERSION")" = "1.2.6"
+            tar -xzOf "${source.dir}/$musl.tar.gz" "$musl/COPYRIGHT" > /tmp/musl-COPYRIGHT
+            grep -q 'musl as a whole is licensed under the following standard MIT license' /tmp/musl-COPYRIGHT
+
+            for dir in sbom sbom-dev; do
+              dest=${target.dir}/opt/docker/$dir/sandbox-device-plugin
+              install -d "$dest"
+              for record in sandbox-device-plugin pci.ids musl; do
+                test -s "/opt/docker/sbom/$record/.spdx.$record.json"
+                if grep -qF '\u0026' "/opt/docker/sbom/$record/.spdx.$record.json"; then
+                  echo "$record: escaped purl qualifier separator" >&2
+                  exit 1
+                fi
+                install -m 0644 "/opt/docker/sbom/$record/.spdx.$record.json" "$dest/"
+              done
+            done
+            for dir in sandbox-device-plugin sandbox-device-plugin-dev; do
+              dest=${target.dir}/usr/share/licenses/$dir
+              install -D -m 0644 LICENSE "$dest/LICENSE"
+              install -m 0644 THIRD_PARTY_NOTICES.md /tmp/licenses/PCI-IDS-NOTICE /tmp/licenses/modules.txt "$dest/"
+              install -D -m 0644 /tmp/musl-COPYRIGHT "$dest/musl/COPYRIGHT"
+              cp -R /tmp/licenses/modules "$dest/modules"
+            done
+            rm -r /tmp/licenses /tmp/musl-COPYRIGHT
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!sandbox-device-plugin-0-dev'
+                - '!sandbox-device-plugin-0-fips'
+                - '!sandbox-device-plugin-0-fips-dev'
+            conflicts:
+              - sandbox-device-plugin-0-dev
+              - sandbox-device-plugin-0-fips
+              - sandbox-device-plugin-0-fips-dev
+            description: Kubernetes device plugin that exposes VFIO-bound NVIDIA GPUs and NVSwitches to sandboxed workloads
+            files:
+              - usr/bin/nvidia-sandbox-device-plugin
+              - opt/docker/sbom/sandbox-device-plugin
+              - usr/share/licenses/sandbox-device-plugin
+            license: BSD-3-Clause
+            name: sandbox-device-plugin-0
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!sandbox-device-plugin-0'
+                    - '!sandbox-device-plugin-0-fips'
+                    - '!sandbox-device-plugin-0-fips-dev'
+                conflicts:
+                  - sandbox-device-plugin-0
+                  - sandbox-device-plugin-0-fips
+                  - sandbox-device-plugin-0-fips-dev
+                files:
+                  - path: usr/bin/nvidia-sandbox-device-plugin
+                    source: usr/bin/nvidia-sandbox-device-plugin-dev
+                  - path: opt/docker/sbom/sandbox-device-plugin
+                    source: opt/docker/sbom-dev/sandbox-device-plugin
+                  - path: usr/share/licenses/sandbox-device-plugin
+                    source: usr/share/licenses/sandbox-device-plugin-dev
+                name: sandbox-device-plugin-0-dev
+            url: https://github.com/NVIDIA/sandbox-device-plugin
+            version: 0.0.7
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
