@@ -1,0 +1,388 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-k8s-mig-manager
+variant: runtime
+tags:
+  - 0.15.2
+  - 0.15.2-r0
+  - 0.15.2-debian13
+  - 0.15.2-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2021-05-10"
+vars:
+  COMMIT_SHA: e5488456142d04d27bf32520ee8e88d2e07d49c3
+  GO_LICENSE_SHA256: 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  GO_NVML_VERSION: v0.13.4-1
+  GO_PATENTS_SHA256: 96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+  GO_UPSTREAM_VERSION: 1.27.5
+  GOLANG_VERSION: 1.27.5-3
+  NVML_HEADER_SHA256: c5de65a896402f4770b14e12128016ff974104b569ac08b4ba2aee8e66f5d9bf
+  NVML_HEADER_VERSION: 13.4.92
+  PACKAGE_NAME: k8s-mig-manager-0
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.15"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.15.2
+  VERSION: 0.15.2
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: k8s-mig-manager-0
+      work-dir: /go/src/github.com/NVIDIA/mig-parted
+      contents:
+        packages:
+          - bash
+          - binutils
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - gcc
+          - grep
+          - jq
+          - libc6-dev
+          - mawk
+          - sed
+          - golang-1.27=1.27.5-3
+          - golang-1.27-oci-config=1.27.5-3
+        files:
+          - url: git+https://github.com/NVIDIA/mig-parted.git#v0.15.2
+            checksum: e5488456142d04d27bf32520ee8e88d2e07d49c3
+            path: /go/src/github.com/NVIDIA/mig-parted
+            spdx:
+              name: k8s-mig-manager
+              version: 0.15.2
+              packages:
+                - name: mig-parted
+                  purl: pkg:golang/github.com/NVIDIA/mig-parted@0.15.2
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            download: true
+        - name: sync vendor directory
+          runs: |
+            set -eux -o pipefail
+
+            go mod vendor
+            grep -qxF '# golang.org/x/net v0.64.0' vendor/modules.txt
+        - name: test
+          environment:
+            CGO_ENABLED: "1"
+          runs: |
+            set -eux -o pipefail
+
+            go test -count=1 ./...
+        - name: build nvidia-mig-manager
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -extldflags=-zlazy
+              - -s
+              - -w
+              - -X github.com/NVIDIA/mig-parted/internal/info.version=v0.15.2
+              - -X github.com/NVIDIA/mig-parted/internal/info.gitCommit=e5488456142d04d27bf32520ee8e88d2e07d49c3
+            output: ${target.dir}/usr/bin/nvidia-mig-manager
+            packages: ./cmd/nvidia-mig-manager
+        - name: build nvidia-mig-parted
+          uses: go/build@v1
+          with:
+            cgo_enabled: 1
+            fips: false
+            ldflags:
+              - -extldflags=-zlazy
+              - -s
+              - -w
+              - -X github.com/NVIDIA/mig-parted/internal/info.version=v0.15.2
+              - -X github.com/NVIDIA/mig-parted/internal/info.gitCommit=e5488456142d04d27bf32520ee8e88d2e07d49c3
+            output: ${target.dir}/usr/bin/nvidia-mig-parted
+            packages: ./cmd/nvidia-mig-parted
+        - name: verify build
+          runs: |
+            set -eux -o pipefail
+
+            case "$(uname -m)" in
+              x86_64) interp=/lib64/ld-linux-x86-64.so.2 ;;
+              aarch64) interp=/lib/ld-linux-aarch64.so.1 ;;
+              *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+            esac
+
+            gomod_nvml=$(go list -m -f '{{.Version}}' github.com/NVIDIA/go-nvml)
+            test "$gomod_nvml" = "v0.13.4-1"
+            for name in nvidia-mig-manager nvidia-mig-parted; do
+              bin=${target.dir}/usr/bin/$name
+              test -x "$bin"
+              readelf -SW "$bin" > /tmp/sections.txt
+              readelf -dW "$bin" > /tmp/dynamic.txt
+              readelf -lW "$bin" > /tmp/program.txt
+              if grep -qE '[[:space:]]\.(symtab|debug_info)[[:space:]]' /tmp/sections.txt; then
+                echo "$name must be stripped like upstream" >&2
+                exit 1
+              fi
+              grep -qE '\(NEEDED\)[[:space:]]+Shared library: \[libc\.so\.6\]' /tmp/dynamic.txt
+              if grep '(NEEDED)' /tmp/dynamic.txt | grep -vE '\[(libc\.so\.6|libpthread\.so\.0|libdl\.so\.2|libresolv\.so\.2)\]'; then
+                echo "$name needs a library other than glibc" >&2
+                exit 1
+              fi
+              if grep -qE '\(BIND_NOW\)|\(FLAGS(_1)?\).*NOW' /tmp/dynamic.txt; then
+                echo "$name must bind lazily" >&2
+                exit 1
+              fi
+              grep -qF "[Requesting program interpreter: $interp]" /tmp/program.txt
+
+              go version -m "$bin" > /tmp/buildinfo.txt
+              grep -qE '^[[:space:]]build[[:space:]]CGO_ENABLED=1$' /tmp/buildinfo.txt
+              grep -qE '^[[:space:]]build[[:space:]]-trimpath=true$' /tmp/buildinfo.txt
+              grep -qE '^[[:space:]]mod[[:space:]]github\.com/NVIDIA/mig-parted[[:space:]]' /tmp/buildinfo.txt
+              grep -qE "^[[:space:]]dep[[:space:]]github\.com/NVIDIA/go-nvml[[:space:]]v0.13.4-1([[:space:]]|$)" /tmp/buildinfo.txt
+              if grep -E '^[[:space:]]dep[[:space:]]golang\.org/x/net[[:space:]]' /tmp/buildinfo.txt | grep -vE '[[:space:]]v0\.64\.0([[:space:]]|$)'; then
+                echo "$name carries golang.org/x/net below the bump" >&2
+                exit 1
+              fi
+
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]build[[:space:]]GOFIPS140=v1\.0\.0-c2097c7c$' /tmp/buildinfo.txt
+                grep -qE '^[[:space:]]build[[:space:]]DefaultGODEBUG=(.*,)?fips140=on(,|$)' /tmp/buildinfo.txt
+                grep -qaF 'crypto/internal/fips140/v1.0.0-c2097c7c' "$bin"
+              elif grep -F 'fips140' /tmp/buildinfo.txt; then
+                echo "the non-FIPS build must carry no fips140 setting" >&2
+                exit 1
+              fi
+
+              "$bin" --version > /tmp/version.txt
+              test "$(sed -n 1p /tmp/version.txt)" = "$name version v0.15.2"
+              test "$(sed -n 2p /tmp/version.txt)" = "commit: e5488456142d04d27bf32520ee8e88d2e07d49c3"
+            done
+            go version -m ${target.dir}/usr/bin/nvidia-mig-manager | grep -qE '^[[:space:]]dep[[:space:]]golang\.org/x/net[[:space:]]v0\.64\.0([[:space:]]|$)'
+
+            if [ "false" = "true" ]; then
+              echo "daf3614e0406f67ae6323c902db3f953a1effb199142362a039e7526dfb9368b  $(go env GOROOT)/lib/fips140/v1.0.0-c2097c7c.zip" | sha256sum -c -
+            fi
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/NVIDIA/mig-parted
+            lic=${target.dir}/usr/share/licenses/k8s-mig-manager-0
+
+            binmods() {
+              go version -m "$1" | awk '
+                $1 == "dep" { n++; path[n] = $2; ver[n] = $3; next }
+                $1 == "=>" {
+                  if ($2 != path[n]) { print "path-changing replace: " path[n] " => " $2 > "/dev/stderr"; bad = 1 }
+                  ver[n] = $3
+                  next
+                }
+                END { for (i = 1; i <= n; i++) print path[i], ver[i]; exit bad }
+              '
+            }
+            same() {
+              only=$(comm -3 "$1" "$2")
+              [ -z "$only" ] || {
+                echo "module lists differ:" >&2
+                echo "$only" >&2
+                return 1
+              }
+            }
+            {
+              binmods ${target.dir}/usr/bin/nvidia-mig-manager
+              binmods ${target.dir}/usr/bin/nvidia-mig-parted
+            } | sort -u > /tmp/bin-mods.txt
+            test -s /tmp/bin-mods.txt
+
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{with .Replace}}{{.Path}} {{.Version}}{{else}}{{.Path}} {{.Version}}{{end}}{{end}}{{end}}' ./cmd/nvidia-mig-manager ./cmd/nvidia-mig-parted \
+              | awk 'NF' | sort -u > /tmp/dep-mods-raw.txt
+            awk '$1 != $2 { print "path-changing replace: " $1 " => " $2 > "/dev/stderr"; bad = 1 } END { exit bad }' /tmp/dep-mods-raw.txt
+            awk '{ print $1, $3 }' /tmp/dep-mods-raw.txt | sort -u > /tmp/dep-mods.txt
+            same /tmp/bin-mods.txt /tmp/dep-mods.txt
+
+            test -s "$src/LICENSE"
+            grep -q 'Apache License' "$src/LICENSE"
+            test -s "$src/THIRD_PARTY_NOTICES.md"
+            install -d "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 "$src/THIRD_PARTY_NOTICES.md" "$lic/THIRD_PARTY_NOTICES.md"
+
+            test "$(go env GOVERSION)" = "go1.27.5"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+            test -s /go/src/go-license/PATENTS
+            install -m 0644 /go/src/go-license/LICENSE "$lic/third_party/go/LICENSE"
+            install -m 0644 /go/src/go-license/PATENTS "$lic/third_party/go/PATENTS"
+
+            while read -r path version; do
+              test -n "$version"
+              grep -qxF "# $path $version" vendor/modules.txt
+              dir="vendor/$path"
+              test -d "$dir"
+              dest="$lic/third_party/$path"
+              found=$(find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) | wc -l)
+              if [ "$found" -lt 1 ]; then
+                echo "no license files for $path $version" >&2
+                exit 1
+              fi
+              install -d "$dest"
+              find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) \
+                -exec install -m 0644 {} "$dest/" \;
+            done < /tmp/bin-mods.txt
+
+            cp /tmp/bin-mods.txt "$lic/third_party/MODULES.txt"
+            test -s "$lic/third_party/MODULES.txt"
+            while read -r path version; do
+              test -n "$(ls -A "$lic/third_party/$path")"
+            done < "$lic/third_party/MODULES.txt"
+        - name: stage nvml header notice
+          runs: |
+            set -eux -o pipefail
+
+            lic=${target.dir}/usr/share/licenses/k8s-mig-manager-0
+            grep -qE "^[[:space:]]+github\.com/NVIDIA/go-nvml[[:space:]]+v0.13.4-1$" go.mod
+            grep -qxF "# github.com/NVIDIA/go-nvml v0.13.4-1" vendor/modules.txt
+            grep -qxF "github.com/NVIDIA/go-nvml v0.13.4-1" "$lic/third_party/MODULES.txt"
+
+            header=vendor/github.com/NVIDIA/go-nvml/pkg/nvml/nvml.h
+            test "$(sed -n 1p "$header")" = "/*** NVML VERSION: 13.4.92 ***/"
+            echo "c5de65a896402f4770b14e12128016ff974104b569ac08b4ba2aee8e66f5d9bf  $header" | sha256sum -c -
+
+            sed -n '3,36p' "$header" > /tmp/nvml-notice.txt
+            test "$(sed -n 1p /tmp/nvml-notice.txt)" = "/*"
+            test "$(sed -n '$p' /tmp/nvml-notice.txt)" = " */"
+            grep -q '^ \* Copyright 1993-[0-9]* NVIDIA Corporation\.' /tmp/nvml-notice.txt
+            grep -qF 'NOTICE TO USER' /tmp/nvml-notice.txt
+            grep -qF 'NVIDIA MAKES NO REPRESENTATION ABOUT THE SUITABILITY OF THIS SOURCE' /tmp/nvml-notice.txt
+            grep -qF 'U.S. Government End Users.' /tmp/nvml-notice.txt
+            grep -qF 'the above Disclaimer and U.S. Government End Users Notice.' /tmp/nvml-notice.txt
+
+            dest="$lic/third_party/github.com/NVIDIA/go-nvml/NVML-HEADER-NOTICE"
+            {
+              sed -n 1p "$header"
+              cat /tmp/nvml-notice.txt
+            } > "$dest"
+            chmod 0644 "$dest"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/k8s-mig-manager/.spdx.k8s-mig-manager.json
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/k8s-mig-manager "${target.dir}/opt/docker/sbom/"
+            test -s "${target.dir}/opt/docker/sbom/k8s-mig-manager/.spdx.k8s-mig-manager.json"
+        - name: write nvml header sbom
+          runs: |
+            set -eux -o pipefail
+
+            header=vendor/github.com/NVIDIA/go-nvml/pkg/nvml/nvml.h
+            echo "c5de65a896402f4770b14e12128016ff974104b569ac08b4ba2aee8e66f5d9bf  $header" | sha256sum -c -
+            notice=${target.dir}/usr/share/licenses/k8s-mig-manager-0/third_party/github.com/NVIDIA/go-nvml/NVML-HEADER-NOTICE
+            copyright=$(sed -n 's/^ \* \(Copyright 1993-[0-9]* NVIDIA Corporation\.\).*$/\1/p' "$notice")
+            test -n "$copyright"
+
+            name=k8s-mig-manager-nvml-api-header
+            dir=${target.dir}/opt/docker/sbom/$name
+            install -d "$dir"
+            tail -n +2 "$notice" | jq -Rs \
+              --arg name "$name" \
+              --arg version "13.4.92" \
+              --arg gonvml "v0.13.4-1" \
+              --arg sha "c5de65a896402f4770b14e12128016ff974104b569ac08b4ba2aee8e66f5d9bf" \
+              --arg copyright "$copyright" '
+              {
+                spdxVersion: "SPDX-2.3",
+                dataLicense: "CC0-1.0",
+                SPDXID: "SPDXRef-DOCUMENT",
+                name: $name,
+                creationInfo: {
+                  created: "1970-01-01T00:00:00Z",
+                  creators: ["Organization: Docker, Inc.", "Tool: dhi/build"]
+                },
+                packages: [{
+                  SPDXID: "SPDXRef-Package-nvml-api-header",
+                  name: "nvml-api-header",
+                  versionInfo: $version,
+                  supplier: "Organization: NVIDIA Corporation",
+                  downloadLocation: ("git+https://github.com/NVIDIA/go-nvml@" + $gonvml + "#pkg/nvml/nvml.h"),
+                  filesAnalyzed: false,
+                  checksums: [{algorithm: "SHA256", checksumValue: $sha}],
+                  licenseConcluded: "NOASSERTION",
+                  licenseDeclared: "LicenseRef-NVIDIA-NVML-Header",
+                  copyrightText: $copyright,
+                  comment: ("NVML API header (declarations and constants) compiled via cgo from github.com/NVIDIA/go-nvml " + $gonvml + ". The NVIDIA driver and libnvidia-ml are not shipped."),
+                  externalRefs: [{
+                    referenceCategory: "PACKAGE-MANAGER",
+                    referenceType: "purl",
+                    referenceLocator: ("pkg:generic/nvidia/nvml-api-header@" + $version)
+                  }]
+                }],
+                hasExtractedLicensingInfos: [{
+                  licenseId: "LicenseRef-NVIDIA-NVML-Header",
+                  name: "NVIDIA NVML API header notice",
+                  extractedText: .
+                }],
+                relationships: [{
+                  spdxElementId: "SPDXRef-DOCUMENT",
+                  relationshipType: "DESCRIBES",
+                  relatedSpdxElement: "SPDXRef-Package-nvml-api-header"
+                }]
+              }' | jq -cS . > /tmp/nvml-doc.json
+            digest=$(sha256sum /tmp/nvml-doc.json | cut -d' ' -f1)
+            jq -cS --arg namespace "https://dhi.docker.com/spdx/$name-13.4.92-$digest" \
+              '.documentNamespace = $namespace' /tmp/nvml-doc.json > "$dir/.spdx.$name.json"
+            test "$(jq -r '.packages | length' "$dir/.spdx.$name.json")" = 1
+            test "$(jq -r '.hasExtractedLicensingInfos[0].extractedText' "$dir/.spdx.$name.json")" = "$(tail -n +2 "$notice")"
+        - name: package
+          uses: dhi/build-pkg:0
+          with:
+            commit: e5488456142d04d27bf32520ee8e88d2e07d49c3
+            conflicts:
+              - k8s-mig-manager-0-fips
+            deb:
+              fields:
+                Recommends: nvidia-container-toolkit
+            depends:
+              - libc6
+              - coreutils
+            description: NVIDIA MIG Manager for Kubernetes, nvidia-mig-manager and nvidia-mig-parted, which partition NVIDIA GPUs into MIG instances
+            files:
+              - usr/bin/nvidia-mig-manager
+              - usr/bin/nvidia-mig-parted
+              - usr/share/licenses/k8s-mig-manager-0
+              - opt/docker/sbom/k8s-mig-manager
+              - opt/docker/sbom/k8s-mig-manager-nvml-api-header
+            formats:
+              - deb
+            license: Apache-2.0 AND LicenseRef-NVIDIA-NVML-Header
+            name: k8s-mig-manager-0
+            rel: 0
+            url: https://github.com/NVIDIA/mig-parted
+            version: 0.15.2
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
