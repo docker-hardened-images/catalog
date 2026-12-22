@@ -1,0 +1,221 @@
+Subject: Adapt Atlantis chart to the Docker Hardened runtime
+
+Origin: DHI-internal
+Description: Preserve writable Git credentials and relocate digest-pinned images when the upstream chart is deployed with the hardened runtime.
+Base-Tree: git https://github.com/runatlantis/helm-charts 0d7ce07bd63ffb5ee344f4324f2c3aba16a99de6 path=charts/atlantis
+Adaptation: Support relocated image references and copy optional writable Git config before startup since the hardened image does not run upstream entrypoint scripts.
+Verify: cmd `dhi def test chart/atlantis/helm/7.yaml` expect "PASS"
+Forwarded: not-needed (DHI runtime integration)
+Drop-When: never: the upstream chart assumes an entrypoint script that copies and chowns /etc/.gitconfig at startup
+
+diff --git a/templates/_helpers.tpl b/templates/_helpers.tpl
+index d16f453..8740d16 100644
+--- a/templates/_helpers.tpl
++++ b/templates/_helpers.tpl
+@@ -6,6 +6,12 @@ Expand the name of the chart.
+ {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
+ {{- end -}}
+ 
++{{- define "atlantis.image" -}}
++{{- with .Values.image.registry }}{{ . }}/{{ end -}}
++{{- required "image.repository is required" .Values.image.repository -}}
++:{{ required "image.tag is required" .Values.image.tag }}
++{{- end -}}
++
+ {{/*
+ Render a value that may be either a plain structure or a string containing
+ Go template directives. Lets extension points (extraContainers, extraVolumes,
+@@ -173,7 +179,7 @@ Define PATH environment variable that will be used system-wide.
+ {{- if .Values.extraPath }}
+ {{- printf "%s:" .Values.extraPath -}}
+ {{- end -}}
+-{{- if .Values.initConfig.sharedDir }}
++{{- if and .Values.initConfig.enabled .Values.initConfig.sharedDir }}
+ {{- printf "%s:" .Values.initConfig.sharedDir -}}
+ {{- end -}}
+ {{- printf "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }}
+diff --git a/templates/configmap-gitconfig-init.yaml b/templates/configmap-gitconfig-init.yaml
+index 575fe18..e69de29 100644
+--- a/templates/configmap-gitconfig-init.yaml
++++ b/templates/configmap-gitconfig-init.yaml
+@@ -1,19 +0,0 @@
+-{{- if not .Values.gitconfigReadOnly }}
+-apiVersion: v1
+-kind: ConfigMap
+-metadata:
+-  name: {{ template "atlantis.fullname" . }}-gitconfig-init
+-  namespace: {{ .Release.Namespace }}
+-  labels:
+-    {{- include "atlantis.labels" . | nindent 4 }}
+-  {{- with .Values.extraAnnotations }}
+-  annotations:
+-    {{- toYaml . | nindent 4 }}
+-  {{- end }}
+-data:
+-  gitconfig-init.sh: |
+-    #!/bin/sh
+-    set -ex
+-    cp -v /etc/.gitconfig /home/atlantis/.gitconfig
+-    chown -v atlantis /home/atlantis/.gitconfig
+-{{- end }}
+diff --git a/templates/statefulset.yaml b/templates/statefulset.yaml
+index 321185f..5474827 100644
+--- a/templates/statefulset.yaml
++++ b/templates/statefulset.yaml
+@@ -111,15 +111,6 @@ spec:
+         secret:
+           secretName: {{ .Values.gitconfigSecretName }}
+       {{- end }}
+-      {{- if not .Values.gitconfigReadOnly }}
+-      - name: gitconfig-init
+-        configMap:
+-          name: {{ template "atlantis.fullname" . }}-gitconfig-init
+-          items:
+-            - key: gitconfig-init.sh
+-              path: gitconfig-init.sh
+-              mode: 0555
+-      {{- end }}
+       {{- if .Values.netrc }}
+       - name: netrc-volume
+         secret:
+@@ -170,9 +161,11 @@ spec:
+         configMap:
+           name:  {{ template "atlantis.fullname" . }}
+       {{- end }}
+-      {{- if .Values.containerSecurityContext.readOnlyRootFilesystem }}
++      {{- if or .Values.containerSecurityContext.readOnlyRootFilesystem (not .Values.gitconfigReadOnly) }}
+       - name: atlantis-home-dir
+         emptyDir: {}
++      {{- end }}
++      {{- if .Values.containerSecurityContext.readOnlyRootFilesystem }}
+       - name: tmp-dir
+         emptyDir: {}
+       {{- end }}
+@@ -202,14 +195,30 @@ spec:
+       - name: {{ . }}
+       {{- end }}
+       {{- end }}
+-      {{- if or .Values.initContainers .Values.initConfig.enabled }}
++      {{- $copyGitconfig := and (not .Values.gitconfigReadOnly) (or .Values.gitconfig .Values.gitconfigSecretName) }}
++      {{- if or .Values.initContainers .Values.initConfig.enabled $copyGitconfig }}
+       initContainers:
++        {{- if $copyGitconfig }}
++        - name: copy-gitconfig
++          image: {{ include "atlantis.image" . | quote }}
++          imagePullPolicy: {{ .Values.image.pullPolicy }}
++          command: ["/bin/sh", "-ec"]
++          args: ['umask 077; cat /etc/atlantis/gitconfig > "$HOME/.gitconfig"']
++          securityContext: {{- toYaml .Values.containerSecurityContext | nindent 12 }}
++          volumeMounts:
++            - name: gitconfig-volume
++              mountPath: /etc/atlantis/gitconfig
++              subPath: gitconfig
++              readOnly: true
++            - name: atlantis-home-dir
++              mountPath: /home/atlantis
++        {{- end }}
+         {{- with .Values.initContainers }}
+         {{- include "atlantis.tplvalues.render" (dict "value" . "context" $) | nindent 8 }}
+         {{- end }}
+         {{- if .Values.initConfig.enabled }}
+         - name: init-config
+-          image: {{ .Values.initConfig.image }}
++          image: {{ required "initConfig.image must be supplied when enabling the optional bootstrap" .Values.initConfig.image | quote }}
+           imagePullPolicy: {{ .Values.initConfig.pullPolicy }}
+           command:
+             - /init-config.sh
+@@ -232,7 +241,7 @@ spec:
+       {{- end }}
+       containers:
+         - name: {{ .Chart.Name }}
+-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
++          image: {{ include "atlantis.image" . | quote }}
+           imagePullPolicy: {{ .Values.image.pullPolicy }}
+           {{- if .Values.containerSecurityContext }}
+           securityContext: {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+@@ -609,21 +618,12 @@ spec:
+             readOnly: true
+             mountPath: /var/secrets/{{ .name }}
+           {{- end }}
+-          {{- if or .Values.gitconfig .Values.gitconfigSecretName }}
++          {{- if and .Values.gitconfigReadOnly (or .Values.gitconfig .Values.gitconfigSecretName) }}
+           - name: gitconfig-volume
+             readOnly: true
+-          {{- if .Values.gitconfigReadOnly }}
+             mountPath: /home/atlantis/.gitconfig
+-          {{- else }}
+-            mountPath: /etc/.gitconfig
+-          {{- end }}
+             subPath: gitconfig
+           {{- end }}
+-          {{- if not .Values.gitconfigReadOnly }}
+-          - name: gitconfig-init
+-            mountPath: /docker-entrypoint.d/gitconfig-init.sh
+-            subPath: gitconfig-init.sh
+-          {{- end }}
+           {{- if or .Values.netrc .Values.netrcSecretName }}
+           - name: netrc-volume
+             readOnly: true
+@@ -677,9 +677,11 @@ spec:
+             subPath: atlantis.yaml
+             readOnly: true
+           {{- end }}
+-          {{- if .Values.containerSecurityContext.readOnlyRootFilesystem }}
++          {{- if or .Values.containerSecurityContext.readOnlyRootFilesystem (not .Values.gitconfigReadOnly) }}
+           - name: atlantis-home-dir
+             mountPath: /home/atlantis
++          {{- end }}
++          {{- if .Values.containerSecurityContext.readOnlyRootFilesystem }}
+           - name: tmp-dir
+             mountPath: /tmp
+           {{- end }}
+diff --git a/templates/tests/test-atlantis-configmap.yaml b/templates/tests/test-atlantis-configmap.yaml
+index 6184c8b..acf98e3 100644
+--- a/templates/tests/test-atlantis-configmap.yaml
++++ b/templates/tests/test-atlantis-configmap.yaml
+@@ -1,4 +1,4 @@
+-{{- if .Values.test.enabled -}}
++{{- if and .Values.test.enabled .Values.test.image -}}
+ apiVersion: v1
+ kind: ConfigMap
+ metadata:
+diff --git a/templates/tests/test-atlantis-pod.yaml b/templates/tests/test-atlantis-pod.yaml
+index 7d13208..471c1a0 100644
+--- a/templates/tests/test-atlantis-pod.yaml
++++ b/templates/tests/test-atlantis-pod.yaml
+@@ -1,4 +1,4 @@
+-{{- if .Values.test.enabled -}}
++{{- if and .Values.test.enabled .Values.test.image -}}
+ apiVersion: v1
+ kind: Pod
+ metadata:
+diff --git a/values.schema.json b/values.schema.json
+index 83134f0..88cf1a4 100644
+--- a/values.schema.json
++++ b/values.schema.json
+@@ -294,18 +294,17 @@
+       "type": "object",
+       "description": "Atlantis image configuration.",
+       "properties": {
++        "registry": {
++          "description": "Registry hostname, optionally with a port. Set to empty for a fully qualified repository.",
++          "type": "string"
++        },
+         "repository": {
+           "description": "image repository.",
+-          "type": "string",
+-          "default": "ghcr.io/runatlantis/atlantis"
++          "type": "string"
+         },
+         "tag": {
+-          "description": "image tag. if not set appVersion field from Chart.yaml is used",
+-          "type": [
+-            "string",
+-            "null"
+-          ],
+-          "default": ""
++          "description": "Image tag, optionally followed by @sha256 and the digest.",
++          "type": "string"
+         },
+         "pullPolicy": {
+           "description": "image pull policy.",
