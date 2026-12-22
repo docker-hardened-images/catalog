@@ -1,0 +1,194 @@
+Subject: nametoaddr: fix ARCnet address parsing
+
+ARCnet addresses are a single byte, but the filter compiler handled them through the Ethernet MAC address parser. The ARCnet path now parses its address with a one-byte helper, pcapint_atoan(), added to nametoaddr.c and nametoaddr.h, and the broadcast and multicast cases use address 0. gen_ahostop() takes the one-byte address directly and reads the ARCnet source address before the destination address. The upstream commit carries no further description.
+
+Origin: backport, https://github.com/the-tcpdump-group/libpcap/commit/ddc7de9f5b40b9401a4ef593f98cf35cdc7b1960
+Base-Tree: debian libpcap 1.10.5-2
+Adaptation: Drops the CHANGES hunk, because the Debian 1.10.5 source tree has no unreleased CHANGES section to attach the entry to; the entry is release-note text only and is not compiled. The gencode.c, nametoaddr.c and nametoaddr.h hunks are upstream text with the hunk context regenerated against this tree.
+Verify: cmd `patch -p1 -F0 --dry-run` expect "checking file nametoaddr.h"
+
+--- a/gencode.c
++++ b/gencode.c
+@@ -526,7 +526,7 @@ static struct block *gen_hostop(compiler_state_t *, bpf_u_int32, bpf_u_int32,
+ static struct block *gen_hostop6(compiler_state_t *, struct in6_addr *,
+     struct in6_addr *, int, bpf_u_int32, u_int, u_int);
+ #endif
+-static struct block *gen_ahostop(compiler_state_t *, const u_char *, int);
++static struct block *gen_ahostop(compiler_state_t *, const uint8_t, int);
+ static struct block *gen_ehostop(compiler_state_t *, const u_char *, int);
+ static struct block *gen_fhostop(compiler_state_t *, const u_char *, int);
+ static struct block *gen_thostop(compiler_state_t *, const u_char *, int);
+@@ -8212,8 +8212,6 @@ gen_byteop(compiler_state_t *cstate, int op, int idx, bpf_u_int32 val)
+ 	return b;
+ }
+ 
+-static const u_char abroadcast[] = { 0x0 };
+-
+ struct block *
+ gen_broadcast(compiler_state_t *cstate, int proto)
+ {
+@@ -8235,7 +8233,8 @@ gen_broadcast(compiler_state_t *cstate, int proto)
+ 		switch (cstate->linktype) {
+ 		case DLT_ARCNET:
+ 		case DLT_ARCNET_LINUX:
+-			return gen_ahostop(cstate, abroadcast, Q_DST);
++			// ARCnet broadcast is [8-bit] destination address 0.
++			return gen_ahostop(cstate, 0, Q_DST);
+ 		case DLT_EN10MB:
+ 		case DLT_NETANALYZER:
+ 		case DLT_NETANALYZER_TRANSPARENT:
+@@ -8320,8 +8319,8 @@ gen_multicast(compiler_state_t *cstate, int proto)
+ 		switch (cstate->linktype) {
+ 		case DLT_ARCNET:
+ 		case DLT_ARCNET_LINUX:
+-			/* all ARCnet multicasts use the same address */
+-			return gen_ahostop(cstate, abroadcast, Q_DST);
++			// ARCnet multicast is the same as broadcast.
++			return gen_ahostop(cstate, 0, Q_DST);
+ 		case DLT_EN10MB:
+ 		case DLT_NETANALYZER:
+ 		case DLT_NETANALYZER_TRANSPARENT:
+@@ -8896,11 +8895,10 @@ gen_p80211_fcdir(compiler_state_t *cstate, bpf_u_int32 fcdir)
+ 	return (b0);
+ }
+ 
++// Process an ARCnet host address string.
+ struct block *
+ gen_acode(compiler_state_t *cstate, const char *s, struct qual q)
+ {
+-	struct block *b;
+-
+ 	/*
+ 	 * Catch errors reported by us and routines below us, and return NULL
+ 	 * on an error.
+@@ -8914,13 +8912,16 @@ gen_acode(compiler_state_t *cstate, const char *s, struct qual q)
+ 	case DLT_ARCNET_LINUX:
+ 		if ((q.addr == Q_HOST || q.addr == Q_DEFAULT) &&
+ 		    q.proto == Q_LINK) {
+-			cstate->e = pcap_ether_aton(s);
+-			if (cstate->e == NULL)
+-				bpf_error(cstate, "malloc");
+-			b = gen_ahostop(cstate, cstate->e, (int)q.dir);
+-			free(cstate->e);
+-			cstate->e = NULL;
+-			return (b);
++			uint8_t addr;
++			/*
++			 * The lexer currently defines the address format in a
++			 * way that makes this error condition never true.
++			 * Let's check it anyway in case this part of the lexer
++			 * changes in future.
++			 */
++			if (! pcapint_atoan(s, &addr))
++			    bpf_error(cstate, "invalid ARCnet address '%s'", s);
++			return gen_ahostop(cstate, addr, (int)q.dir);
+ 		} else
+ 			bpf_error(cstate, "ARCnet address used in non-arc expression");
+ 		/*NOTREACHED*/
+@@ -8931,18 +8932,25 @@ gen_acode(compiler_state_t *cstate, const char *s, struct qual q)
+ 	}
+ }
+ 
++// Compare an ARCnet host address with the given value.
+ static struct block *
+-gen_ahostop(compiler_state_t *cstate, const u_char *eaddr, int dir)
++gen_ahostop(compiler_state_t *cstate, const uint8_t eaddr, int dir)
+ {
+ 	register struct block *b0, *b1;
+ 
+ 	switch (dir) {
+-	/* src comes first, different from Ethernet */
++	/*
++	 * ARCnet is different from Ethernet: the source address comes before
++	 * the destination address, each is one byte long.  This holds for all
++	 * three "buffer formats" in RFC 1201 Section 2.1, see also page 4-10
++	 * in the 1983 edition of the "ARCNET Designer's Handbook" published
++	 * by Datapoint (document number 61610-01).
++	 */
+ 	case Q_SRC:
+-		return gen_bcmp(cstate, OR_LINKHDR, 0, 1, eaddr);
++		return gen_cmp(cstate, OR_LINKHDR, 0, BPF_B, eaddr);
+ 
+ 	case Q_DST:
+-		return gen_bcmp(cstate, OR_LINKHDR, 1, 1, eaddr);
++		return gen_cmp(cstate, OR_LINKHDR, 1, BPF_B, eaddr);
+ 
+ 	case Q_AND:
+ 		b0 = gen_ahostop(cstate, eaddr, Q_SRC);
+--- a/nametoaddr.c
++++ b/nametoaddr.c
+@@ -696,6 +696,64 @@ __pcap_atodn(const char *s, bpf_u_int32 *addr)
+ 	return(32);
+ }
+ 
++/*
++ * libpcap ARCnet address format is "^\$[0-9a-fA-F]{1,2}$" in regexp syntax.
++ * Iff the given string is a well-formed ARCnet address, parse the string,
++ * store the 8-bit unsigned value into the provided integer and return 1.
++ * Otherwise return 0.
++ *
++ *  --> START -- $ --> DOLLAR -- [0-9a-fA-F] --> HEX1 -- \0 -->-+
++ *        |              |                        |             |
++ *       [.]            [.]                  [0-9a-fA-F]        |
++ *        |              |                        |             |
++ *        v              v                        v             v
++ *    (invalid) <--------+-<---------------[.]-- HEX2 -- \0 -->-+--> (valid)
++ */
++int
++pcapint_atoan(const char *s, uint8_t *addr)
++{
++	enum {
++		START,
++		DOLLAR,
++		HEX1,
++		HEX2,
++	} fsm_state = START;
++	uint8_t tmp = 0;
++
++	while (*s) {
++		switch (fsm_state) {
++		case START:
++			if (*s != '$')
++				goto invalid;
++			fsm_state = DOLLAR;
++			break;
++		case DOLLAR:
++			if (! PCAP_ISXDIGIT(*s))
++				goto invalid;
++			tmp = pcapint_xdtoi(*s);
++			fsm_state = HEX1;
++			break;
++		case HEX1:
++			if (! PCAP_ISXDIGIT(*s))
++				goto invalid;
++			tmp <<= 4;
++			tmp |= pcapint_xdtoi(*s);
++			fsm_state = HEX2;
++			break;
++		case HEX2:
++			goto invalid;
++		} // switch
++		s++;
++	} // while
++	if (fsm_state == HEX1 || fsm_state == HEX2) {
++		*addr = tmp;
++		return 1;
++	}
++
++invalid:
++	return 0;
++}
++
+ /*
+  * Convert 's', which can have the one of the forms:
+  *
+--- a/nametoaddr.h
++++ b/nametoaddr.h
+@@ -42,6 +42,7 @@ extern "C" {
+ int __pcap_atodn(const char *, bpf_u_int32 *);
+ int __pcap_atoin(const char *, bpf_u_int32 *);
+ int __pcap_nametodnaddr(const char *, u_short *);
++extern int pcapint_atoan(const char *, uint8_t *);
+ 
+ #ifdef __cplusplus
+ }
