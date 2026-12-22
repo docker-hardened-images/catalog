@@ -1,0 +1,50 @@
+// Applies gradle/mirror@v1's repository rewrite to settings-level
+// dependencyResolutionManagement repositories, which that step's init script
+// does not visit. The step makes every decision: which repositories are public
+// upstreams, the destination and the credentials. For each settings Maven
+// repository, this script adds a probe with the same URL to pluginManagement,
+// where the step's live rewrite applies, copies the probe's resulting URL,
+// credentials and Basic authentication onto the settings repository if the step
+// rewrote it, and removes the probe. Without credentials, or with an override
+// the step rejects, the step rewrites nothing and neither does this script.
+//
+// The settings repositories are in use before projectsLoaded, so this runs in
+// settingsEvaluated. It registers from beforeSettings: every init script,
+// including the step's, has registered its settingsEvaluated hook by then, so
+// the step's rewrite is in place before this one runs.
+beforeSettings {
+    gradle.settingsEvaluated { settings ->
+        def plugins = settings.pluginManagement.repositories
+        def repos = settings.dependencyResolutionManagement.repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository)
+        def mirrored = false
+        repos.each { repo ->
+            def upstream = repo.url
+            def probe = plugins.maven {
+                name = "dhiSettingsMirrorProbe"
+                url = upstream
+            }
+            try {
+                if (probe.url != upstream) {
+                    mirrored = true
+                    repo.url = probe.url
+                    repo.credentials {
+                        username = probe.credentials.username
+                        password = probe.credentials.password
+                    }
+                    if (!probe.authentication.withType(org.gradle.authentication.http.BasicAuthentication).isEmpty()) {
+                        repo.authentication {
+                            basic(org.gradle.authentication.http.BasicAuthentication)
+                        }
+                    }
+                }
+            } finally {
+                plugins.remove(probe)
+            }
+        }
+        if (mirrored) {
+            repos.matching { it.url?.host == "packages.confluent.io" }.each { repo ->
+                repo.content { includeGroupByRegex("io\\.confluent(\\..*)?") }
+            }
+        }
+    }
+}

@@ -1,0 +1,627 @@
+Subject: Pin gc-tool dependency versions and add FIPS and musl uber-jar variants
+
+Origin: DHI-internal (package/main/nessie-gc build)
+Base-Tree: git https://github.com/projectnessie/nessie.git 0b3d209e44a73e0462c3828ece617045cb990425
+Verify: cmd `dhi def build package/main/nessie-gc/debian-13/0.yaml` expect "ok: "
+Forwarded: not-needed (DHI build configuration for the packaged gc-tool jar)
+Drop-When: never: the FIPS and musl jar variants and the input reports are DHI build configuration
+Requires: gradle-dependency-lock.patch
+CVE: CVE-2025-14813
+CVE: CVE-2026-8763
+CVE: CVE-2026-5598
+CVE: CVE-2026-13506
+CVE: CVE-2026-0636
+CVE: CVE-2024-25638
+CVE: CVE-2026-102554
+CVE: CVE-2023-2976
+CVE: CVE-2020-8908
+CVE: CVE-2026-45205
+CVE: CVE-2026-57914
+CVE: CVE-2026-73508
+Advisory: https://github.com/advisories/GHSA-mmwx-rj87-vfgr
+Advisory: https://github.com/advisories/GHSA-crjg-w57m-rqqf
+
+Forces bcprov-jdk18on 1.87, dnsjava 3.7.1 (replacing upstream's dnsjavaDowngrade rule),
+hadoop-shaded-guava 1.6.0, commons-configuration2 2.15.1, kerby 2.1.2, every unshaded netty 4.1.x
+artifact to 4.1.142.Final, and snappy-java to the version passed as -PdhiSnappyJavaVersion. A
+:dhi-iceberg-bundled-guava project rebuilds iceberg-bundled-guava the way Iceberg 1.12.0 does, against
+Guava 33.8.0-jre, and is substituted for the Iceberg artifact. A :dhi-curator-client project rebuilds
+curator-client 5.2.0 the way Curator's own shade execution does, against Guava 33.8.0-jre and
+failureaccess 1.0.3 instead of 27.0.1-jre: curator-client's classes and metadata come from the published
+jar unchanged, Guava is relocated into org.apache.curator.shaded in place of the old copy, the old copy's
+Maven metadata is dropped, and curator-client's own POM dependencies are published as they are; it is
+substituted for curator-client. dnsjava's resolver service files are left out of every shadow jar so the
+JVM keeps its own resolver, as with upstream's 3.5.3.
+
+fipsShadowJar builds a second uber jar from a runtime configuration without bcprov-jdk18on,
+conscrypt-openjdk-uber and wildfly-openssl, drops the grpc-shaded tcnative natives, and embeds
+LICENSE/NOTICE texts derived from upstream's with those three modules removed; a second
+VerifyNessieLicenseAttribution run checks them. -PdhiMusl=true leaves the glibc Linux x86_64 and aarch64
+JNI objects out of both jars, and -PdhiSnappyNative=<file> adds a musl libsnappyjava.so at the aarch64
+path. The dhiShadowInputReport tasks record coordinate, file and sha256 of every shadow input for the
+package's input-to-output check.
+
+diff --git a/gc/dhi-curator-client/build.gradle.kts b/gc/dhi-curator-client/build.gradle.kts
+new file mode 100644
+index 0000000000000000000000000000000000000000..42447b73e98839e0255ed469f5d8ab0b0886c452
+--- /dev/null
++++ b/gc/dhi-curator-client/build.gradle.kts
+@@ -0,0 +1,107 @@
++// Rebuild of org.apache.curator:curator-client 5.2.0 (the maven-shade-plugin execution in
++// apache-curator-5.2.0.pom) against a newer Guava. curator-client's own classes and metadata come
++// from the published jar unchanged; its relocated Guava is replaced and the Maven metadata
++// describing that Guava is dropped.
++
++import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
++import java.security.MessageDigest
++
++plugins {
++  `java-library`
++  id("com.gradleup.shadow")
++}
++
++dependencyLocking {
++  lockAllConfigurations()
++  lockMode = LockMode.STRICT
++}
++
++val shadeInputs by
++  configurations.creating {
++    isCanBeConsumed = false
++    isTransitive = false
++  }
++
++// curator-client-5.2.0.pom's dependencies, published as they are; never resolved here.
++val publishedDependencies by
++  configurations.creating {
++    isCanBeConsumed = false
++    isCanBeResolved = false
++  }
++
++dependencies {
++  shadeInputs("org.apache.curator:curator-client:5.2.0")
++  shadeInputs("com.google.guava:guava:33.8.0-jre")
++  shadeInputs("com.google.guava:failureaccess:1.0.3")
++
++  publishedDependencies("org.apache.zookeeper:zookeeper:3.6.3") {
++    exclude("com.sun.jmx", "jmxri")
++    exclude("com.sun.jdmk", "jmxtools")
++    exclude("javax.jms", "jms")
++    exclude("junit", "junit")
++    exclude("org.slf4j", "slf4j-log4j12")
++  }
++  publishedDependencies("com.google.guava:guava:27.0.1-jre")
++  publishedDependencies("org.slf4j:slf4j-api:1.7.25")
++}
++
++fun shadeInput(group: String, module: String) =
++  shadeInputs.incoming
++    .artifactView {
++      componentFilter {
++        it is ModuleComponentIdentifier && it.group == group && it.module == module
++      }
++    }
++    .files
++
++val shadowJar =
++  tasks.named<ShadowJar>("shadowJar") {
++    archiveClassifier = ""
++    configurations = emptyList()
++    val curatorExcludes =
++      listOf("org/apache/curator/shaded/**", "META-INF/maven/com.google.guava/**", "META-INF/MANIFEST.MF")
++    // Patterns on these child specs are not part of the task's cache key.
++    inputs.files(shadeInputs)
++    inputs.property("curatorExcludes", curatorExcludes)
++    inputs.property("guavaExcludes", "META-INF/**")
++    from({ shadeInput("org.apache.curator", "curator-client").map { zipTree(it) } }) {
++      exclude(curatorExcludes)
++    }
++    from({ shadeInput("com.google.guava", "guava").map { zipTree(it) } }) { exclude("META-INF/**") }
++    from({ shadeInput("com.google.guava", "failureaccess").map { zipTree(it) } }) {
++      exclude("META-INF/**")
++    }
++    relocate("com.google", "org.apache.curator.shaded.com.google")
++  }
++
++tasks.named<Jar>("jar") {
++  archiveClassifier = "empty"
++  dependsOn(shadowJar)
++}
++
++listOf("apiElements", "runtimeElements").forEach { name ->
++  configurations.named(name) {
++    extendsFrom(publishedDependencies)
++    outgoing.artifacts.clear()
++    outgoing.variants.clear()
++    outgoing.artifact(shadowJar)
++  }
++}
++
++val dhiShadowInputReport =
++  tasks.register("dhiShadowInputReport") {
++    val out = layout.buildDirectory.file("dhi/dhiShadowInputReport.tsv")
++    inputs.files(shadeInputs)
++    outputs.file(out)
++    doLast {
++      val lines =
++        shadeInputs.resolvedConfiguration.resolvedArtifacts
++          .sortedBy { it.file.name }
++          .map { a ->
++            val sha = MessageDigest.getInstance("SHA-256").digest(a.file.readBytes())
++            val hex = sha.joinToString("") { "%02x".format(it) }
++            "${a.moduleVersion.id}\t${a.file.name}\t$hex\t${a.file.absolutePath}"
++          }
++      out.get().asFile.writeText(lines.joinToString("\n", postfix = "\n"))
++    }
++  }
+diff --git a/gc/dhi-iceberg-bundled-guava/build.gradle.kts b/gc/dhi-iceberg-bundled-guava/build.gradle.kts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e73fcebd1febb58d854d741227826989d943f1c2
+--- /dev/null
++++ b/gc/dhi-iceberg-bundled-guava/build.gradle.kts
+@@ -0,0 +1,75 @@
++// Rebuild of org.apache.iceberg:iceberg-bundled-guava (project(':iceberg-bundled-guava') in the
++// root build.gradle of apache-iceberg-1.12.0) against a newer Guava.
++
++import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
++import java.security.MessageDigest
++
++plugins {
++  `java-library`
++  id("com.gradleup.shadow")
++}
++
++dependencyLocking {
++  lockAllConfigurations()
++  lockMode = LockMode.STRICT
++}
++
++tasks.withType<JavaCompile>().configureEach { options.release = 17 }
++
++dependencies {
++  compileOnly("com.google.guava:guava:33.8.0-jre") {
++    exclude(group = "com.google.code.findbugs")
++    exclude(group = "com.google.errorprone")
++    exclude(group = "com.google.j2objc")
++    exclude(group = "org.jspecify")
++  }
++}
++
++val shadowJar =
++  tasks.named<ShadowJar>("shadowJar") {
++    archiveClassifier = ""
++    configurations = listOf(project.configurations.compileClasspath.get())
++    isZip64 = true
++    dependencies {
++      exclude(dependency("org.slf4j:slf4j-api"))
++      exclude(dependency("org.checkerframework:checker-qual"))
++    }
++    exclude("module-info.class", "META-INF/versions/*/module-info.class")
++    relocate("com.google.common", "org.apache.iceberg.relocated.com.google.common")
++    minimize()
++  }
++
++tasks.named<Jar>("jar") {
++  archiveClassifier = "empty"
++  dependsOn(shadowJar)
++}
++
++listOf("apiElements", "runtimeElements").forEach { name ->
++  configurations.named(name) {
++    outgoing.artifacts.clear()
++    outgoing.variants.clear()
++    outgoing.artifact(shadowJar)
++  }
++}
++
++val dhiShadowInputReport =
++  tasks.register("dhiShadowInputReport") {
++    val conf = configurations.compileClasspath
++    val files = shadowJar.map { it.includedDependencies }
++    val out = layout.buildDirectory.file("dhi/dhiShadowInputReport.tsv")
++    inputs.files(files)
++    outputs.file(out)
++    doLast {
++      val map =
++        conf.get().resolvedConfiguration.resolvedArtifacts.associate {
++          it.file.absolutePath to it.moduleVersion.id.toString()
++        }
++      val lines =
++        files.get().files.sortedBy { it.name }.map { f ->
++          val sha = MessageDigest.getInstance("SHA-256").digest(f.readBytes())
++          val hex = sha.joinToString("") { "%02x".format(it) }
++          "${checkNotNull(map[f.absolutePath]) { "no coordinate for $f" }}\t${f.name}\t$hex\t${f.absolutePath}"
++        }
++      out.get().asFile.writeText(lines.joinToString("\n", postfix = "\n"))
++    }
++  }
+diff --git a/gc/dhi-iceberg-bundled-guava/src/main/java/org/apache/iceberg/GuavaClasses.java b/gc/dhi-iceberg-bundled-guava/src/main/java/org/apache/iceberg/GuavaClasses.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bfef76d10a8a13d3a153f589371d551ce9a3835
+--- /dev/null
++++ b/gc/dhi-iceberg-bundled-guava/src/main/java/org/apache/iceberg/GuavaClasses.java
+@@ -0,0 +1,107 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one
++ * or more contributor license agreements.  See the NOTICE file
++ * distributed with this work for additional information
++ * regarding copyright ownership.  The ASF licenses this file
++ * to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance
++ * with the License.  You may obtain a copy of the License at
++ *
++ *   http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing,
++ * software distributed under the License is distributed on an
++ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++ * KIND, either express or implied.  See the License for the
++ * specific language governing permissions and limitations
++ * under the License.
++ */
++package org.apache.iceberg;
++
++import com.google.common.annotations.VisibleForTesting;
++import com.google.common.base.Joiner;
++import com.google.common.base.MoreObjects;
++import com.google.common.base.Objects;
++import com.google.common.base.Preconditions;
++import com.google.common.base.Splitter;
++import com.google.common.base.Stopwatch;
++import com.google.common.base.Suppliers;
++import com.google.common.base.Throwables;
++import com.google.common.collect.BiMap;
++import com.google.common.collect.FluentIterable;
++import com.google.common.collect.ImmutableBiMap;
++import com.google.common.collect.ImmutableList;
++import com.google.common.collect.ImmutableMap;
++import com.google.common.collect.ImmutableSet;
++import com.google.common.collect.Iterables;
++import com.google.common.collect.Iterators;
++import com.google.common.collect.ListMultimap;
++import com.google.common.collect.Lists;
++import com.google.common.collect.MapMaker;
++import com.google.common.collect.Maps;
++import com.google.common.collect.Multimap;
++import com.google.common.collect.Multimaps;
++import com.google.common.collect.Ordering;
++import com.google.common.collect.Sets;
++import com.google.common.collect.Streams;
++import com.google.common.hash.HashFunction;
++import com.google.common.hash.Hasher;
++import com.google.common.hash.Hashing;
++import com.google.common.io.CountingOutputStream;
++import com.google.common.io.Files;
++import com.google.common.io.Resources;
++import com.google.common.primitives.Bytes;
++import com.google.common.primitives.Ints;
++import com.google.common.primitives.UnsignedBytes;
++import com.google.common.util.concurrent.MoreExecutors;
++import com.google.common.util.concurrent.ThreadFactoryBuilder;
++
++// inspired in part by
++// https://github.com/apache/avro/blob/release-1.8.2/lang/java/guava/src/main/java/org/apache/avro/GuavaClasses.java
++@SuppressWarnings("ReturnValueIgnored")
++public class GuavaClasses {
++
++  /*
++   * Referencing Guava classes here includes them in the minimized and relocated Guava jar
++   */
++  static {
++    VisibleForTesting.class.getName();
++    Joiner.class.getName();
++    MoreObjects.class.getName();
++    Objects.class.getName();
++    Preconditions.class.getName();
++    Splitter.class.getName();
++    Throwables.class.getName();
++    BiMap.class.getName();
++    FluentIterable.class.getName();
++    ImmutableBiMap.class.getName();
++    ImmutableList.class.getName();
++    ImmutableMap.class.getName();
++    ImmutableSet.class.getName();
++    Iterables.class.getName();
++    Iterators.class.getName();
++    ListMultimap.class.getName();
++    Lists.class.getName();
++    MapMaker.class.getName();
++    Maps.class.getName();
++    Multimap.class.getName();
++    Multimaps.class.getName();
++    Ordering.class.getName();
++    Sets.class.getName();
++    Streams.class.getName();
++    Hasher.class.getName();
++    HashFunction.class.getName();
++    Hashing.class.getName();
++    Files.class.getName();
++    Bytes.class.getName();
++    Resources.class.getName();
++    MoreExecutors.class.getName();
++    ThreadFactoryBuilder.class.getName();
++    Iterables.class.getName();
++    CountingOutputStream.class.getName();
++    Suppliers.class.getName();
++    Stopwatch.class.getName();
++    Ints.class.getName();
++    UnsignedBytes.class.getName();
++  }
++}
+diff --git a/gc/gc-tool/build.gradle.kts b/gc/gc-tool/build.gradle.kts
+index d247c9f51e5d25fcf2e7792da128acdd85dfc3df..36b1d5c1c02e01c0dc117990b5c4f8a3c7498374 100644
+--- a/gc/gc-tool/build.gradle.kts
++++ b/gc/gc-tool/build.gradle.kts
+@@ -15,6 +15,7 @@
+  */
+ 
+ import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
++import java.security.MessageDigest
+ 
+ plugins {
+   id("com.gradleup.shadow")
+@@ -27,7 +28,41 @@ apply(from = layout.settingsDirectory.file("gradle/license/licensee.gradle.kts")
+ 
+ publishingHelper { mavenName = "Nessie - GC - Standalone command line tool" }
+ 
+-dnsjavaDowngrade()
++dependencyLocking {
++  lockAllConfigurations()
++  lockMode = LockMode.STRICT
++}
++
++val dhiSnappyJavaVersion = providers.gradleProperty("dhiSnappyJavaVersion")
++
++configurations.configureEach {
++  resolutionStrategy {
++    eachDependency {
++      when {
++        requested.group == "org.bouncycastle" && requested.name.endsWith("-jdk18on") ->
++          useVersion("1.87")
++        requested.group == "dnsjava" && requested.name == "dnsjava" -> useVersion("3.7.1")
++        requested.group == "org.apache.hadoop.thirdparty" &&
++          requested.name == "hadoop-shaded-guava" -> useVersion("1.6.0")
++        requested.group == "org.apache.commons" && requested.name == "commons-configuration2" ->
++          useVersion("2.15.1")
++        requested.group == "org.apache.kerby" -> useVersion("2.1.2")
++        requested.group == "io.netty" && !requested.name.startsWith("netty-tcnative") ->
++          useVersion("4.1.142.Final")
++        requested.group == "org.xerial.snappy" && requested.name == "snappy-java" ->
++          useVersion(dhiSnappyJavaVersion.get())
++      }
++    }
++    dependencySubstitution {
++      substitute(module("org.apache.iceberg:iceberg-bundled-guava"))
++        .using(project(":dhi-iceberg-bundled-guava"))
++        .because("relocated Guava 33.8.0-jre instead of Iceberg's bundled 33.7.1-jre")
++      substitute(module("org.apache.curator:curator-client"))
++        .using(project(":dhi-curator-client"))
++        .because("relocated Guava 33.8.0-jre instead of Curator's shaded 27.0.1-jre")
++    }
++  }
++}
+ 
+ dependencies {
+   implementation(nessieProject("nessie-client"))
+@@ -194,3 +229,208 @@ shadowJar.configure {
+   manifest { attributes["Main-Class"] = mainClassName }
+   finalizedBy(copyUberJar)
+ }
++
++val dnsjavaResolverServices =
++  listOf(
++    "META-INF/services/java.net.spi.InetAddressResolverProvider",
++    "META-INF/services/sun.net.spi.nameservice.NameServiceDescriptor",
++  )
++
++val muslGlibcNatives =
++  listOf(
++    "org/xerial/snappy/native/Linux/x86_64/libsnappyjava.so",
++    "org/xerial/snappy/native/Linux/aarch64/libsnappyjava.so",
++    "META-INF/native/libnetty_transport_native_epoll_x86_64.so",
++    "META-INF/native/libnetty_transport_native_epoll_aarch_64.so",
++    "META-INF/native/libio_grpc_netty_shaded_netty_transport_native_epoll_x86_64.so",
++    "META-INF/native/libio_grpc_netty_shaded_netty_transport_native_epoll_aarch_64.so",
++    "META-INF/native/libio_grpc_netty_shaded_netty_tcnative_linux_x86_64.so",
++    "META-INF/native/libio_grpc_netty_shaded_netty_tcnative_linux_aarch_64.so",
++    "META-INF/native/libconscrypt_openjdk_jni-linux-x86_64.so",
++    "META-INF/native/libconscrypt_openjdk_jni-linux-aarch_64.so",
++    "linux-x86_64/libwfssl.so",
++    "com/sun/jna/linux-x86-64/libjnidispatch.so",
++    "com/sun/jna/linux-aarch64/libjnidispatch.so",
++    "native/libagrona-x86_64-linux.so",
++    "native/libagrona-aarch64-linux.so",
++  )
++
++val dhiMusl = providers.gradleProperty("dhiMusl").map { it.toBoolean() }.orElse(false)
++val dhiSnappyNative = providers.gradleProperty("dhiSnappyNative")
++
++tasks.withType<ShadowJar>().configureEach {
++  exclude(dnsjavaResolverServices)
++  if (dhiMusl.get()) {
++    exclude(muslGlibcNatives)
++    if (dhiSnappyNative.isPresent) {
++      from(dhiSnappyNative.map { file(it) }) {
++        into("org/xerial/snappy/native/Linux/aarch64")
++        rename { "libsnappyjava.so" }
++      }
++    }
++  }
++}
++
++val dhiFipsExcludedModules =
++  listOf(
++    "org.bouncycastle" to "bcprov-jdk18on",
++    "org.conscrypt" to "conscrypt-openjdk-uber",
++    "org.wildfly.openssl" to "wildfly-openssl",
++  )
++
++val dhiFipsRuntimeClasspath =
++  configurations.resolvable("dhiFipsRuntimeClasspath") {
++    extendsFrom(configurations.implementation.get(), configurations.runtimeOnly.get())
++    attributes {
++      attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_RUNTIME))
++      attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
++      attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.JAR))
++      attribute(Bundling.BUNDLING_ATTRIBUTE, objects.named(Bundling.EXTERNAL))
++      attribute(
++        TargetJvmEnvironment.TARGET_JVM_ENVIRONMENT_ATTRIBUTE,
++        objects.named(TargetJvmEnvironment.STANDARD_JVM),
++      )
++      attribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, 21)
++    }
++    dhiFipsExcludedModules.forEach { (g, m) -> exclude(group = g, module = m) }
++  }
++
++val dhiFipsAttributionDir = layout.buildDirectory.dir("dhi/fips-attribution")
++
++val dhiFipsAttribution =
++  tasks.register("dhiFipsAttribution") {
++    val licenseIn = layout.settingsDirectory.file("gradle/built-uber-dists/LICENSE-BINARY-DIST")
++    val noticeIn = layout.settingsDirectory.file("gradle/built-uber-dists/NOTICE-BINARY-DIST")
++    val outDir = dhiFipsAttributionDir
++    val markers = dhiFipsExcludedModules.map { (g, m) -> "$g:$m" }.toSet()
++    inputs.files(licenseIn, noticeIn)
++    outputs.dir(outDir)
++    doLast {
++      val lines = licenseIn.asFile.readLines()
++      val out = mutableListOf<String>()
++      var i = 0
++      val dropped = mutableSetOf<String>()
++      while (i < lines.size) {
++        val line = lines[i]
++        if (line == "---" && i + 1 < lines.size && lines[i + 1] in markers) {
++          dropped.add(lines[i + 1])
++          i += 2
++          while (i < lines.size && lines[i] != "---") i++
++          continue
++        }
++        if (line in markers) {
++          dropped.add(line)
++          i++
++          continue
++        }
++        out.add(line)
++        i++
++      }
++      check(dropped == markers) { "FIPS-excluded LICENSE entries not all found: ${markers - dropped}" }
++      val dir = outDir.get().asFile
++      dir.mkdirs()
++      dir.resolve("LICENSE-BINARY-DIST").writeText(out.joinToString("\n", postfix = "\n"))
++      val notice = noticeIn.asFile.readText()
++      dir.resolve("NOTICE-BINARY-DIST").writeText(notice)
++    }
++  }
++
++val fipsShadowJar =
++  tasks.register<ShadowJar>("fipsShadowJar") {
++    group = "build"
++    description = "Uber-jar without non-FIPS crypto providers"
++    archiveClassifier = "fips"
++    from(sourceSets.main.map { it.output })
++    configurations = listOf(dhiFipsRuntimeClasspath.get())
++    manifest { attributes["Main-Class"] = mainClassName }
++    mergeServiceFiles()
++    exclude(
++      "META-INF/INDEX.LIST",
++      "META-INF/*.SF",
++      "META-INF/*.DSA",
++      "META-INF/*.RSA",
++      "module-info.class",
++      "META-INF/versions/*/module-info.class",
++    )
++    exclude("META-INF/native/*io_grpc_netty_shaded_netty_tcnative*")
++    exclude("META-INF/resources/LICENSE.txt", "META-INF/resources/NOTICE.txt")
++    from(dhiFipsAttribution) {
++      into("META-INF/resources")
++      rename { if (it == "LICENSE-BINARY-DIST") "LICENSE.txt" else "NOTICE.txt" }
++    }
++  }
++
++val copyFipsUberJar =
++  tasks.register<Copy>("copyFipsUberJar") {
++    group = "build"
++    dependsOn(fipsShadowJar)
++    from(fipsShadowJar.flatMap { it.archiveFile })
++    into(project.layout.buildDirectory.dir("executable-fips"))
++    rename { "nessie-gc.jar" }
++  }
++
++val generateFipsLicenseInventory =
++  tasks.register<GenerateShadowLicenseInventory>("generateFipsLicenseInventory") {
++    group = "verification"
++    selectedDependencies.from(fipsShadowJar.map { it.includedDependencies })
++    minimized.set(fipsShadowJar.flatMap { it.minimizeJar })
++    coordinatesByPath.set(
++      dhiFipsRuntimeClasspath.map { conf ->
++        conf.resolvedConfiguration.resolvedArtifacts
++          .groupBy { it.file.absolutePath }
++          .mapValues { (path, values) ->
++            val coordinates = values.map { it.moduleVersion.id.toString() }.distinct()
++            require(coordinates.size == 1) { "Ambiguous Shadow input coordinate: $path" }
++            coordinates.single()
++          }
++      },
++    )
++    inventory.set(layout.buildDirectory.file("reports/licensee/fips-shadow-inputs.json"))
++  }
++
++val verifyFipsLicenseAttribution =
++  tasks.register<VerifyNessieLicenseAttribution>("verifyFipsLicenseAttribution") {
++    group = "verification"
++    dependsOn("licensee")
++    licenseeReport.set(layout.buildDirectory.file("reports/licensee/artifacts.json"))
++    sbom.set(generateFipsLicenseInventory.flatMap { it.inventory })
++    licenseFile.set(dhiFipsAttribution.map { layout.buildDirectory.file("dhi/fips-attribution/LICENSE-BINARY-DIST").get() })
++    noticeFile.set(dhiFipsAttribution.map { layout.buildDirectory.file("dhi/fips-attribution/NOTICE-BINARY-DIST").get() })
++    projectGroups.set(setOf("org.projectnessie.nessie", "org.projectnessie.nessie-integrations"))
++    generatedComponentNames.set(emptySet())
++    deliveredAttributionArchives.from(copyFipsUberJar.map { it.destinationDir.resolve("nessie-gc.jar") })
++    validationReport.set(layout.buildDirectory.file("reports/licensee/fips-attribution-validation.txt"))
++  }
++
++tasks.named("checkDistributionLicenses") { dependsOn(verifyFipsLicenseAttribution) }
++
++fun registerInputReport(name: String, task: TaskProvider<ShadowJar>, conf: Provider<out Configuration>) =
++  tasks.register(name) {
++    val files = task.map { it.includedDependencies }
++    val out = layout.buildDirectory.file("dhi/$name.tsv")
++    val coords =
++      conf.map { c ->
++        c.resolvedConfiguration.resolvedArtifacts.associate {
++          it.file.absolutePath to
++            "${it.moduleVersion.id}${it.classifier?.let { cl -> ":$cl" } ?: ""}"
++        }
++      }
++    inputs.files(files)
++    outputs.file(out)
++    doLast {
++      val map = coords.get()
++      val lines =
++        files.get().files.sortedBy { it.name }.map { f ->
++          val sha = MessageDigest.getInstance("SHA-256").digest(f.readBytes())
++          val hex = sha.joinToString("") { "%02x".format(it) }
++          val coordinate = checkNotNull(map[f.absolutePath]) { "no coordinate for $f" }
++          "$coordinate\t${f.name}\t$hex\t${f.absolutePath}"
++        }
++      out.get().asFile.writeText(lines.joinToString("\n", postfix = "\n"))
++    }
++  }
++
++val dhiShadowInputReport =
++  registerInputReport("dhiShadowInputReport", shadowJar, configurations.runtimeClasspath)
++val dhiFipsShadowInputReport =
++  registerInputReport("dhiFipsShadowInputReport", fipsShadowJar, dhiFipsRuntimeClasspath)
+diff --git a/gradle/projects.main.properties b/gradle/projects.main.properties
+index f87377d9145ce8455083a2c0d36c621adf4029f9..8a5bfc651057a7b10f0e1d21fd0fb703cad67086 100644
+--- a/gradle/projects.main.properties
++++ b/gradle/projects.main.properties
+@@ -18,6 +18,8 @@ nessie-events-ri=events/ri
+ nessie-events-service=events/service
+ nessie-events-spi=events/spi
+ nessie-model=api/model
++dhi-curator-client=gc/dhi-curator-client
++dhi-iceberg-bundled-guava=gc/dhi-iceberg-bundled-guava
+ nessie-gc-base=gc/gc-base
+ nessie-gc-base-tests=gc/gc-base-tests
+ nessie-gc-repository-jdbc=gc/gc-repository-jdbc
