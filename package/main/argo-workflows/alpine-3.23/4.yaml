@@ -4,7 +4,7 @@ image: dhi.io/pkg-argo-workflows
 variant: runtime
 tags:
   - 4.1.8-alpine3.23
-  - 4.1.8-r0-alpine3.23
+  - 4.1.8-r1-alpine3.23
 platforms:
   - linux/amd64
   - linux/arm64
@@ -14,7 +14,7 @@ vars:
   GOLANG_VERSION: 1.26.12-r3
   MODULE_MAJOR_VERSION: v4
   PACKAGE_NAME: argo-workflows-4
-  REL: "0"
+  REL: "1"
   SEMVER_MAJOR_MINOR_VERSION: "4.1"
   SEMVER_MAJOR_VERSION: "4"
   SEMVER_VERSION: 4.1.8
@@ -68,6 +68,12 @@ contents:
             download: true
             replaces:
               - github.com/chrismellard/docker-credential-acr-env=github.com/osscontainertools/docker-credential-acr@v0.8.0
+        - name: separate controller and server gateway sources
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/controller-without-legacy-gateway-v4.patch
         - name: test
           work-dir: /go/src/github.com/argoproj/argo-workflows
           runs: |
@@ -80,6 +86,7 @@ contents:
 
             UTIL_PACKAGES=$(go list ./util/... | grep -Ev './util/(telemetry|sqldb)')
             go test -v -count=1 -timeout=4m $UTIL_PACKAGES
+            go test -v -count=1 -timeout=3m -tags=dhi_workflow_controller ./util/json ./workflow/common
         - name: build-backend
           uses: go/build@v1
           work-dir: /go/src/github.com/argoproj/argo-workflows
@@ -90,6 +97,7 @@ contents:
               - -X github.com/argoproj/argo-workflows/v4.gitCommit=f35309420c4c81033e1c3eb8c28aa9a18d42d973
             output: ${target.dir}/usr/bin/workflow-controller
             packages: ./cmd/workflow-controller
+            tags: dhi_workflow_controller
         - name: build dev
           uses: go/build@v1
           work-dir: /go/src/github.com/argoproj/argo-workflows
@@ -101,6 +109,22 @@ contents:
             output: ${target.dir}/usr/bin/workflow-controller-dev
             packages: ./cmd/workflow-controller
             strip: false
+            tags: dhi_workflow_controller
+        - name: verify controller gateway linkage
+          runs: |
+            set -eux -o pipefail
+
+            for binary in "${target.dir}/usr/bin/workflow-controller" "${target.dir}/usr/bin/workflow-controller-dev"; do
+              go version -m "$binary" | awk '
+                $1 == "dep" && $2 == "github.com/grpc-ecosystem/grpc-gateway" { print; legacy = 1 }
+                $1 == "dep" && $2 == "github.com/grpc-ecosystem/grpc-gateway/v2" { print; modern = 1 }
+                END {
+                  if (legacy || !modern) {
+                    print "expected grpc-gateway/v2 and no grpc-gateway v1 in the controller" > "/dev/stderr"
+                    exit 1
+                  }
+                }'
+            done
         - uses: dhi/build-pkg:0
           with:
             description: Argo-workflows
@@ -110,7 +134,7 @@ contents:
             name: argo-workflows-4
             priority: "200"
             provides: argo-workflows=$pkg_full_version
-            rel: 0
+            rel: 1
             replaces: argo-workflows
             subpackages:
               - files:
@@ -125,6 +149,11 @@ contents:
           uid: 0
           gid: 0
           source: package/main/argo-workflows/patch/cve-2026-116587-go-jose-v4.patch
+        - type: file
+          path: ${source.dir}/patch/controller-without-legacy-gateway-v4.patch
+          uid: 0
+          gid: 0
+          source: package/main/argo-workflows/patch/controller-without-legacy-gateway-v4.patch
 os-release:
   name: Docker Hardened Images (Alpine)
   id: alpine
