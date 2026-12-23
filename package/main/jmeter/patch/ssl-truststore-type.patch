@@ -1,0 +1,40 @@
+Subject: Load javax.net.ssl.trustStore with javax.net.ssl.trustStoreType and its password
+
+Origin: DHI-internal (FIPS image support)
+Base-Tree: git https://github.com/apache/jmeter.git 34a2785748e9e0b14702595e8682c387869deda3
+Regenerate: `diff -u` of src/core/src/main/java/org/apache/jmeter/util/SSLManager.java after making getTrustStore() read javax.net.ssl.trustStoreType and javax.net.ssl.trustStorePassword
+Verify: cmd `go test ./image/jmeter/tests -run TestFipsHTTPSRefusesChaCha20 -count=1` expect "ok"
+Forwarded: no
+Drop-When: never: upstream master (6.0.0) still opens javax.net.ssl.trustStore as JKS; drop the patch once a release reads javax.net.ssl.trustStoreType
+
+SSLManager loads the file named by javax.net.ssl.trustStore as a JKS keystore with no
+password, whatever javax.net.ssl.trustStoreType says. The FIPS images point that property
+at a BCFKS truststore, which a JKS keystore cannot read, so every HTTPS sample failed with
+"Can't load TrustStore". The type and password now come from the same javax.net.ssl
+properties the JDK's own trust manager reads; with them unset, behaviour is unchanged.
+
+--- a/src/core/src/main/java/org/apache/jmeter/util/SSLManager.java	2026-12-16 10:15:30.223468171 -0600
++++ b/src/core/src/main/java/org/apache/jmeter/util/SSLManager.java	2026-12-16 10:15:30.233062898 -0600
+@@ -262,9 +262,10 @@
+             }
+             log.info("TrustStore Location: {}", fileName);
+ 
++            String type = System.getProperty("javax.net.ssl.trustStoreType", "JKS"); // $NON-NLS-1$ $NON-NLS-2$
+             try {
+-                this.trustStore = KeyStore.getInstance("JKS");
+-                log.info("TrustStore created OK, Type: JKS");
++                this.trustStore = KeyStore.getInstance(type);
++                log.info("TrustStore created OK, Type: {}", type);
+             } catch (Exception e) {
+                 this.trustStore = null;
+                 throw new RuntimeException("Problem creating truststore: "+e.getMessage(), e);
+@@ -275,7 +276,8 @@
+ 
+                 if (initStore.exists()) {
+                     try (InputStream fis = new FileInputStream(initStore)) {
+-                        this.trustStore.load(fis, null);
++                        String password = System.getProperty("javax.net.ssl.trustStorePassword"); // $NON-NLS-1$
++                        this.trustStore.load(fis, password == null ? null : password.toCharArray());
+                         log.info("Truststore loaded OK from file");
+                     }
+                 } else {

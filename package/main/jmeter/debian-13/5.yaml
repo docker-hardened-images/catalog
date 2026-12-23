@@ -1,0 +1,168 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-jmeter
+variant: runtime
+tags:
+  - 5.6.3
+  - 5.6.3-r0
+  - 5.6.3-debian13
+  - 5.6.3-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 34a2785748e9e0b14702595e8682c387869deda3
+  JDK_MAJOR_VERSION: "17"
+  JDK_VERSION: 1:17.0.21.1+2-0
+  PACKAGE_NAME: jmeter-5
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "5.6"
+  SEMVER_MAJOR_VERSION: "5"
+  SEMVER_VERSION: 5.6.3
+  VERSION: 5.6.3
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: jmeter
+      work-dir: ${source.dir}/jmeter
+      environment:
+        GRADLE_USER_HOME: /root/.gradle
+        JAVA_HOME: /usr/lib/jvm/temurin-17
+      caches:
+        - path: /root/.gradle
+      contents:
+        packages:
+          - bash
+          - ca-certificates
+          - coreutils
+          - findutils
+          - git
+          - grep
+          - gzip
+          - sed
+          - tar
+          - eclipse-temurin-17-jdk=1:17.0.21.1+2-0
+        files:
+          - url: git+https://github.com/apache/jmeter.git#rel/v5.6.3
+            checksum: 34a2785748e9e0b14702595e8682c387869deda3
+            path: ${source.dir}/jmeter
+            spdx:
+              name: jmeter
+              version: 5.6.3
+              packages:
+                - name: jmeter
+                  purl: pkg:maven/org.apache.jmeter/ApacheJMeter_core@5.6.3
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: apply patches
+          uses: patch@v1
+          with:
+            options: -p1 --fuzz=0
+            patches:
+              - ${source.dir}/checksum-maven-central.patch
+              - ${source.dir}/ssl-truststore-type.patch
+              - ${source.dir}/dnsjava-3.patch
+              - ${source.dir}/library-bumps.patch
+        - name: build
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            ./gradlew :src:dist:distTar --no-daemon --console=plain -Prelease \
+              -PjdkBuildVersion=0 -PenableMavenLocal=false -PenableErrorprone=false \
+              -PskipCheckstyle -PskipJavadoc -Pwerror=false
+            test -s "src/dist/build/distributions/apache-jmeter-5.6.3.tgz"
+        - name: stage jmeter home
+          runs: |
+            set -eux -o pipefail
+
+            home="${target.dir}/usr/share/jmeter"
+            install -d "${home}"
+            tar -xzf "src/dist/build/distributions/apache-jmeter-5.6.3.tgz" -C "${home}" \
+              --strip-components=1 --exclude='*/docs' --exclude='*/printable_docs'
+            test -f "${home}/bin/ApacheJMeter.jar"
+            test -f "${home}/bin/jmeter.properties"
+            test -f "${home}/LICENSE"
+            test ! -e "${home}/bin/rmi_keystore.jks"
+            launcher="${target.dir}/launcher/usr"
+            install -d "${launcher}/bin" "${launcher}/share/jmeter/bin" "${launcher}/share/jmeter/extras"
+            for script in create-rmi-keystore.sh heapdump.sh jmeter jmeter-server jmeter.sh mirror-server \
+              mirror-server.sh shutdown.sh stoptest.sh threaddump.sh; do
+              mv "${home}/bin/${script}" "${launcher}/share/jmeter/bin/"
+            done
+            mv "${home}/extras/proxycert.sh" "${home}/extras/schematic.sh" "${launcher}/share/jmeter/extras/"
+            ln -s ../share/jmeter/bin/jmeter "${launcher}/bin/jmeter"
+        - name: jmeter libraries sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: java-archive-cataloger
+            prefix: jmeter-libs
+            source: ${target.dir}/usr/share/jmeter
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - eclipse-temurin-21-jre
+            description: Apache JMeter load and performance testing tool
+            files:
+              - usr
+            license: Apache-2.0
+            name: jmeter-5
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - busybox-binsh
+                deb:
+                  depends:
+                    - coreutils
+                    - dash
+                    - gawk
+                    - gnu-which
+                depends:
+                  - jmeter-5=$pkg_full_version
+                files:
+                  - path: usr
+                    source: launcher/usr
+                name: jmeter-5-launcher
+            url: https://jmeter.apache.org
+            version: 5.6.3
+      paths:
+        - type: file
+          path: ${source.dir}/checksum-maven-central.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/jmeter/patch/checksum-maven-central.patch
+        - type: file
+          path: ${source.dir}/ssl-truststore-type.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/jmeter/patch/ssl-truststore-type.patch
+        - type: file
+          path: ${source.dir}/dnsjava-3.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/jmeter/patch/dnsjava-3.patch
+        - type: file
+          path: ${source.dir}/library-bumps.patch
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/jmeter/patch/library-bumps.patch
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/

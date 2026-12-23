@@ -1,0 +1,122 @@
+Subject: Move dnsjava to 3.7.1 with upstream's Resolver.setTimeout(Duration) change
+
+JMeter 5.6.3 bundles dnsjava 2.1.9, which does not check that the records in a DNS reply
+are relevant to the query, so the DNS Cache Manager's custom resolver can accept records for
+other zones; dnsjava 3.6.0 fixed it. dnsjava 3.6.0 to 3.6.5 fail to normalize a reply that
+carries an invalid CNAME entry, on the Lookup path the custom resolver takes; dnsjava 3.7.0
+fixed it. dnsjava 3 deprecates Resolver.setTimeout(int, int), which DNSCacheManager calls, and
+JMeter compiles with -Werror, so the version bump alone fails in src/protocol/http
+compileJava. Upstream's change on master replaced that call with setTimeout(Duration).
+
+Origin: backport, https://github.com/apache/jmeter/commit/c6c6c07e5c8def261959c9abda8f64ca839ed392
+CVE: CVE-2024-25638
+Advisory: https://github.com/dnsjava/dnsjava/security/advisories/GHSA-hg22-jxmg-ppq9
+Base-Tree: git https://github.com/apache/jmeter.git 34a2785748e9e0b14702595e8682c387869deda3
+Adaptation: Carries the dnsjava version bump, its license override and upstream's setTimeout(Duration) hunk, with dnsjava 3.7.1 instead of upstream's 3.6.3, the first line with the CNAME normalization fix. Upstream's createResolver rewrite, which adds host:port server entries, and its UnresolvedAddressException catch in customRequestLookup are not carried: dnsjava 3.7.1 keeps the String[] ExtendedResolver constructor that 5.6.3's createResolver calls, and that constructor resolves the server names when the resolver is built. The trust for dnsjava's 3.x signing key goes into checksum.xml and the checksum plugin's cached-pgp-keys directory, the verification files 5.6.3 uses, instead of upstream's gradle/verification-metadata.xml and verification-keyring.keys; it is the key upstream trusts for the dnsjava group. The expected_release_jars.csv and test changes are not carried: the package build runs distTar, which neither checks the jar list nor compiles tests.
+Verify: cmd `go test ./image/jmeter/tests -run TestDNSCacheManagerCustomResolver -count=1` expect "ok"
+
+diff --git a/checksum.xml b/checksum.xml
+index 6e5695b..3d7346d 100644
+--- a/checksum.xml
++++ b/checksum.xml
+@@ -86,6 +86,7 @@
+     <trusted-key id='0186f8b24c5bc02c94a0e0e486f75e83e1ee085f' group='de.thetaphi' />
+     <trusted-key id='1fa37fbe4453c1073e7ef61d6449005f96bc97a3' group='de.undercouch' />
+     <trusted-key id='3e1ac64f4e34e290503c90323449ec3ac2efe8aa' group='dnsjava' />
++    <trusted-key id='e06a36f67d8c1bd13f1f278d0ca7139cbc7026f9' group='dnsjava' />
+     <trusted-key id='8756c4f765c9ac3cb6b85d62379ce192d401ab61' group='info.picocli' />
+     <trusted-key id='aa417737bd805456db3cbdde6601e5c08dccbb96' group='info.picocli' />
+     <trusted-key id='c62c0ce2e5c346b2d9bf2d8bb2ca0dfe9ed21c6e' group='io.burt' />
+diff --git a/src/bom-thirdparty/build.gradle.kts b/src/bom-thirdparty/build.gradle.kts
+index 5a91e9d..9c12fc9 100644
+--- a/src/bom-thirdparty/build.gradle.kts
++++ b/src/bom-thirdparty/build.gradle.kts
+@@ -68,7 +68,7 @@ dependencies {
+         api("commons-lang:commons-lang:2.6")
+         api("commons-logging:commons-logging:1.3.0")
+         api("commons-net:commons-net:3.10.0")
+-        api("dnsjava:dnsjava:2.1.9")
++        api("dnsjava:dnsjava:3.7.1")
+         api("io.burt:jmespath-core:0.6.0")
+         api("io.burt:jmespath-jackson:0.6.0")
+         api("javax.activation:javax.activation-api:1.2.0")
+diff --git a/src/licenses/build.gradle.kts b/src/licenses/build.gradle.kts
+index e229246..9bfb181 100644
+--- a/src/licenses/build.gradle.kts
++++ b/src/licenses/build.gradle.kts
+@@ -104,7 +104,7 @@ val gatherBinaryLicenses by tasks.registering(GatherLicenseTask::class) {
+     // That enables to have "version-independent" MIT license in licenses/slf4j-api, and
+     // it would be copied provided the detected license for slf4j-api is MIT.
+ 
+-    overrideLicense("dnsjava:dnsjava:2.1.9") {
++    overrideLicense("dnsjava:dnsjava:3.7.1") {
+         expectedLicense = SpdxLicense.BSD_2_Clause
+     }
+ 
+diff --git a/src/protocol/http/src/main/java/org/apache/jmeter/protocol/http/control/DNSCacheManager.java b/src/protocol/http/src/main/java/org/apache/jmeter/protocol/http/control/DNSCacheManager.java
+index 8b67fa1..97b3237 100644
+--- a/src/protocol/http/src/main/java/org/apache/jmeter/protocol/http/control/DNSCacheManager.java
++++ b/src/protocol/http/src/main/java/org/apache/jmeter/protocol/http/control/DNSCacheManager.java
+@@ -20,6 +20,7 @@ package org.apache.jmeter.protocol.http.control;
+ import java.io.Serializable;
+ import java.net.InetAddress;
+ import java.net.UnknownHostException;
++import java.time.Duration;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.LinkedHashMap;
+@@ -270,7 +271,7 @@ public class DNSCacheManager extends ConfigTestElement implements TestIterationL
+             Lookup lookup = new Lookup(host, Type.A);
+             lookup.setCache(lookupCache);
+             if (timeoutMs > 0) {
+-                resolver.setTimeout(timeoutMs / 1000, timeoutMs % 1000);
++                resolver.setTimeout(Duration.ofMillis(timeoutMs));
+             }
+             lookup.setResolver(resolver);
+             Record[] records = lookup.run();
+diff --git a/gradle/checksum-dependency-plugin/cached-pgp-keys/b5/6da2b39d3a4085b5.fingerprints b/gradle/checksum-dependency-plugin/cached-pgp-keys/b5/6da2b39d3a4085b5.fingerprints
+new file mode 100644
+index 0000000..04f4be4
+--- /dev/null
++++ b/gradle/checksum-dependency-plugin/cached-pgp-keys/b5/6da2b39d3a4085b5.fingerprints
+@@ -0,0 +1 @@
++e06a36f67d8c1bd13f1f278d0ca7139cbc7026f9
+diff --git a/gradle/checksum-dependency-plugin/cached-pgp-keys/f9/0ca7139cbc7026f9.fingerprints b/gradle/checksum-dependency-plugin/cached-pgp-keys/f9/0ca7139cbc7026f9.fingerprints
+new file mode 100644
+index 0000000..04f4be4
+--- /dev/null
++++ b/gradle/checksum-dependency-plugin/cached-pgp-keys/f9/0ca7139cbc7026f9.fingerprints
+@@ -0,0 +1 @@
++e06a36f67d8c1bd13f1f278d0ca7139cbc7026f9
+diff --git a/gradle/checksum-dependency-plugin/cached-pgp-keys/f9/e06a36f67d8c1bd13f1f278d0ca7139cbc7026f9.asc b/gradle/checksum-dependency-plugin/cached-pgp-keys/f9/e06a36f67d8c1bd13f1f278d0ca7139cbc7026f9.asc
+new file mode 100644
+index 0000000..6ff1211
+--- /dev/null
++++ b/gradle/checksum-dependency-plugin/cached-pgp-keys/f9/e06a36f67d8c1bd13f1f278d0ca7139cbc7026f9.asc
+@@ -0,0 +1,26 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mQINBGB4oUgBEADRWQgoKgiLh40ItTA9dndbjOrGmkLaYLKLdWYXd384sDA/DNDP
++s/Bj4Du0/3JRRW8Ld3P67AqI1Yhpw1kdmqKzd+jcUoYLxEAvh+enYeGIYEMRtKVD
++S9vVSJ6jO7DxvY8f0XUCUyvtKd3UgJujCoFrcullo/hQh7pwlxKiLNWANOuC4TD6
++Bx6xZOHGSQbr66NInnhD9KgoVO/ajHqaFIs770XfzPHY54QgVaN+9Lg+tv0A8zUh
++33yV6bVa1/v4XYUiJMf18tdMl/juHGDOjPp21uX+J8ma3a1EguPrPWZOdLRZEJQ4
++TgL1nr0LDdxPNHxcAT6ArMtqMFzTHXg2rT0O+XzaNozctf7hCS2XY7BFIO/9p3BN
++UFRczvwndtzVUYTjDUWHNU7qtVvUty3rimeuVPoNAe4ZxVK3mNMvfzVPnuafwRE5
++5nI44qVBQPaP/RG/eETB5zysctU5tXOdCSymraEPNf1Mwc95EiRJmRa0SsfztyOu
++yRnT5/k1kxP+p/mHBBwgaGKD6QzfBgfM30KF4DGMjGOzCFuIGd9HT+/l1av2W41B
++PJj9sZN5Ww7PeFynZY9JYJZ7e7dWx2ogiqvw8iNzY+a1usPj7mcHo4WpOAct+cW+
++g5JLteO9rP6UR5fYCVS+Q9GtKd/Gub2CxsjR7W37y1oJsfJ6Vdrxcvzb/QARAQAB
++uQINBGB4oUgBEADAHw3y9mV6AFjp//TLqWIfPJKJNT22xtKoooJ5/LWr3CKFr5JD
++7R85UEsk/UXV+Jb0Ix55+3pQIj6MkkQqS69bVInb+U585eX4Jt//hfRpk+WphtxD
++3Svsps9qV9i/WftALCszo17jo6iac9UJXAHFwN1SO7Y99F8zudJyZFPTDS0I57Gv
++Q0SBKTWT7YSnb+tjVI31/7cVeF6HuLcgZrA+9JYO4vWU/4eSgh+CqIDfy2NgSVik
++KgEQP0LtL+a03zgrkIOU6hFC90VJ3Cgs0NCHeFlnbFE/gmmwDrLI531RTEx29LSD
++eqFRHtNQV6URjXg7AdcnIgR2FNTzClPQJRWA4xMAqd60QzeJVgvbhJXBMLp2KZon
++dn7HWdkLfkKHDuLxbQ4TXUOLVTWHhvmYlufWWArqw8YSkQb0MrM80zjmMXxchh3k
++abOj98/1STg2MSNCp6qP0NrbSzF3X0hnDliJJN70JISxrZuKZdL2gcjgqMp+NhoA
++m5936Rrz4lb9dJW1/ZrH23Bl+dJ5e2BcjRmazJ+qB9iY/XUbFzDzGJysP6T+qy4A
++ErKJXQ1o6RMCJsNidHsAAjdLp0i29kgclEB4uDhh84vNva/IMgOdX6BKnlqRpbQC
++YLzefa164symp9qF3H8ate1obnsqK85GVSEmV84JHLi/f6SBvZQkA6SbgQARAQAB
++=fzqF
++-----END PGP PUBLIC KEY BLOCK-----
