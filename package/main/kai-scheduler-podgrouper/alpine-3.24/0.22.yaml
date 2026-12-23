@@ -1,0 +1,165 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-kai-scheduler-podgrouper
+variant: runtime
+tags:
+  - 0.22.0-alpine3.24
+  - 0.22.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2026-12-22"
+  end-of-life: "2027-12-22"
+vars:
+  COMMIT_SHA: eec41ce3dc478421b5f76f488168d547bc5f6bfd
+  GOLANG_MAJOR_MINOR_VERSION: "1.26"
+  GOLANG_VERSION: 1.26.12-r3
+  KAI_MODULE: github.com/kai-scheduler/KAI-scheduler
+  KAI_VERSION_PKG: pkg/common/version
+  LICENSE_FILES: LICENSE NOTICE COPYRIGHT
+  PACKAGE_NAME: kai-scheduler-podgrouper-0.22
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.22"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.22.0
+  VERSION: 0.22.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: kai-scheduler-podgrouper-0.22
+      work-dir: /go/src/github.com/kai-scheduler/KAI-scheduler
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - git
+          - mawk
+          - sed
+          - golang-1.26=1.26.12-r3
+          - golang-1.26-oci-config=1.26.12-r3
+        files:
+          - url: git+https://github.com/kai-scheduler/KAI-scheduler.git#v0.22.0
+            checksum: eec41ce3dc478421b5f76f488168d547bc5f6bfd
+            path: /go/src/github.com/kai-scheduler/KAI-scheduler
+            spdx:
+              name: kai-scheduler-podgrouper
+              version: 0.22.0
+              packages:
+                - name: kai-scheduler-podgrouper
+                  purl: pkg:golang/github.com/kai-scheduler/KAI-scheduler@0.22.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+              - go.opentelemetry.io/otel/trace@v1.47.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go test -count=1 ./cmd/podgrouper/... ./pkg/podgrouper/...
+        - name: build
+          uses: go/build@v1
+          work-dir: /go/src/github.com/kai-scheduler/KAI-scheduler/cmd/podgrouper
+          environment:
+            GOFLAGS: -buildvcs=false
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/common/version.gitVersion=v0.22.0
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/common/version.gitCommit=eec41ce3dc478421b5f76f488168d547bc5f6bfd
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/common/version.gitTreeState=clean
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/common/version.buildDate=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)
+            output: ${target.dir}/usr/bin/kai-scheduler-podgrouper
+        - name: build dev
+          uses: go/build@v1
+          work-dir: /go/src/github.com/kai-scheduler/KAI-scheduler/cmd/podgrouper
+          environment:
+            GOFLAGS: -buildvcs=false
+          with:
+            fips: false
+            ldflags:
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/common/version.gitVersion=v0.22.0
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/common/version.gitCommit=eec41ce3dc478421b5f76f488168d547bc5f6bfd
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/common/version.gitTreeState=clean
+              - -X github.com/kai-scheduler/KAI-scheduler/pkg/common/version.buildDate=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)
+            output: ${target.dir}/usr/bin/kai-scheduler-podgrouper-dev
+            strip: false
+        - name: verify binaries
+          environment:
+            FIPS: "false"
+          runs: |
+            set -eux -o pipefail
+
+            build_date="$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)"
+            test "$(git rev-parse HEAD)" = "eec41ce3dc478421b5f76f488168d547bc5f6bfd"
+            echo "${build_date}" | grep -qE '^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$'
+            for binary in \
+              "${target.dir}/usr/bin/kai-scheduler-podgrouper" \
+              "${target.dir}/usr/bin/kai-scheduler-podgrouper-dev"; do
+              go version -m "${binary}" > /tmp/buildinfo
+              cat /tmp/buildinfo
+              grep -qF "version.gitVersion=v0.22.0 " /tmp/buildinfo
+              grep -qF "version.buildDate=${build_date}" /tmp/buildinfo
+              grep -qE '^\s+build\s+CGO_ENABLED=0$' /tmp/buildinfo
+              if [ "${FIPS}" = "true" ]; then
+                grep -qE '^\s+build\s+GOFIPS140=v1\.0\.0' /tmp/buildinfo
+                grep -aqF 'crypto/internal/fips140/v1.0.0' "${binary}"
+              elif grep -qE '^\s+build\s+GOFIPS140=' /tmp/buildinfo; then
+                echo "${binary} is a Go FIPS build in the regular variant" >&2
+                exit 1
+              fi
+            done
+        - name: install licence files
+          runs: |
+            set -eux -o pipefail
+
+            for doc in LICENSE NOTICE COPYRIGHT; do
+              install -D -m 0644 "${doc}" "${target.dir}/usr/share/licenses/kai-scheduler-podgrouper/${doc}"
+              install -D -m 0644 "${doc}" "${target.dir}/usr/share/licenses/kai-scheduler-podgrouper-dev/${doc}"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            description: KAI Scheduler pod grouper, which groups pods into PodGroups for gang scheduling
+            files:
+              - usr/bin/kai-scheduler-podgrouper
+              - usr/share/licenses/kai-scheduler-podgrouper
+            license: Apache-2.0
+            name: kai-scheduler-podgrouper-0.22
+            rel: 0
+            subpackages:
+              - files:
+                  - path: usr/bin/kai-scheduler-podgrouper
+                    source: usr/bin/kai-scheduler-podgrouper-dev
+                  - path: usr/share/licenses/kai-scheduler-podgrouper
+                    source: usr/share/licenses/kai-scheduler-podgrouper-dev
+                name: kai-scheduler-podgrouper-0.22-dev
+            url: https://github.com/kai-scheduler/KAI-scheduler
+            version: 0.22.0
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
