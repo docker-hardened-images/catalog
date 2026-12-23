@@ -1,0 +1,201 @@
+Subject: librechat: move the RUM session recorder to 4.0.0 on rrweb 2.x
+CVE: CVE-2025-45806
+Origin: DHI-internal (LibreChat frontend RUM migration)
+Description: Move the HyperDX recorder and its peer to versions that support rrweb 2.x. Keep raw constructable stylesheet CSS out of replay exports, and check the dependency versions in the frontend chunks that ship.
+Base-Tree: git https://github.com/LibreChat-AI/LibreChat.git d4e85d2205c78413ee27d631d7e3b7313556f21d
+Verify: test client/src/lib/rum/recorderPrivacy.spec.ts
+Forwarded: no (the migration is carried in this package)
+Drop-When: upstream >= 0.8.10 (only after it uses a fixed rrweb-snapshot and covers the new CSS payloads)
+
+diff -uN a/client/package.json b/client/package.json
+--- a/client/package.json
++++ b/client/package.json
+@@ -35,8 +35,8 @@
+     "@dicebear/collection": "^9.4.3",
+     "@dicebear/core": "^9.4.3",
+     "@headlessui/react": "^2.1.2",
+-    "@hyperdx/otel-web": "0.18.0",
+-    "@hyperdx/otel-web-session-recorder": "2.0.0",
++    "@hyperdx/otel-web": "0.20.0",
++    "@hyperdx/otel-web-session-recorder": "4.0.0",
+     "@librechat/chat": "*",
+     "@librechat/client": "*",
+     "@marsidev/react-turnstile": "^1.1.0",
+diff --git a/client/src/lib/rum/privacy.ts b/client/src/lib/rum/privacy.ts
+--- a/client/src/lib/rum/privacy.ts
++++ b/client/src/lib/rum/privacy.ts
+@@ -175,8 +175,16 @@
+   } else if (event.type === 3 && event.data.source === 8) {
+     for (const addition of event.data.adds ?? [])
+       addition.rule = sanitizeUrlReferences(addition.rule);
++    // Replacement strings are raw CSS, not serialized rules. Do not send them.
++    if (event.data.replace != null) event.data.replace = '';
++    if (event.data.replaceSync != null) event.data.replaceSync = '';
+   } else if (event.type === 3 && event.data.source === 13 && event.data.set?.value != null) {
+     event.data.set.value = sanitizeUrlReferences(event.data.set.value);
++  } else if (event.type === 3 && event.data.source === 15) {
++    // Keep stylesheet IDs and existing rule indices for subsequent CSSOM events.
++    for (const style of event.data.styles ?? []) {
++      for (const rule of style.rules) rule.rule = ':not(*) {}';
++    }
+   }
+   return event;
+ }
+diff --git a/client/vite.config.ts b/client/vite.config.ts
+--- a/client/vite.config.ts
++++ b/client/vite.config.ts
+@@ -76,6 +76,61 @@
+   envPrefix: ['VITE_', 'SCRIPT_', 'DOMAIN_', 'ALLOW_', 'REACT_APP_THEME_'],
+   plugins: [
+     sandpackConsoleIsolation(),
++    {
++      name: 'dhi-check-bundled-replay-dependencies',
++      apply: 'build',
++      generateBundle(_options, bundle) {
++        const packageRoot = (id: string) =>
++          id.match(
++            /^(.+\/node_modules\/(?:rrweb-snapshot|rrweb|@hyperdx\/otel-web-session-recorder))\//,
++          )?.[1];
++        const seen = new Set<string>();
++        const dependencies = new Set<string>();
++        const snapshots = new Set<string>();
++        const embeddedSnapshots = new Set<string>();
++        for (const chunk of Object.values(bundle)) {
++          if (chunk.type !== 'chunk') continue;
++          for (const [id, module] of Object.entries(chunk.modules)) {
++            if (!module.renderedLength || seen.has(id)) continue;
++            const dir = packageRoot(id);
++            if (!dir) continue;
++            seen.add(id);
++            const { name, version } = JSON.parse(fs.readFileSync(`${dir}/package.json`, 'utf8'));
++            dependencies.add(`${name}@${version}`);
++            if (name === 'rrweb-snapshot') snapshots.add(version);
++            if (name !== 'rrweb') continue;
++
++            // rrweb 2.4.1 prebundles the snapshot code. Verify the input in the
++            // emitted rrweb module's source map, not an installed copy by itself.
++            const snapshotDir = packageRoot(createRequire(id).resolve('rrweb-snapshot'));
++            if (!snapshotDir) this.error(`Could not locate rrweb-snapshot for ${id}`);
++            const snapshot = JSON.parse(fs.readFileSync(`${snapshotDir}/package.json`, 'utf8'));
++            const map = JSON.parse(fs.readFileSync(`${id}.map`, 'utf8'));
++            const index = map.sources.findIndex((source: string) =>
++              /\/rrweb-snapshot\/dist\/rrweb-snapshot\.(?:js|cjs)$/.test(source),
++            );
++            if (
++              index < 0 ||
++              map.sourcesContent?.[index] !==
++                fs.readFileSync(`${snapshotDir}/dist/${path.basename(map.sources[index])}`, 'utf8')
++            ) {
++              this.error(`Could not verify the rrweb-snapshot source embedded in ${id}`);
++            }
++            snapshots.add(snapshot.version);
++            embeddedSnapshots.add(`${snapshot.version} in rrweb@${version}`);
++          }
++        }
++        if (!embeddedSnapshots.size || [...snapshots].some((v) => !(Number.parseInt(v, 10) >= 2))) {
++          this.error('Expected rrweb-snapshot >= 2 in the emitted frontend chunks');
++        }
++        for (const dependency of dependencies) {
++          console.log(`Bundled replay dependency: ${dependency}`);
++        }
++        for (const snapshot of embeddedSnapshots) {
++          console.log(`Bundled replay dependency: rrweb-snapshot@${snapshot} (embedded source matches)`);
++        }
++      },
++    },
+     react(),
+     {
+       name: 'node-polyfills-shims-resolver',
+diff --git a/client/src/lib/rum/recorderPrivacy.spec.ts b/client/src/lib/rum/recorderPrivacy.spec.ts
+--- /dev/null
++++ b/client/src/lib/rum/recorderPrivacy.spec.ts
+@@ -0,0 +1,89 @@
++import { gunzipSync } from 'node:zlib';
++import { trace } from '@opentelemetry/api';
++import Recorder from '@hyperdx/otel-web-session-recorder';
++import type { Tracer } from '@opentelemetry/api';
++import { createReplayPrivacyPlugin } from './privacy';
++
++// HyperDX's CJS entry expects default exports that Vite supplies to its ESM
++// entry. Supply that interop in Jest while keeping the real OTLP encoder.
++jest.mock('protobufjs/minimal', () => ({ default: jest.requireActual('protobufjs/minimal') }));
++jest.mock('long', () => ({ default: jest.requireActual('long') }));
++
++test('exports adopted stylesheet IDs without sending the new raw CSS payloads', async () => {
++  const sheets: CSSStyleSheet[] = [];
++  const restore: (() => void)[] = [];
++  function install(target: object, key: string, descriptor: PropertyDescriptor) {
++    const original = Object.getOwnPropertyDescriptor(target, key);
++    restore.push(() => {
++      if (original) Object.defineProperty(target, key, original);
++      else Reflect.deleteProperty(target, key);
++    });
++    Object.defineProperty(target, key, { configurable: true, ...descriptor });
++  }
++
++  // Provide the constructable stylesheet APIs missing from jsdom. rrweb still
++  // installs its real observers and HyperDX still serializes and exports the events.
++  install(Document.prototype, 'adoptedStyleSheets', {
++    get: () => sheets,
++    set: (value: CSSStyleSheet[]) => sheets.splice(0, sheets.length, ...value),
++  });
++  const { insertRule, deleteRule } = CSSStyleSheet.prototype;
++  const replaceSync = function (this: CSSStyleSheet, rule: string) {
++    while (this.cssRules.length) deleteRule.call(this, 0);
++    insertRule.call(this, rule, 0);
++  };
++  install(CSSStyleSheet.prototype, 'replaceSync', { value: replaceSync, writable: true });
++  install(CSSStyleSheet.prototype, 'replace', {
++    value: async function (this: CSSStyleSheet, rule: string) {
++      replaceSync.call(this, rule);
++      return this;
++    },
++    writable: true,
++  });
++  const sheet = new CSSStyleSheet();
++  install(sheet, 'rules', { get: () => sheet.cssRules });
++  const exported: string[] = [];
++  install(globalThis, 'fetch', {
++    value: jest.fn(async (_url: string, init: { body: Uint8Array }) => {
++      exported.push(gunzipSync(init.body).toString('utf8'));
++    }),
++  });
++  const provider = {
++    resource: { attributes: { 'rum.sessionId': 'test-session' } },
++    getTracer: () =>
++      ({ startSpan: () => ({ isRecording: () => true, end: () => undefined }) }) as unknown as Tracer,
++  };
++  const tracing = jest.spyOn(trace, 'getTracerProvider').mockReturnValue(provider);
++  jest.useFakeTimers();
++  try {
++    const css = (marker: string) =>
++      `body { background-image: url("https://assets.invalid/icon?${marker}"); }`;
++    sheet.insertRule(css('adopted-marker'));
++    Recorder.init({
++      url: 'https://collector.invalid/v1/logs',
++      plugins: [createReplayPrivacyPlugin(() => '/c/test')],
++    });
++    expect(Recorder.inited).toBe(true);
++    document.adoptedStyleSheets = [sheet];
++    await sheet.replace(css('async-marker'));
++    sheet.replaceSync(css('sync-marker'));
++    sheet.insertRule(css('legacy-marker'));
++    jest.advanceTimersByTime(5000);
++
++    expect(exported).toHaveLength(1);
++    const [payload] = exported;
++    expect(payload).toContain('"source":15');
++    const styleId = payload.match(/"styleIds":\[(\d+)\]/)?.[1];
++    expect(styleId).toBeDefined();
++    expect(payload).toContain(`"styleId":${styleId},"rules":[{"rule":":not(*) {}","index":0}]`);
++    expect(payload).toContain(`"styleId":${styleId},"replace":""`);
++    expect(payload).toContain(`"styleId":${styleId},"replaceSync":""`);
++    expect(payload).toContain('https://assets.invalid/icon');
++    expect(payload).not.toMatch(/(?:adopted|async|sync|legacy)-marker/);
++  } finally {
++    Recorder.deinit();
++    jest.useRealTimers();
++    tracing.mockRestore();
++    for (const reset of restore.reverse()) reset();
++  }
++});
