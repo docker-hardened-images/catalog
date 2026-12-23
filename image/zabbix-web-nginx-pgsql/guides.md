@@ -108,12 +108,13 @@ the entrypoint checks the database as the `postgres` user when they are unset, k
 ### Health check
 
 The upstream image declares a `HEALTHCHECK` that runs `curl -f http://localhost:8080/ping`. This image declares no
-health check. It still serves `/ping`, which returns `pong` from PHP-FPM through nginx, and it still contains `curl`, so
-you define the check where you run the container. The `healthcheck` in the Compose file above is one example, and
-upstream's shell form `curl -f http://localhost:8080/ping || exit 1` also works.
+health check, but the Compose example runs the same check inside the container. A healthy PHP-FPM instance returns
+`pong`.
 
-In Kubernetes, use an HTTP probe on the same path. `/ping` answers only after the entrypoint has connected to the
-database and started nginx, so give the container a startup probe:
+On the `7.0` line starting with 7.0.33 and the `7.4` line starting with 7.4.17, `/ping` on the web listeners is
+loopback-only. For Kubernetes HTTP probes, use the dedicated health listener on port 8081 on these releases. For earlier
+releases on these lines, use port 8080. `/ping` answers only after the entrypoint connects to the database and starts
+nginx, so give the container a startup probe:
 
 ```yaml
 containers:
@@ -121,22 +122,23 @@ containers:
     image: dhi.io/zabbix-web-nginx-pgsql:7.4
     ports:
       - containerPort: 8080
+      - containerPort: 8081
     startupProbe:
       httpGet:
         path: /ping
-        port: 8080
+        port: 8081
       periodSeconds: 5
       failureThreshold: 30
     readinessProbe:
       httpGet:
         path: /ping
-        port: 8080
+        port: 8081
       periodSeconds: 10
       timeoutSeconds: 3
     livenessProbe:
       httpGet:
         path: /ping
-        port: 8080
+        port: 8081
       periodSeconds: 30
       timeoutSeconds: 3
 ```
