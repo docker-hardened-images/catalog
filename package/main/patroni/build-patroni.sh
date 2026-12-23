@@ -12,7 +12,7 @@ set -eux -o pipefail
 : "${PYTHON_BIN:?PYTHON_BIN is required}"
 
 SRC="${SOURCE_DIR}/patroni"
-VENV="${TARGET_DIR}/usr/lib/patroni"
+VENV="${TARGET_DIR}/usr/lib/${PACKAGE_NAME}"
 
 mkdir -p "${TARGET_DIR}/usr/lib" "${TARGET_DIR}/usr/bin"
 
@@ -28,11 +28,10 @@ source "${VENV}/bin/activate"
 # psycopg[binary] and its bundled libpq/OpenSSL; building psycopg-c
 # from source links the system libpq, keeping -fips variants on the
 # FIPS OpenSSL for the patroni-to-postgres hop.
-pip install --no-cache-dir ".[etcd3,kubernetes]" "psycopg[c]>=3.0"
-# Pin the urllib3 Patroni imports. Do not install msgpack: the published
-# package's only copy is pip/_vendor/msgpack, and uninstalling pip removes
-# it. A standalone wheel has no consumer in this payload.
-pip install --no-cache-dir "urllib3==2.8.0"
+pip install --no-cache-dir --require-hashes -r "${SOURCE_DIR}/requirements.txt"
+pip install --no-cache-dir --no-deps .
+pip check
+python -c 'import patroni.dcs.etcd3, patroni.dcs.kubernetes, psycopg; assert psycopg.pq.__impl__ == "c"'
 
 # Runtime image does not need pip; removing it drops pip's vendored msgpack,
 # urllib3, and setuptools rows Scout would otherwise index separately from
@@ -49,7 +48,7 @@ deactivate
 find "${VENV}" \( -type d \( -name test -o -name tests -o -name __pycache__ \) -prune -exec rm -rf {} + \) || true
 find "${VENV}" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete || true
 
-for f in "${VENV}/bin/patroni" "${VENV}/bin/patronictl"; do
+for f in "${VENV}"/bin/*; do
   [ -f "$f" ] || continue
   read -r line < "$f" || true
   case "$line" in
@@ -59,5 +58,5 @@ done
 
 test -e "${VENV}/bin/patroni"
 test -e "${VENV}/bin/patronictl"
-ln -sf ../lib/patroni/bin/patroni "${TARGET_DIR}/usr/bin/patroni"
-ln -sf ../lib/patroni/bin/patronictl "${TARGET_DIR}/usr/bin/patronictl"
+ln -sf "../lib/${PACKAGE_NAME}/bin/patroni" "${TARGET_DIR}/usr/bin/${PACKAGE_NAME}"
+ln -sf "../lib/${PACKAGE_NAME}/bin/patronictl" "${TARGET_DIR}/usr/bin/${CTL_NAME}"
