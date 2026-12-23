@@ -1,0 +1,124 @@
+Subject: apply: read symlink targets, not their contents
+Origin: upstream, https://github.com/libgit2/libgit2/commit/a53e3ea0ca1a284ec6621a4001f6b6bbe8e8a768
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-mg45-xxh9-48x3
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-v33w-7x44-624p
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-9v9r-jc77-4qjm
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/libgit2/reader.c b/src/libgit2/reader.c
+index 5356add43..dc2c180a8 100644
+--- a/src/libgit2/reader.c
++++ b/src/libgit2/reader.c
+@@ -126,6 +126,32 @@ static int workdir_reader_validate_path(
+ 	return 0;
+ }
+ 
++static int workdir_reader_readlink(
++	git_str *out,
++	const char *path,
++	const struct stat *st)
++{
++	size_t link_size = (size_t)st->st_size;
++	ssize_t read_len;
++
++	git_str_clear(out);
++
++	if (git_str_grow(out, link_size + 1) < 0)
++		return -1;
++
++	read_len = p_readlink(path, out->ptr, link_size);
++
++	if (read_len < 0 || (size_t)read_len != link_size) {
++		git_error_set(GIT_ERROR_OS, "could not read symlink '%s'", path);
++		return -1;
++	}
++
++	out->ptr[read_len] = '\0';
++	out->size = (size_t)read_len;
++
++	return 0;
++}
++
+ static int workdir_reader_read(
+ 	git_str *out,
+ 	git_oid *out_id,
+@@ -157,18 +183,30 @@ static int workdir_reader_read(
+ 
+ 	filemode = git_futils_canonical_mode(st.st_mode);
+ 
+-	/*
+-	 * Patch application - for example - uses the filtered version of
+-	 * the working directory data to match git.  So we will run the
+-	 * workdir -> ODB filter on the contents in this workdir reader.
+-	 */
+-	if ((error = git_filter_list_load(&filters, reader->repo, NULL, filename,
+-		GIT_FILTER_TO_ODB, GIT_FILTER_DEFAULT)) < 0)
+-		goto done;
++	if (S_ISLNK(st.st_mode)) {
++		/*
++		 * Like git, a symbolic link's contents are its target;
++		 * never read the file that it points to, which may be
++		 * outside of the working directory.
++		 */
++		if ((error = workdir_reader_readlink(out, path.ptr, &st)) < 0)
++			goto done;
++	} else {
++		/*
++		 * Patch application - for example - uses the filtered
++		 * version of the working directory data to match git.
++		 * So we will run the workdir -> ODB filter on the
++		 * contents in this workdir reader.
++		 */
++		if ((error = git_filter_list_load(&filters, reader->repo,
++				NULL, filename, GIT_FILTER_TO_ODB,
++				GIT_FILTER_DEFAULT)) < 0)
++			goto done;
+ 
+-	if ((error = git_filter_list__apply_to_file(out,
+-	    filters, reader->repo, path.ptr)) < 0)
+-		goto done;
++		if ((error = git_filter_list__apply_to_file(out,
++				filters, reader->repo, path.ptr)) < 0)
++			goto done;
++	}
+ 
+ 	if (out_id || reader->index) {
+ 		if ((error = git_odb__hash(&id, out->ptr, out->size, GIT_OBJECT_BLOB, reader->repo->oid_type)) < 0)
+diff --git a/tests/libgit2/apply/symlinks.c b/tests/libgit2/apply/symlinks.c
+index ca923368c..c526661b6 100644
+--- a/tests/libgit2/apply/symlinks.c
++++ b/tests/libgit2/apply/symlinks.c
+@@ -205,3 +205,33 @@ void test_apply_symlinks__check_does_not_read_through_final_symlink(void)
+ 	cl_git_fail(apply_buf(DIFF_MODIFY_LINK, GIT_APPLY_LOCATION_WORKDIR, GIT_APPLY_CHECK));
+ 	cl_assert_equal_file("hunter2\n", 0, OUTSIDE_PATH "/secret.txt");
+ }
++
++#define DIFF_RETARGET_LINK \
++	"diff --git a/link b/link\n" \
++	"index f79a655..002d2d5 120000\n" \
++	"--- a/link\n" \
++	"+++ b/link\n" \
++	"@@ -1 +1 @@\n" \
++	"-target-a\n" \
++	"\\ No newline at end of file\n" \
++	"+target-b\n" \
++	"\\ No newline at end of file\n"
++
++/* Patches to the symlink itself (its target) are still applied. */
++void test_apply_symlinks__retarget_symlink(void)
++{
++	git_str target = GIT_STR_INIT;
++	char buf[64];
++	ssize_t len;
++
++	cl_must_pass(p_symlink("target-a", REPO_PATH "/link"));
++	commit_symlink("link");
++
++	cl_git_pass(apply_buf(DIFF_RETARGET_LINK, GIT_APPLY_LOCATION_WORKDIR, GIT_APPLY_CHECK));
++	cl_git_pass(apply_buf(DIFF_RETARGET_LINK, GIT_APPLY_LOCATION_WORKDIR, 0));
++
++	cl_assert((len = p_readlink(REPO_PATH "/link", buf, sizeof(buf))) > 0);
++	cl_git_pass(git_str_put(&target, buf, (size_t)len));
++	cl_assert_equal_s("target-b", target.ptr);
++	git_str_dispose(&target);
++}

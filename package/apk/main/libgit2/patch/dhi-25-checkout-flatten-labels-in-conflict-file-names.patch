@@ -1,0 +1,515 @@
+Subject: checkout: flatten labels in conflict file names
+Origin: upstream, https://github.com/libgit2/libgit2/commit/f77fb461568552e7bd56cae000971082a6defcde
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-7pgc-27cg-m868
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/libgit2/checkout.c b/src/libgit2/checkout.c
+index 5026613dd..7b7d56022 100644
+--- a/src/libgit2/checkout.c
++++ b/src/libgit2/checkout.c
+@@ -2024,16 +2024,84 @@ static int conflict_entry_name(
+ 	return 0;
+ }
+ 
+-static int checkout_path_suffixed(git_str *path, const char *suffix)
++static int checkout_verify_conflict_path(
++	checkout_data *data,
++	const char *path,
++	uint16_t mode)
++{
++	unsigned int flags = GIT_PATH_REJECT_WORKDIR_DEFAULTS;
++
++	if (!git_path_is_valid(data->repo, path, mode, flags)) {
++		git_error_set(GIT_ERROR_CHECKOUT,
++			"cannot checkout to invalid path '%s'", path);
++		return -1;
++	}
++
++	return 0;
++}
++
++GIT_INLINE(bool) checkout_label_char_is_flattened(char c)
++{
++	if (c == '/')
++		return true;
++
++#ifdef GIT_WIN32
++	if ((unsigned char)c < 32)
++		return true;
++
++	switch (c) {
++	case '\\':
++	case '<':
++	case '>':
++	case ':':
++	case '"':
++	case '|':
++	case '?':
++	case '*':
++		return true;
++	}
++#endif
++
++	return false;
++}
++
++static int checkout_path_suffixed(
++	git_str *path,
++	size_t relative_start,
++	checkout_data *data,
++	const char *suffix,
++	uint16_t mode)
+ {
+-	size_t path_len;
++	size_t suffix_start, path_len, pos;
+ 	int i = 0, error = 0;
+ 
+-	if ((error = git_str_putc(path, '~')) < 0 || (error = git_str_puts(path, suffix)) < 0)
++	GIT_ASSERT(relative_start <= git_str_len(path));
++
++	if ((error = git_str_putc(path, '~')) < 0)
++		return -1;
++
++	suffix_start = git_str_len(path);
++
++	if ((error = git_str_puts(path, suffix)) < 0)
+ 		return -1;
+ 
+ 	path_len = git_str_len(path);
+ 
++	for (pos = suffix_start; pos < path_len; pos++) {
++		if (checkout_label_char_is_flattened(path->ptr[pos]))
++			path->ptr[pos] = '_';
++	}
++
++#ifdef GIT_WIN32
++	/* Windows drops trailing dots and spaces from filenames */
++	for (pos = path_len; pos > suffix_start; pos--) {
++		if (path->ptr[pos - 1] != '.' && path->ptr[pos - 1] != ' ')
++			break;
++
++		path->ptr[pos - 1] = '_';
++	}
++#endif
++
+ 	while (git_fs_path_exists(git_str_cstr(path)) && i < INT_MAX) {
+ 		git_str_truncate(path, path_len);
+ 
+@@ -2051,7 +2119,11 @@ static int checkout_path_suffixed(git_str *path, const char *suffix)
+ 		return GIT_EEXISTS;
+ 	}
+ 
+-	return 0;
++	if ((error = git_path_validate_str_length(data->repo, path)) < 0)
++		return error;
++
++	return checkout_verify_conflict_path(data,
++		path->ptr + relative_start, mode);
+ }
+ 
+ static int checkout_write_entry(
+@@ -2080,7 +2152,8 @@ static int checkout_write_entry(
+ 			suffix = data->opts.their_label ? data->opts.their_label :
+ 				"theirs";
+ 
+-		if (checkout_path_suffixed(fullpath, suffix) < 0)
++		if (checkout_path_suffixed(fullpath, data->target_len,
++				data, suffix, side->mode) < 0)
+ 			return -1;
+ 	}
+ 
+@@ -2116,6 +2189,7 @@ static int checkout_merge_path(
+ 	git_merge_file_result *result)
+ {
+ 	const char *our_label_raw, *their_label_raw, *suffix;
++	size_t path_len, relative_start;
+ 	int error = 0;
+ 
+ 	if ((error = git_str_joinpath(out, data->opts.target_directory, result->path)) < 0 ||
+@@ -2131,7 +2205,12 @@ static int checkout_merge_path(
+ 	their_label_raw = data->opts.their_label ? data->opts.their_label : "theirs";
+ 	suffix = strcmp(result->path, conflict->ours->path) == 0 ? our_label_raw : their_label_raw;
+ 
+-	if ((error = checkout_path_suffixed(out, suffix)) < 0)
++	path_len = strlen(result->path);
++	relative_start = git_str_len(out) > path_len ?
++		git_str_len(out) - path_len : 0;
++
++	if ((error = checkout_path_suffixed(out, relative_start,
++			data, suffix, result->mode)) < 0)
+ 		return error;
+ 
+ 	return 0;
+diff --git a/tests/libgit2/checkout/conflict.c b/tests/libgit2/checkout/conflict.c
+index a40c3fc2f..e810e1a50 100644
+--- a/tests/libgit2/checkout/conflict.c
++++ b/tests/libgit2/checkout/conflict.c
+@@ -363,6 +363,98 @@ void test_checkout_conflict__directory_file_with_custom_labels(void)
+ 	ensure_workdir_oid("df-4/file", CONFLICTING_THEIRS_OID);
+ }
+ 
++void test_checkout_conflict__directory_file_with_separators_in_labels(void)
++{
++	git_checkout_options opts = GIT_CHECKOUT_OPTIONS_INIT;
++	bool escaped;
++
++	struct checkout_index_entry checkout_index_entries[] = {
++		{ 0100644, CONFLICTING_ANCESTOR_OID, 1, "df-1" },
++		{ 0100644, CONFLICTING_OURS_OID, 2, "df-1" },
++		{ 0100644, CONFLICTING_THEIRS_OID, 0, "df-1/file" },
++
++		{ 0100644, CONFLICTING_ANCESTOR_OID, 1, "df-2" },
++		{ 0100644, CONFLICTING_THEIRS_OID, 3, "df-2" },
++		{ 0100644, CONFLICTING_OURS_OID, 0, "df-2/file" },
++	};
++
++	opts.our_label = "feature/ours";
++	opts.their_label = "../../../escaped";
++
++	create_index(checkout_index_entries, 6);
++	cl_git_pass(git_index_write(g_index));
++
++	cl_git_pass(git_checkout_index(g_repo, g_index, &opts));
++
++	escaped = git_fs_path_exists("escaped");
++	if (escaped)
++		p_unlink("escaped");
++	cl_assert(!escaped);
++
++	ensure_workdir_oid("df-1/file", CONFLICTING_THEIRS_OID);
++	ensure_workdir_oid("df-1~feature_ours", CONFLICTING_OURS_OID);
++	ensure_workdir_oid("df-2/file", CONFLICTING_OURS_OID);
++	ensure_workdir_oid("df-2~.._.._.._escaped", CONFLICTING_THEIRS_OID);
++}
++
++void test_checkout_conflict__directory_file_with_windows_separators_in_labels(void)
++{
++#ifndef GIT_WIN32
++	cl_skip();
++#else
++	git_checkout_options opts = GIT_CHECKOUT_OPTIONS_INIT;
++	bool escaped;
++
++	struct checkout_index_entry checkout_index_entries[] = {
++		{ 0100644, CONFLICTING_ANCESTOR_OID, 1, "df-1" },
++		{ 0100644, CONFLICTING_OURS_OID, 2, "df-1" },
++		{ 0100644, CONFLICTING_THEIRS_OID, 0, "df-1/file" },
++
++		{ 0100644, CONFLICTING_ANCESTOR_OID, 1, "df-2" },
++		{ 0100644, CONFLICTING_THEIRS_OID, 3, "df-2" },
++		{ 0100644, CONFLICTING_OURS_OID, 0, "df-2/file" },
++	};
++
++	opts.our_label = "a\\..\\..\\..\\escaped";
++	opts.their_label = "why?:stream.";
++
++	create_index(checkout_index_entries, 6);
++	cl_git_pass(git_index_write(g_index));
++
++	cl_git_pass(git_checkout_index(g_repo, g_index, &opts));
++
++	escaped = git_fs_path_exists("escaped");
++	if (escaped)
++		p_unlink("escaped");
++	cl_assert(!escaped);
++
++	ensure_workdir_oid("df-1/file", CONFLICTING_THEIRS_OID);
++	ensure_workdir_oid("df-1~a_.._.._.._escaped", CONFLICTING_OURS_OID);
++	ensure_workdir_oid("df-2/file", CONFLICTING_OURS_OID);
++	ensure_workdir_oid("df-2~why__stream_", CONFLICTING_THEIRS_OID);
++#endif
++}
++
++void test_checkout_conflict__directory_file_rejects_invalid_suffixed_path(void)
++{
++	git_checkout_options opts = GIT_CHECKOUT_OPTIONS_INIT;
++
++	struct checkout_index_entry checkout_index_entries[] = {
++		{ 0100644, CONFLICTING_ANCESTOR_OID, 1, "git" },
++		{ 0100644, CONFLICTING_OURS_OID, 2, "git" },
++		{ 0100644, CONFLICTING_THEIRS_OID, 0, "git/file" },
++	};
++
++	opts.our_label = "1";
++
++	create_index(checkout_index_entries, 3);
++	cl_git_pass(git_index_write(g_index));
++
++	cl_git_fail(git_checkout_index(g_repo, g_index, &opts));
++
++	cl_assert(!git_fs_path_exists(TEST_REPO_PATH "/git~1"));
++}
++
+ void test_checkout_conflict__link_file(void)
+ {
+ 	git_checkout_options opts = GIT_CHECKOUT_OPTIONS_INIT;
+@@ -676,6 +768,54 @@ void test_checkout_conflict__renames(void)
+ 		0100644, "b69fe837e4cecfd4c9a40cdca7c138468687df07");
+ }
+ 
++void test_checkout_conflict__renames_with_separators_in_labels(void)
++{
++	git_checkout_options opts = GIT_CHECKOUT_OPTIONS_INIT;
++	bool escaped;
++
++	struct checkout_index_entry checkout_index_entries[] = {
++		{ 0100644, "b42712cfe99a1a500b2a51fe984e0b8a7702ba11", 1, "7-both-renamed-side-1.txt" },
++		{ 0100644, "b42712cfe99a1a500b2a51fe984e0b8a7702ba11", 3, "7-both-renamed-side-1.txt" },
++		{ 0100644, "b69fe837e4cecfd4c9a40cdca7c138468687df07", 1, "7-both-renamed-side-2.txt" },
++		{ 0100644, "b69fe837e4cecfd4c9a40cdca7c138468687df07", 2, "7-both-renamed-side-2.txt" },
++		{ 0100644, "b42712cfe99a1a500b2a51fe984e0b8a7702ba11", 2, "7-both-renamed.txt" },
++		{ 0100644, "b69fe837e4cecfd4c9a40cdca7c138468687df07", 3, "7-both-renamed.txt" }
++	};
++
++	struct checkout_name_entry checkout_name_entries[] = {
++		{
++			"7-both-renamed-side-1.txt",
++			"7-both-renamed.txt",
++			"7-both-renamed-side-1.txt"
++		},
++		{
++			"7-both-renamed-side-2.txt",
++			"7-both-renamed-side-2.txt",
++			"7-both-renamed.txt"
++		}
++	};
++
++	opts.our_label = "feature/ours";
++	opts.their_label = "../../../escaped";
++
++	create_index(checkout_index_entries, 6);
++	create_index_names(checkout_name_entries, 2);
++	cl_git_pass(git_index_write(g_index));
++
++	cl_git_pass(git_checkout_index(g_repo, g_index, &opts));
++
++	escaped = git_fs_path_exists("escaped");
++	if (escaped)
++		p_unlink("escaped");
++	cl_assert(!escaped);
++
++	ensure_workdir("7-both-renamed.txt~feature_ours",
++		0100644, "b42712cfe99a1a500b2a51fe984e0b8a7702ba11");
++
++	ensure_workdir("7-both-renamed.txt~.._.._.._escaped",
++		0100644, "b69fe837e4cecfd4c9a40cdca7c138468687df07");
++}
++
+ void test_checkout_conflict__rename_keep_ours(void)
+ {
+ 	git_checkout_options opts = GIT_CHECKOUT_OPTIONS_INIT;
+diff --git a/tests/libgit2/cherrypick/workdir.c b/tests/libgit2/cherrypick/workdir.c
+index 21e0b1447..be3ac1383 100644
+--- a/tests/libgit2/cherrypick/workdir.c
++++ b/tests/libgit2/cherrypick/workdir.c
+@@ -467,3 +467,40 @@ void test_cherrypick_workdir__merge_second_parent(void)
+ 	git_commit_free(head);
+ }
+ 
++void test_cherrypick_workdir__conflict_label_is_flattened(void)
++{
++	git_commit *ours = NULL, *theirs = NULL;
++	git_oid base_id, ours_id, theirs_id;
++	git_str path = GIT_STR_INIT;
++	char theirs_str[8];
++	bool escaped;
++
++	merge__create_commit(&base_id, repo, NULL,
++		"base", "s", "payload\n");
++	merge__create_commit(&theirs_id, repo, &base_id,
++		"../../../escaped", "t", "payload\n");
++	merge__create_commit(&ours_id, repo, &base_id,
++		"ours", "t", "ours\n");
++
++	cl_git_pass(git_commit_lookup(&ours, repo, &ours_id));
++	cl_git_pass(git_reset(repo, (git_object *)ours, GIT_RESET_HARD, NULL));
++
++	cl_git_pass(git_commit_lookup(&theirs, repo, &theirs_id));
++	cl_git_pass(git_cherrypick(repo, theirs, NULL));
++
++	escaped = git_fs_path_exists("escaped");
++	if (escaped)
++		p_unlink("escaped");
++	cl_assert(!escaped);
++
++	git_oid_tostr(theirs_str, sizeof(theirs_str), &theirs_id);
++	cl_git_pass(git_str_printf(&path,
++		TEST_REPO_PATH "/t~%s... .._.._.._escaped", theirs_str));
++
++	cl_assert_equal_file("payload\n", 0, path.ptr);
++	cl_assert_equal_file("ours\n", 0, TEST_REPO_PATH "/t~HEAD");
++
++	git_str_dispose(&path);
++	git_commit_free(theirs);
++	git_commit_free(ours);
++}
+diff --git a/tests/libgit2/merge/merge_helpers.c b/tests/libgit2/merge/merge_helpers.c
+index 1406987e5..26638a094 100644
+--- a/tests/libgit2/merge/merge_helpers.c
++++ b/tests/libgit2/merge/merge_helpers.c
+@@ -363,3 +363,44 @@ int merge_test_workdir(git_repository *repo, const struct merge_index_entry expe
+ 
+ 	return 1;
+ }
++
++void merge__create_commit(
++	git_oid *out,
++	git_repository *repo,
++	const git_oid *parent_id,
++	const char *message,
++	const char *path,
++	const char *content)
++{
++	git_treebuilder *builder;
++	git_signature *signature;
++	git_commit *parent = NULL;
++	const git_commit *parents[1];
++	git_tree *tree;
++	git_oid blob_id, tree_id;
++
++	cl_git_pass(git_blob_create_from_buffer(&blob_id, repo,
++		content, strlen(content)));
++
++	cl_git_pass(git_treebuilder_new(&builder, repo, NULL));
++	cl_git_pass(git_treebuilder_insert(NULL, builder, path,
++		&blob_id, GIT_FILEMODE_BLOB));
++	cl_git_pass(git_treebuilder_write(&tree_id, builder));
++	cl_git_pass(git_tree_lookup(&tree, repo, &tree_id));
++
++	if (parent_id) {
++		cl_git_pass(git_commit_lookup(&parent, repo, parent_id));
++		parents[0] = parent;
++	}
++
++	cl_git_pass(git_signature_new(&signature,
++		"Merger", "merger@example.org", 1405694510, 0));
++	cl_git_pass(git_commit_create(out, repo, NULL,
++		signature, signature, NULL, message, tree,
++		parent ? 1 : 0, parent ? parents : NULL));
++
++	git_signature_free(signature);
++	git_commit_free(parent);
++	git_tree_free(tree);
++	git_treebuilder_free(builder);
++}
+diff --git a/tests/libgit2/merge/merge_helpers.h b/tests/libgit2/merge/merge_helpers.h
+index 72c6e61f7..53c50ea5c 100644
+--- a/tests/libgit2/merge/merge_helpers.h
++++ b/tests/libgit2/merge/merge_helpers.h
+@@ -65,6 +65,14 @@ int merge_test_reuc(git_index *index, const struct merge_reuc_entry expected[],
+ 
+ int merge_test_workdir(git_repository *repo, const struct merge_index_entry expected[], size_t expected_len);
+ 
++void merge__create_commit(
++	git_oid *out,
++	git_repository *repo,
++	const git_oid *parent_id,
++	const char *message,
++	const char *path,
++	const char *content);
++
+ void merge__dump_names(git_index *index);
+ void merge__dump_index_entries(git_vector *index_entries);
+ void merge__dump_reuc(git_index *index);
+diff --git a/tests/libgit2/rebase/merge.c b/tests/libgit2/rebase/merge.c
+index 870c3ea2f..e4f2cf9aa 100644
+--- a/tests/libgit2/rebase/merge.c
++++ b/tests/libgit2/rebase/merge.c
+@@ -3,6 +3,7 @@
+ #include "git2/rebase.h"
+ #include "posix.h"
+ #include "signature.h"
++#include "../merge/merge_helpers.h"
+ 
+ #include <fcntl.h>
+ 
+@@ -853,3 +854,42 @@ void test_rebase_merge__with_directories(void)
+ 	git_reference_free(upstream_ref);
+ 	git_rebase_free(rebase);
+ }
++
++void test_rebase_merge__conflict_label_is_flattened(void)
++{
++	git_rebase *rebase;
++	git_reference *upstream_ref;
++	git_annotated_commit *branch_head, *upstream_head;
++	git_rebase_operation *rebase_operation;
++	git_oid base_id, ours_id, theirs_id;
++	bool escaped;
++
++	merge__create_commit(&base_id, repo, NULL,
++		"base", "s", "payload\n");
++	merge__create_commit(&theirs_id, repo, &base_id,
++		"../../../escaped", "t", "payload\n");
++	merge__create_commit(&ours_id, repo, &base_id,
++		"ours", "t", "ours\n");
++
++	cl_git_pass(git_reference_create(&upstream_ref, repo,
++		"refs/heads/feature/onto", &ours_id, 0, NULL));
++
++	cl_git_pass(git_annotated_commit_lookup(&branch_head, repo, &theirs_id));
++	cl_git_pass(git_annotated_commit_from_ref(&upstream_head, repo, upstream_ref));
++
++	cl_git_pass(git_rebase_init(&rebase, repo, branch_head, upstream_head, NULL, NULL));
++	cl_git_pass(git_rebase_next(&rebase_operation, rebase));
++
++	escaped = git_fs_path_exists("escaped");
++	if (escaped)
++		p_unlink("escaped");
++	cl_assert(!escaped);
++
++	cl_assert_equal_file("payload\n", 0, "rebase/t~.._.._.._escaped");
++	cl_assert_equal_file("ours\n", 0, "rebase/t~feature_onto");
++
++	git_annotated_commit_free(branch_head);
++	git_annotated_commit_free(upstream_head);
++	git_reference_free(upstream_ref);
++	git_rebase_free(rebase);
++}
+diff --git a/tests/libgit2/revert/workdir.c b/tests/libgit2/revert/workdir.c
+index 8d1246efe..d80fc3562 100644
+--- a/tests/libgit2/revert/workdir.c
++++ b/tests/libgit2/revert/workdir.c
+@@ -574,3 +574,42 @@ void test_revert_workdir__merge_second_parent(void)
+ 
+ 	git_commit_free(head);
+ }
++
++void test_revert_workdir__conflict_label_is_flattened(void)
++{
++	git_commit *ours = NULL, *reverted = NULL;
++	git_oid parent_id, ours_id, reverted_id;
++	git_str path = GIT_STR_INIT;
++	char reverted_str[8];
++	bool escaped;
++
++	merge__create_commit(&parent_id, repo, NULL,
++		"parent", "t", "payload\n");
++	merge__create_commit(&reverted_id, repo, &parent_id,
++		"../../../escaped", "s", "payload\n");
++	merge__create_commit(&ours_id, repo, &parent_id,
++		"ours", "t", "ours\n");
++
++	cl_git_pass(git_commit_lookup(&ours, repo, &ours_id));
++	cl_git_pass(git_reset(repo, (git_object *)ours, GIT_RESET_HARD, NULL));
++
++	cl_git_pass(git_commit_lookup(&reverted, repo, &reverted_id));
++	cl_git_pass(git_revert(repo, reverted, NULL));
++
++	escaped = git_fs_path_exists("escaped");
++	if (escaped)
++		p_unlink("escaped");
++	cl_assert(!escaped);
++
++	git_oid_tostr(reverted_str, sizeof(reverted_str), &reverted_id);
++	cl_git_pass(git_str_printf(&path,
++		TEST_REPO_PATH "/t~parent of %s... .._.._.._escaped",
++		reverted_str));
++
++	cl_assert_equal_file("payload\n", 0, path.ptr);
++	cl_assert_equal_file("ours\n", 0, TEST_REPO_PATH "/t~HEAD");
++
++	git_str_dispose(&path);
++	git_commit_free(reverted);
++	git_commit_free(ours);
++}

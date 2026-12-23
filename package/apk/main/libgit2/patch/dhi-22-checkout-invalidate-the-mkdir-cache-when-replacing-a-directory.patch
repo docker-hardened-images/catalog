@@ -1,0 +1,97 @@
+Subject: checkout: invalidate the mkdir cache when replacing a directory
+Origin: upstream, https://github.com/libgit2/libgit2/commit/668a941d389db2e396ba3609079388d7e9c6e01e
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-cfj8-gwwr-ghw4
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-fhx3-hc36-hr6m
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/libgit2/checkout.c b/src/libgit2/checkout.c
+index ee4d9ef55..4d1c07caa 100644
+--- a/src/libgit2/checkout.c
++++ b/src/libgit2/checkout.c
+@@ -1446,6 +1446,16 @@ static int checkout_mkdir(
+ 	return error;
+ }
+ 
++/*
++ * The mkdir cache remembers directories by name; once a directory or
++ * symlink has been removed, a cached name may now refer to a symlink
++ * (eg, a case-folding alias).
++ */
++static void checkout_mkdir_cache_clear(checkout_data *data)
++{
++	git_hashset_str_clear(&data->mkdir_pathcache);
++}
++
+ static int mkpath2file(
+ 	checkout_data *data, const char *path, unsigned int mode)
+ {
+@@ -1474,6 +1484,9 @@ static int mkpath2file(
+ 			 * to).  Remove the similarly named file to write the new.
+ 			 */
+ 			error = git_futils_rmdir_r(path, NULL, GIT_RMDIR_REMOVE_FILES);
++
++			if (!S_ISREG(st.st_mode))
++				checkout_mkdir_cache_clear(data);
+ 		} else if (errno != ENOENT) {
+ 			git_error_set(GIT_ERROR_OS, "failed to stat '%s'", path);
+ 			return GIT_EEXISTS;
+diff --git a/tests/libgit2/checkout/symlinkparents.c b/tests/libgit2/checkout/symlinkparents.c
+index 636210710..863475f0e 100644
+--- a/tests/libgit2/checkout/symlinkparents.c
++++ b/tests/libgit2/checkout/symlinkparents.c
+@@ -102,6 +102,10 @@ void test_checkout_symlinkparents__cleanup(void)
+ 	remove_link(EXPORT_PATH "/h");
+ 	remove_link(EXPORT_PATH "/d/h");
+ 	remove_link(EXPORT_LINK);
++	remove_link(REPO_PATH "/A");
++
++	if (git_fs_path_exists(REPO_PATH "/case_probe"))
++		cl_must_pass(p_unlink(REPO_PATH "/case_probe"));
+ 
+ 	cl_git_sandbox_cleanup();
+ 	cl_fixture_cleanup(OUTSIDE_PATH);
+@@ -493,3 +497,44 @@ void test_checkout_symlinkparents__relative_target_directory_symlink(
+ 
+ 	git_tree_free(tree);
+ }
++
++static bool filesystem_is_case_insensitive(void)
++{
++	bool icase;
++
++	cl_git_mkfile(REPO_PATH "/case_probe", "");
++	icase = git_fs_path_exists(REPO_PATH "/CASE_PROBE");
++	cl_must_pass(p_unlink(REPO_PATH "/case_probe"));
++
++	return icase;
++}
++
++/*
++ * The files are written first, creating (and remembering) `a`; the
++ * symlink `A` then replaces that directory, and the submodule `a/sub`
++ * must not be created through it.
++ */
++void test_checkout_symlinkparents__case_alias_submodule(void)
++{
++	const char *paths[] = { "A", "a/file", "a/sub" };
++	unsigned int modes[] = {
++		GIT_FILEMODE_LINK, GIT_FILEMODE_BLOB, GIT_FILEMODE_COMMIT
++	};
++	const char *contents[] = { "../" OUTSIDE_PATH, "file\n", NULL };
++	git_tree *tree;
++
++	if (!filesystem_is_case_insensitive())
++		cl_skip();
++
++	cl_repo_set_bool(repo, "core.ignorecase", 1);
++
++	tree = create_tree(paths, modes, contents, 3);
++
++	cl_git_pass(checkout_tree(tree, GIT_CHECKOUT_SAFE, NULL));
++	cl_assert(!git_fs_path_exists(OUTSIDE_PATH "/sub"));
++	cl_assert(!git_fs_path_exists(OUTSIDE_PATH "/file"));
++	cl_assert(!git_fs_path_islink(REPO_PATH "/a"));
++	cl_assert(git_fs_path_isdir(REPO_PATH "/a/sub"));
++
++	git_tree_free(tree);
++}

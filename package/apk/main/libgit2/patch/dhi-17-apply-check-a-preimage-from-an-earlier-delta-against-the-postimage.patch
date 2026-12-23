@@ -1,0 +1,253 @@
+Subject: apply: check a preimage from an earlier delta against the postimage
+Origin: upstream, https://github.com/libgit2/libgit2/commit/10b1edf5de0f711106699d5603925a92a33de052
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-mg45-xxh9-48x3
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-v33w-7x44-624p
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-9v9r-jc77-4qjm
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/libgit2/apply.c b/src/libgit2/apply.c
+index a9fe9a3d8..d4faa11cf 100644
+--- a/src/libgit2/apply.c
++++ b/src/libgit2/apply.c
+@@ -59,6 +59,7 @@ typedef struct {
+ 
+ 	bool revalidate;
+ 	bool *skipped;
++	bool *from_postimage;
+ 	git_hashset_str links_added;
+ 	git_hashset_str links_removed;
+ 
+@@ -98,6 +99,9 @@ static int apply_context_init(
+ 	ctx->skipped = git__calloc(count ? count : 1, sizeof(bool));
+ 	GIT_ERROR_CHECK_ALLOC(ctx->skipped);
+ 
++	ctx->from_postimage = git__calloc(count ? count : 1, sizeof(bool));
++	GIT_ERROR_CHECK_ALLOC(ctx->from_postimage);
++
+ 	/*
+ 	 * As in git, a symlink that the patch deletes or renames away is
+ 	 * no longer an obstacle; one that the patch creates (or keeps)
+@@ -179,15 +183,11 @@ static int apply_context_is_link(
+ static int apply_context_check(
+ 	apply_context *ctx,
+ 	const char *path,
+-	uint16_t mode,
+ 	bool postimage)
+ {
+ 	const char *c;
+ 	int is_link;
+ 
+-	if (!git_path_is_valid(ctx->repo, path, mode, ctx->path_flags))
+-		return apply_err("invalid path '%s'", path);
+-
+ 	for (c = strchr(path, '/'); c; c = strchr(c + 1, '/')) {
+ 		git_str_clear(&ctx->prefix);
+ 
+@@ -215,25 +215,46 @@ static int apply_context_check(
+ /*
+  * Paths are validated before anything is read, so that (for example)
+  * check mode does not reveal whether a file outside of the working
+- * directory exists.  The preimage is always examined as it is (a
+- * symlink that the patch removes is still on disk when we read); the
+- * postimage paths account for symlinks that the patch creates or
+- * removes.
++ * directory exists.
+  */
+-static int apply_context_check_delta(
++static int apply_context_validate(
+ 	apply_context *ctx,
+ 	const git_diff_delta *delta)
++{
++	if (delta->status != GIT_DELTA_ADDED &&
++	    !git_path_is_valid(ctx->repo, delta->old_file.path,
++			delta->old_file.mode, ctx->path_flags))
++		return apply_err("invalid path '%s'", delta->old_file.path);
++
++	if (delta->status != GIT_DELTA_DELETED &&
++	    !git_path_is_valid(ctx->repo, delta->new_file.path,
++			delta->new_file.mode, ctx->path_flags))
++		return apply_err("invalid path '%s'", delta->new_file.path);
++
++	return 0;
++}
++
++/*
++ * A preimage that is read from the index or the working directory is
++ * examined as it is (a symlink that the patch removes is still on disk
++ * when we read); one that an earlier delta produced, and the postimage
++ * paths, account for symlinks that the patch creates or removes.
++ */
++static int apply_context_check_delta(
++	apply_context *ctx,
++	const git_diff_delta *delta,
++	size_t i)
+ {
+ 	int error = 0;
+ 
+ 	if (delta->status != GIT_DELTA_ADDED &&
+ 	    (error = apply_context_check(ctx, delta->old_file.path,
+-			delta->old_file.mode, false)) < 0)
++			ctx->from_postimage[i])) < 0)
+ 		return error;
+ 
+ 	if (delta->status != GIT_DELTA_DELETED &&
+-	    (error = apply_context_check(ctx, delta->new_file.path,
+-			delta->new_file.mode, true)) < 0)
++	    (error = apply_context_check(ctx,
++			delta->new_file.path, true)) < 0)
+ 		return error;
+ 
+ 	return 0;
+@@ -274,7 +295,7 @@ static int apply_context_revalidate(apply_context *ctx, git_diff *diff)
+ 			continue;
+ 
+ 		if ((error = apply_context_check_delta(ctx,
+-				git_diff_get_delta(diff, i))) < 0)
++				git_diff_get_delta(diff, i), i)) < 0)
+ 			return error;
+ 	}
+ 
+@@ -287,6 +308,7 @@ static void apply_context_dispose(apply_context *ctx)
+ 	git_hashset_str_dispose(&ctx->links_added);
+ 	git_hashset_str_dispose(&ctx->links_removed);
+ 	git__free(ctx->skipped);
++	git__free(ctx->from_postimage);
+ 	git_str_dispose(&ctx->prefix);
+ 	git_str_dispose(&ctx->fullpath);
+ }
+@@ -738,7 +760,7 @@ static int apply_one(
+ 		}
+ 	}
+ 
+-	if (ctx && (error = apply_context_check_delta(ctx, delta)) < 0)
++	if (ctx && (error = apply_context_validate(ctx, delta)) < 0)
+ 		goto done;
+ 
+ 	/*
+@@ -772,6 +794,13 @@ static int apply_one(
+ 		}
+ 	}
+ 
++	if (ctx) {
++		ctx->from_postimage[i] = skip_preimage;
++
++		if ((error = apply_context_check_delta(ctx, delta, i)) < 0)
++			goto done;
++	}
++
+ 	if (!skip_preimage && delta->status != GIT_DELTA_ADDED) {
+ 		error = git_reader_read(&pre_contents, &pre_id, &pre_filemode,
+ 			preimage_reader, delta->old_file.path);
+diff --git a/tests/libgit2/apply/symlinks.c b/tests/libgit2/apply/symlinks.c
+index a08667606..cefcea1fa 100644
+--- a/tests/libgit2/apply/symlinks.c
++++ b/tests/libgit2/apply/symlinks.c
+@@ -604,6 +604,108 @@ void test_apply_symlinks__skipped_symlink_addition_both(void)
+ 		GIT_APPLY_LOCATION_BOTH);
+ }
+ 
++#define DIFF_MODIFY_HOOK \
++	"diff --git a/h/post-checkout b/h/post-checkout\n" \
++	"index 83e1ebb..6a1b2c3 100755\n" \
++	"--- a/h/post-checkout\n" \
++	"+++ b/h/post-checkout\n" \
++	"@@ -1,2 +1,2 @@\n" \
++	" #!/bin/sh\n" \
++	"-echo pwned\n" \
++	"+echo changed\n"
++
++static void assert_modified_after_link_removed(
++	const char *patch,
++	git_apply_location_t location)
++{
++	git_index *index;
++
++	cl_must_pass(p_symlink(".git/hooks", REPO_PATH "/h"));
++	commit_symlink("h");
++
++	cl_git_pass(apply_buf(patch, location, 0));
++	cl_assert(!git_fs_path_exists(REPO_PATH "/.git/hooks/post-checkout"));
++
++	cl_git_pass(git_repository_index(&index, repo));
++	cl_git_pass(git_index_read(index, 1));
++
++	if (location == GIT_APPLY_LOCATION_WORKDIR) {
++		cl_assert(git_index_get_bypath(index, "h", 0) != NULL);
++	} else {
++		cl_assert(git_index_get_bypath(index, "h", 0) == NULL);
++		cl_assert(git_index_get_bypath(index,
++			"h/post-checkout", 0) != NULL);
++	}
++
++	if (location == GIT_APPLY_LOCATION_INDEX) {
++		cl_assert(git_fs_path_islink(REPO_PATH "/h"));
++	} else {
++		cl_assert(!git_fs_path_islink(REPO_PATH "/h"));
++		cl_assert_equal_file("#!/bin/sh\necho changed\n", 0,
++			REPO_PATH "/h/post-checkout");
++	}
++
++	git_index_free(index);
++}
++
++/*
++ * As in git, a file that the patch adds beyond a symlink that it
++ * removes can be modified by a later delta of the same patch.
++ */
++void test_apply_symlinks__modify_file_added_after_link_removed(void)
++{
++	assert_modified_after_link_removed(
++		DIFF_DELETE_LINK DIFF_ADD_HOOK DIFF_MODIFY_HOOK,
++		GIT_APPLY_LOCATION_WORKDIR);
++}
++
++void test_apply_symlinks__modify_file_added_before_link_removed(void)
++{
++	assert_modified_after_link_removed(
++		DIFF_ADD_HOOK DIFF_DELETE_LINK DIFF_MODIFY_HOOK,
++		GIT_APPLY_LOCATION_WORKDIR);
++}
++
++void test_apply_symlinks__modify_file_added_after_link_removed_index(void)
++{
++	assert_modified_after_link_removed(
++		DIFF_DELETE_LINK DIFF_ADD_HOOK DIFF_MODIFY_HOOK,
++		GIT_APPLY_LOCATION_INDEX);
++}
++
++void test_apply_symlinks__modify_file_added_after_link_removed_both(void)
++{
++	assert_modified_after_link_removed(
++		DIFF_DELETE_LINK DIFF_ADD_HOOK DIFF_MODIFY_HOOK,
++		GIT_APPLY_LOCATION_BOTH);
++}
++
++/* A file that the patch does not add is still read beyond the link. */
++void test_apply_symlinks__modify_beyond_removed_link(void)
++{
++	cl_git_mkfile(REPO_PATH "/.git/hooks/post-checkout",
++		"#!/bin/sh\necho pwned\n");
++	cl_must_pass(p_symlink(".git/hooks", REPO_PATH "/h"));
++	commit_symlink("h");
++
++	cl_git_fail_with(GIT_EAPPLYFAIL, apply_buf(
++		DIFF_DELETE_LINK DIFF_MODIFY_HOOK,
++		GIT_APPLY_LOCATION_WORKDIR, GIT_APPLY_CHECK));
++	cl_assert(strstr(git_error_last()->message,
++		"reading from 'h/post-checkout' beyond a symbolic") != NULL);
++
++	cl_git_fail_with(GIT_EAPPLYFAIL, apply_buf(
++		DIFF_DELETE_LINK DIFF_MODIFY_HOOK,
++		GIT_APPLY_LOCATION_WORKDIR, 0));
++	cl_git_fail_with(GIT_EAPPLYFAIL, apply_buf(
++		DIFF_DELETE_LINK DIFF_MODIFY_HOOK,
++		GIT_APPLY_LOCATION_BOTH, 0));
++
++	cl_assert(git_fs_path_islink(REPO_PATH "/h"));
++	cl_assert_equal_file("#!/bin/sh\necho pwned\n", 0,
++		REPO_PATH "/.git/hooks/post-checkout");
++}
++
+ #define DIFF_MODIFY_TRAVERSAL \
+ 	"diff --git a/../outside/secret.txt b/../outside/secret.txt\n" \
+ 	"index 1d6a8d1..4bd6dc2 100644\n" \

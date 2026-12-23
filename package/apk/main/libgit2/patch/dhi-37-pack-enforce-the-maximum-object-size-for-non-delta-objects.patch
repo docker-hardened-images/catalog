@@ -1,0 +1,66 @@
+Subject: pack: enforce the maximum object size for non-delta objects
+Origin: upstream, https://github.com/libgit2/libgit2/commit/ba6eccd8e8e94d40f801fd3b5256ceed321beaf8
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-gm46-mpxf-7mwp
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-w8x5-64wh-978m
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-wx5v-vg48-m2x3
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/libgit2/pack.c b/src/libgit2/pack.c
+index 7eef1e6c1..8b7d2fc19 100644
+--- a/src/libgit2/pack.c
++++ b/src/libgit2/pack.c
+@@ -15,6 +15,8 @@
+ #include "oidarray.h"
+ #include "hashmap_oid.h"
+ 
++extern size_t git_indexer__max_object_size;
++
+ /* Option to bypass checking existence of '.keep' files */
+ bool git_disable_pack_keep_file_checks = false;
+ 
+@@ -896,6 +898,11 @@ static int packfile_unpack_compressed(
+ 	char *data = NULL;
+ 	int error;
+ 
++	if (size > git_indexer__max_object_size) {
++		git_error_set(GIT_ERROR_INVALID, "failed to inflate pack object: overly large object");
++		return -1;
++	}
++
+ 	GIT_ERROR_CHECK_ALLOC_ADD(&buffer_len, size, 1);
+ 	data = git__calloc(1, buffer_len);
+ 	GIT_ERROR_CHECK_ALLOC(data);
+diff --git a/tests/libgit2/pack/limits.c b/tests/libgit2/pack/limits.c
+index d97963dd6..48df342a9 100644
+--- a/tests/libgit2/pack/limits.c
++++ b/tests/libgit2/pack/limits.c
+@@ -2,6 +2,7 @@
+ 
+ #include <git2.h>
+ #include "futils.h"
++#include "pack.h"
+ 
+ static size_t original_max_object_size = 0;
+ 
+@@ -38,3 +39,21 @@ void test_pack_limits__max_object_size(void)
+ 	git_indexer_free(idx);
+ 	git_str_dispose(&pack);
+ }
++
++void test_pack_limits__max_base_object_size(void)
++{
++	git_rawobj obj = { 0 };
++	struct git_pack_file *pack;
++	off64_t offset = 12;
++	int error;
++
++	cl_git_pass(git_libgit2_opts(GIT_OPT_SET_PACK_MAX_OBJECT_SIZE, 300));
++	cl_git_pass(git_packfile_alloc(&pack, cl_fixture("testrepo/.gitted/objects/pack/pack-a81e489679b7d3418f9ab594bda8ceb37dd4c695.pack"), GIT_OID_SHA1));
++
++	error = git_packfile_unpack(&obj, pack, &offset);
++
++	git__free(obj.data);
++	git_packfile_free(pack, false);
++	cl_git_fail(error);
++	cl_assert_equal_s("failed to inflate pack object: overly large object", git_error_last()->message);
++}

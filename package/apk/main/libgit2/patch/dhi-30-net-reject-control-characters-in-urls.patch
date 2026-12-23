@@ -1,0 +1,161 @@
+Subject: net: reject control characters in urls
+Origin: upstream, https://github.com/libgit2/libgit2/commit/ef6276dc3f6f8b5aeed95ae6dff6ad4a9beae4b2
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-crh9-r6x9-3h4c
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/util/net.c b/src/util/net.c
+index b55921b4b..d3f8b0528 100644
+--- a/src/util/net.c
++++ b/src/util/net.c
+@@ -179,6 +179,25 @@ static int url_invalid(const char *message)
+ 	return GIT_EINVALIDSPEC;
+ }
+ 
++GIT_INLINE(int) reject_control_chars(
++	const char *str,
++	size_t len,
++	const char *component)
++{
++	size_t i;
++
++	for (i = 0; i < len; i++) {
++		if ((unsigned char)str[i] < 0x20 || str[i] == 0x7f) {
++			git_error_set(GIT_ERROR_NET,
++				"invalid url: %s contains control characters",
++				component);
++			return GIT_EINVALIDSPEC;
++		}
++	}
++
++	return 0;
++}
++
+ static int url_parse_authority(
+ 	git_net_url_parser *parser,
+ 	const char *authority,
+@@ -436,6 +455,15 @@ static int url_parse_finalize(git_net_url *url, git_net_url_parser *parser)
+ 	    (error = git_str_decode_percent(&fragment, parser->fragment, parser->fragment_len)) < 0)
+ 		goto done;
+ 
++	if ((error = reject_control_chars(user.ptr, user.size, "username")) < 0 ||
++	    (error = reject_control_chars(password.ptr, password.size, "password")) < 0 ||
++	    (error = reject_control_chars(host.ptr, host.size, "host")) < 0 ||
++	    (error = reject_control_chars(port.ptr, port.size, "port")) < 0 ||
++	    (error = reject_control_chars(path.ptr, path.size, "path")) < 0 ||
++	    (error = reject_control_chars(query.ptr, query.size, "query")) < 0 ||
++	    (error = reject_control_chars(fragment.ptr, fragment.size, "fragment")) < 0)
++		goto done;
++
+ 	url->scheme = git_str_detach(&scheme);
+ 	url->host = git_str_detach(&host);
+ 	url->port = git_str_detach(&port);
+@@ -664,6 +692,7 @@ int git_net_url_parse_scp(git_net_url *url, const char *given)
+ 	const char *c, *user = NULL, *host = NULL, *port = NULL, *path = NULL;
+ 	size_t user_len = 0, host_len = 0, port_len = 0;
+ 	unsigned short bracket = 0;
++	int error;
+ 
+ 	enum {
+ 		NONE,
+@@ -782,6 +811,12 @@ int git_net_url_parse_scp(git_net_url *url, const char *given)
+ 	if (!path)
+ 		return scp_invalid("path is required");
+ 
++	if ((error = reject_control_chars(user, user_len, "username")) < 0 ||
++	    (error = reject_control_chars(host, host_len, "host")) < 0 ||
++	    (error = reject_control_chars(port, port_len, "port")) < 0 ||
++	    (error = reject_control_chars(path, strlen(path), "path")) < 0)
++		return error;
++
+ 	GIT_ERROR_CHECK_ALLOC(url->scheme = git__strdup("ssh"));
+ 
+ 	if (user_len)
+diff --git a/tests/util/url/parse.c b/tests/util/url/parse.c
+index ece379780..aa5b22f74 100644
+--- a/tests/util/url/parse.c
++++ b/tests/util/url/parse.c
+@@ -870,3 +870,64 @@ void test_url_parse__spaces_in_the_name(void)
+ 	cl_assert_equal_i(git_net_url_is_default_port(&conndata), 1);
+ 	cl_assert_equal_i(conndata.port_specified, 0);
+ }
++
++void test_url_parse__control_characters_in_host_are_rejected(void)
++{
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"https://a%0d%0aEvil-Header%3a%20injected%0d%0a%0d%0a/x.git"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"https://a%0aX/x.git"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"https://a%0dX/x.git"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"https://example.com%00.evil.com/x.git"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"https://a\r\nX/x.git"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"https://validhost:4\r\n43/x.git"));
++}
++
++void test_url_parse__control_characters_in_userinfo_are_rejected(void)
++{
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"http://u%0d%0aInjected:%20v@validhost/r.git"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"http://user:pass%0d%0aX-Injected:%20v@validhost/r.git"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"http://user%00:pass@validhost/r.git"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"http://u\nX:v@validhost/r.git"));
++}
++
++void test_url_parse__control_characters_in_path_are_rejected(void)
++{
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"https://validhost/r.git\r\nX-Injected: v"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"https://validhost/r\n.git"));
++}
++
++void test_url_parse__control_characters_in_query_are_rejected(void)
++{
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"https://validhost/r.git?a=%0d%0aX-Injected:%20v"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse(&conndata,
++		"https://validhost/r.git?a=b#%0d%0a"));
++}
++
++void test_url_parse__control_characters_http_style(void)
++{
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse_http(&conndata,
++		"a%0d%0aX%3a1%0d%0a/p"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse_http(&conndata,
++		"u%0d%0aX:v@validhost/r.git"));
++}
++
++void test_url_parse__encoded_safe_characters_are_allowed(void)
++{
++	cl_git_pass(git_net_url_parse(&conndata,
++		"https://user%40example.com:p%40ss%20word@validhost/r.git"));
++	cl_assert_equal_s(conndata.username, "user@example.com");
++	cl_assert_equal_s(conndata.password, "p@ss word");
++	cl_assert_equal_s(conndata.host, "validhost");
++}
+diff --git a/tests/util/url/scp.c b/tests/util/url/scp.c
+index 1fd7c313e..d58cc4356 100644
+--- a/tests/util/url/scp.c
++++ b/tests/util/url/scp.c
+@@ -348,3 +348,15 @@ void test_url_scp__invalid_addresses(void)
+ 	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse_scp(&conndata,
+ 		"[git@[fe80::dcad:beff:fe00:0001:42]:/resource"));
+ }
++
++void test_url_scp__control_characters_are_rejected(void)
++{
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse_scp(&conndata,
++		"git\r\nX@github.com:libgit2/libgit2.git"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse_scp(&conndata,
++		"git@git\nhub.com:libgit2/libgit2.git"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse_scp(&conndata,
++		"git@github.com:libgit2/libgit2.git\r\nX: y"));
++	cl_git_fail_with(GIT_EINVALIDSPEC, git_net_url_parse_scp(&conndata,
++		"[git@github.com:4\n2]:libgit2/libgit2.git"));
++}

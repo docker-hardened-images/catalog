@@ -1,0 +1,122 @@
+Subject: checkout: create leading directories relative to the target directory
+Origin: upstream, https://github.com/libgit2/libgit2/commit/98fb071a8a0e827e9cf77b72639cd378111406e3
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-9346-3g96-rxw8
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-7jgv-6j49-7xhr
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/libgit2/checkout.c b/src/libgit2/checkout.c
+index 111e86262..ee4d9ef55 100644
+--- a/src/libgit2/checkout.c
++++ b/src/libgit2/checkout.c
+@@ -1456,8 +1456,11 @@ static int mkpath2file(
+ 		GIT_MKDIR_SKIP_LAST;
+ 	int error;
+ 
+-	if ((error = checkout_mkdir(
+-			data, path, data->opts.target_directory, mode, flags)) < 0)
++	GIT_ASSERT(strncmp(path,
++		data->target_path.ptr, data->target_len) == 0);
++
++	if ((error = checkout_mkdir(data, path + data->target_len,
++			data->opts.target_directory, mode, flags)) < 0)
+ 		return error;
+ 
+ 	if (remove_existing) {
+diff --git a/tests/libgit2/checkout/symlinkparents.c b/tests/libgit2/checkout/symlinkparents.c
+index 8de7afbc8..636210710 100644
+--- a/tests/libgit2/checkout/symlinkparents.c
++++ b/tests/libgit2/checkout/symlinkparents.c
+@@ -99,9 +99,13 @@ void test_checkout_symlinkparents__cleanup(void)
+ 	/* clar cannot remove dangling directory symlinks on Windows */
+ 	remove_link(REPO_PATH "/h");
+ 	remove_link(REPO_PATH "/d/h");
++	remove_link(EXPORT_PATH "/h");
++	remove_link(EXPORT_PATH "/d/h");
++	remove_link(EXPORT_LINK);
+ 
+ 	cl_git_sandbox_cleanup();
+ 	cl_fixture_cleanup(OUTSIDE_PATH);
++	cl_fixture_cleanup(EXPORT_PATH);
+ }
+ 
+ static void create_link_to(const char *path, const char *target)
+@@ -413,3 +417,79 @@ void test_checkout_symlinkparents__tracked_typechange_safe_paths(void)
+ 	assert_replaced();
+ 	assert_index_has_only_dir();
+ }
++
++static void assert_export_replaced(const char *dir)
++{
++	git_str path = GIT_STR_INIT;
++
++	assert_nothing_outside();
++	cl_assert(!git_fs_path_exists(EXPORT_PATH "/" EXPORT_PATH));
++
++	cl_git_pass(git_str_joinpath(&path, EXPORT_PATH, dir));
++	cl_assert(!git_fs_path_islink(path.ptr));
++	cl_assert(git_fs_path_isdir(path.ptr));
++
++	cl_git_pass(git_str_joinpath(&path, path.ptr, "post-checkout"));
++	cl_assert(git_fs_path_isfile(path.ptr));
++
++	git_str_dispose(&path);
++}
++
++void test_checkout_symlinkparents__relative_target_directory(void)
++{
++	cl_must_pass(p_mkdir(EXPORT_PATH, 0777));
++	cl_must_pass(p_symlink("../" OUTSIDE_PATH, EXPORT_PATH "/h"));
++
++	cl_git_pass(checkout_tree_to(dir_tree, GIT_CHECKOUT_FORCE, NULL,
++		EXPORT_PATH));
++	assert_export_replaced("h");
++}
++
++void test_checkout_symlinkparents__relative_target_directory_ignorecase(
++	void)
++{
++	cl_repo_set_bool(repo, "core.ignorecase", 1);
++
++	cl_must_pass(p_mkdir(EXPORT_PATH, 0777));
++	cl_must_pass(p_symlink("../" OUTSIDE_PATH, EXPORT_PATH "/h"));
++
++	cl_git_pass(checkout_tree_to(dir_tree, GIT_CHECKOUT_FORCE, NULL,
++		EXPORT_PATH));
++	assert_export_replaced("h");
++}
++
++void test_checkout_symlinkparents__relative_target_directory_nested(void)
++{
++	git_tree *tree = create_tree1("d/h/post-checkout",
++		GIT_FILEMODE_BLOB, "nested\n");
++
++	cl_must_pass(p_mkdir(EXPORT_PATH, 0777));
++	cl_must_pass(p_mkdir(EXPORT_PATH "/d", 0777));
++	cl_must_pass(p_symlink("../../" OUTSIDE_PATH,
++		EXPORT_PATH "/d/h"));
++
++	cl_git_pass(checkout_tree_to(tree, GIT_CHECKOUT_FORCE, NULL,
++		EXPORT_PATH));
++	assert_export_replaced("d/h");
++
++	git_tree_free(tree);
++}
++
++/* the target directory itself may be a symlink, as in git */
++void test_checkout_symlinkparents__relative_target_directory_symlink(
++	void)
++{
++	git_tree *tree = create_tree1("d/file",
++		GIT_FILEMODE_BLOB, "file\n");
++
++	cl_must_pass(p_mkdir(EXPORT_PATH, 0777));
++	cl_must_pass(p_symlink(EXPORT_PATH, EXPORT_LINK));
++
++	cl_git_pass(checkout_tree_to(tree, GIT_CHECKOUT_FORCE, NULL,
++		EXPORT_LINK));
++	cl_assert(git_fs_path_islink(EXPORT_LINK));
++	cl_assert_equal_file("file\n", 0, EXPORT_PATH "/d/file");
++	cl_assert(!git_fs_path_exists(EXPORT_PATH "/" EXPORT_LINK));
++
++	git_tree_free(tree);
++}

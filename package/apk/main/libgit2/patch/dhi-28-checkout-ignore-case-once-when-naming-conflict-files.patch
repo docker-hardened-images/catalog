@@ -1,0 +1,301 @@
+Subject: checkout: ignore case once when naming conflict files
+Origin: upstream, https://github.com/libgit2/libgit2/commit/a3fed57d3eea648af41668179f0eeb1d002be9fe
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-cfj8-gwwr-ghw4
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-fhx3-hc36-hr6m
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/libgit2/checkout.c b/src/libgit2/checkout.c
+index fe1d5ed6a..68e755186 100644
+--- a/src/libgit2/checkout.c
++++ b/src/libgit2/checkout.c
+@@ -74,6 +74,9 @@ typedef struct {
+ 	git_checkout_perfdata perfdata;
+ 	git_hashset_str mkdir_pathcache;
+ 	git_attr_session attr_session;
++	git_vector tracked_names;
++	bool tracked_names_loaded;
++	bool tracked_names_icase;
+ } checkout_data;
+ 
+ typedef struct {
+@@ -2082,38 +2085,117 @@ GIT_INLINE(bool) checkout_label_char_is_flattened(char c)
+ 	return false;
+ }
+ 
+-static bool checkout_index_has_path(git_index *index, const char *path)
++static int checkout_tracked_cmp(const void *a, const void *b)
+ {
+-	const git_index_entry *entry;
+-	size_t path_len = strlen(path), pos;
+-	int (*cmp)(const char *, const char *, size_t);
++	return strcmp(a, b);
++}
+ 
+-	if (!index)
+-		return false;
++static int checkout_tracked_add_index(
++	checkout_data *data, git_index *index)
++{
++	const git_index_entry *entry;
++	size_t i, j, len;
++	char *name;
+ 
+-	cmp = index->ignore_case ? git__strncasecmp : strncmp;
++	for (i = 0; (entry = git_index_get_byindex(index, i)) != NULL; i++) {
++		len = strlen(entry->path);
+ 
+-	git_index__find_pos(&pos, index, path, path_len, GIT_INDEX_STAGE_ANY);
++		if ((name = git__malloc(len + 1)) == NULL)
++			return -1;
+ 
+-	while ((entry = git_index_get_byindex(index, pos++)) != NULL) {
+-		if (cmp(entry->path, path, path_len) != 0)
+-			break;
++		for (j = 0; j < len; j++)
++			name[j] = data->tracked_names_icase ?
++				(char)git__tolower(entry->path[j]) : entry->path[j];
++		name[len] = '\0';
+ 
+-		if (entry->path[path_len] == '\0' ||
+-		    entry->path[path_len] == '/')
+-			return true;
++		if (git_vector_insert(&data->tracked_names, name) < 0) {
++			git__free(name);
++			return -1;
++		}
+ 	}
+ 
+-	return false;
++	return 0;
+ }
+ 
+-static bool checkout_path_is_tracked(checkout_data *data, const char *path)
++/*
++ * Collect the paths that this checkout knows about, in every index
++ * and at every stage. Case is folded once for the whole checkout,
++ * if any of the indexes or the configuration ignore case, instead of
++ * trusting the flag on each index: the in-memory index that a merge
++ * checks out doesn't carry core.ignorecase.
++ */
++static int checkout_tracked_names_load(checkout_data *data)
+ {
+ 	git_index *target = git_iterator_index(data->target);
++	int ignorecase = 0;
+ 
+-	return checkout_index_has_path(target, path) ||
+-	       (data->index != target &&
+-	        checkout_index_has_path(data->index, path));
++	if (data->tracked_names_loaded)
++		return 0;
++
++	if (git_repository__configmap_lookup(&ignorecase,
++			data->repo, GIT_CONFIGMAP_IGNORECASE) < 0) {
++		git_error_clear();
++		ignorecase = 0;
++	}
++
++	data->tracked_names_icase = ignorecase ||
++		git_iterator_ignore_case(data->target) ||
++		(target && target->ignore_case) ||
++		(data->index && data->index->ignore_case);
++
++	if (git_vector_init(&data->tracked_names, 0, checkout_tracked_cmp) < 0)
++		return -1;
++
++	data->tracked_names_loaded = true;
++
++	if (target && checkout_tracked_add_index(data, target) < 0)
++		return -1;
++
++	if (data->index && data->index != target &&
++	    checkout_tracked_add_index(data, data->index) < 0)
++		return -1;
++
++	git_vector_sort(&data->tracked_names);
++	return 0;
++}
++
++static int checkout_path_is_tracked(
++	bool *tracked, checkout_data *data, const char *path)
++{
++	size_t path_len = strlen(path), pos, i;
++	const char *name;
++	char *key;
++	int error;
++
++	*tracked = false;
++
++	if ((error = checkout_tracked_names_load(data)) < 0)
++		return error;
++
++	if ((key = git__malloc(path_len + 1)) == NULL)
++		return -1;
++
++	for (i = 0; i < path_len; i++)
++		key[i] = data->tracked_names_icase ?
++			(char)git__tolower(path[i]) : path[i];
++	key[path_len] = '\0';
++
++	git_vector_bsearch(&pos, &data->tracked_names, key);
++
++	for (; pos < data->tracked_names.length; pos++) {
++		name = git_vector_get(&data->tracked_names, pos);
++
++		if (strncmp(name, key, path_len) != 0)
++			break;
++
++		if (name[path_len] == '\0' || name[path_len] == '/') {
++			*tracked = true;
++			break;
++		}
++	}
++
++	git__free(key);
++	return 0;
+ }
+ 
+ static int checkout_path_suffixed(
+@@ -2129,12 +2211,12 @@ static int checkout_path_suffixed(
+ 	GIT_ASSERT(relative_start <= git_str_len(path));
+ 
+ 	if ((error = git_str_putc(path, '~')) < 0)
+-		return -1;
++		return error;
+ 
+ 	suffix_start = git_str_len(path);
+ 
+ 	if ((error = git_str_puts(path, suffix)) < 0)
+-		return -1;
++		return error;
+ 
+ 	path_len = git_str_len(path);
+ 
+@@ -2157,21 +2239,23 @@ static int checkout_path_suffixed(
+ 		struct stat st;
+ 		bool taken;
+ 
+-		if ((error = git_path_validate_str_length(data->repo, path)) < 0)
++		if ((error = git_path_validate_str_length(data->repo, path)) < 0 ||
++		    (error = checkout_path_is_tracked(&taken, data,
++				path->ptr + relative_start)) < 0)
+ 			return error;
+ 
+-		data->perfdata.stat_calls++;
++		if (!taken) {
++			data->perfdata.stat_calls++;
+ 
+-		if (checkout_path_is_tracked(data, path->ptr + relative_start)) {
+-			taken = true;
+-		} else if (p_lstat(path->ptr, &st) == 0) {
+-			taken = true;
+-		} else if (errno == ENOENT || errno == ENOTDIR) {
+-			taken = false;
+-		} else {
+-			git_error_set(GIT_ERROR_OS,
+-				"failed to stat '%s'", path->ptr);
+-			return -1;
++			if (p_lstat(path->ptr, &st) == 0) {
++				taken = true;
++			} else if (errno == ENOENT || errno == ENOTDIR) {
++				taken = false;
++			} else {
++				git_error_set(GIT_ERROR_OS,
++					"failed to stat '%s'", path->ptr);
++				return -1;
++			}
+ 		}
+ 
+ 		if (!taken) {
+@@ -2580,6 +2664,7 @@ static void checkout_data_clear(checkout_data *data)
+ 	data->index = NULL;
+ 
+ 	git_hashset_str_dispose(&data->mkdir_pathcache);
++	git_vector_dispose_deep(&data->tracked_names);
+ 
+ 	git_attr_session__free(&data->attr_session);
+ }
+diff --git a/tests/libgit2/cherrypick/workdir.c b/tests/libgit2/cherrypick/workdir.c
+index 788312789..308aad4b2 100644
+--- a/tests/libgit2/cherrypick/workdir.c
++++ b/tests/libgit2/cherrypick/workdir.c
+@@ -40,6 +40,9 @@ void test_cherrypick_workdir__cleanup(void)
+ 	remove_link(TEST_REPO_PATH "/t~HEAD");
+ 	remove_link(TEST_REPO_PATH "/t~HEAD.lock");
+ 	remove_link(TEST_REPO_PATH "/a~HEAD_0");
++	remove_link(TEST_REPO_PATH "/a");
++	remove_link(TEST_REPO_PATH "/B");
++	remove_link(TEST_REPO_PATH "/B~HEAD_0");
+ 
+ 	if (git_fs_path_exists("outside_target"))
+ 		p_unlink("outside_target");
+@@ -641,6 +644,9 @@ void test_cherrypick_workdir__side_file_skips_conflicted_path(void)
+ 		{ "s", "s\n", GIT_FILEMODE_BLOB },
+ 	};
+ 
++	if (!git_fs_path_supports_symlinks(TEST_REPO_PATH "/link-test"))
++		cl_skip();
++
+ 	cherrypick_entries(base, 2, ours, 2, theirs, 3);
+ 
+ 	escaped = git_fs_path_exists("outside_target");
+@@ -669,6 +675,9 @@ void test_cherrypick_workdir__side_file_skips_conflicted_directory(void)
+ 		{ "s", "s\n", GIT_FILEMODE_BLOB },
+ 	};
+ 
++	if (!git_fs_path_supports_symlinks(TEST_REPO_PATH "/link-test"))
++		cl_skip();
++
+ 	cl_must_pass(p_mkdir("outside_dir", 0777));
+ 
+ 	cherrypick_entries(base, 2, ours, 2, theirs, 3);
+@@ -707,6 +716,9 @@ void test_cherrypick_workdir__merged_side_file_ignores_lock_name(void)
+ 		{ "x", LOCK_BASE, GIT_FILEMODE_BLOB },
+ 	};
+ 
++	if (!git_fs_path_supports_symlinks(TEST_REPO_PATH "/link-test"))
++		cl_skip();
++
+ 	cherrypick_entries(base, 2, ours, 3, theirs, 2);
+ 
+ 	escaped = git_fs_path_exists("outside_target");
+@@ -720,3 +732,40 @@ void test_cherrypick_workdir__merged_side_file_ignores_lock_name(void)
+ 
+ 	cl_assert_equal_file(LOCK_BASE "ours\n", 0, TEST_REPO_PATH "/t~HEAD");
+ }
++
++void test_cherrypick_workdir__side_file_skips_case_insensitive_path(void)
++{
++	git_config *cfg;
++	bool escaped;
++
++	struct merge_commit_entry base[] = {
++		{ "b~HEAD", "base\n", GIT_FILEMODE_BLOB },
++		{ "s", "s\n", GIT_FILEMODE_BLOB },
++	};
++	struct merge_commit_entry ours[] = {
++		{ "B", "../outside_target", GIT_FILEMODE_LINK },
++		{ "s", "s\n", GIT_FILEMODE_BLOB },
++	};
++	struct merge_commit_entry theirs[] = {
++		{ "B/f", "dir\n", GIT_FILEMODE_BLOB },
++		{ "b~HEAD", "evil\n", GIT_FILEMODE_BLOB },
++		{ "s", "s\n", GIT_FILEMODE_BLOB },
++	};
++
++	if (!git_fs_path_supports_symlinks(TEST_REPO_PATH "/link-test"))
++		cl_skip();
++
++	cl_git_pass(git_repository_config(&cfg, repo));
++	cl_git_pass(git_config_set_bool(cfg, "core.ignorecase", true));
++	git_config_free(cfg);
++
++	cherrypick_entries(base, 2, ours, 2, theirs, 3);
++
++	escaped = git_fs_path_exists("outside_target");
++	if (escaped)
++		p_unlink("outside_target");
++	cl_assert(!escaped);
++
++	cl_assert(path_lexists(TEST_REPO_PATH "/B~HEAD_0"));
++	cl_assert_equal_file("evil\n", 0, TEST_REPO_PATH "/b~HEAD");
++}

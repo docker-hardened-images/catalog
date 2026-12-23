@@ -1,0 +1,282 @@
+Subject: patch_parse: copy hunk lines by length
+Origin: upstream, https://github.com/libgit2/libgit2/commit/698863d5774b670fdff8838706f3bf13e58c5d48
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-7h23-68g7-c2v6
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/libgit2/patch_parse.c b/src/libgit2/patch_parse.c
+index 04f2a582a..3bc2cfdfc 100644
+--- a/src/libgit2/patch_parse.c
++++ b/src/libgit2/patch_parse.c
+@@ -655,7 +655,7 @@ static int parse_hunk_body(
+ 		memset(line, 0x0, sizeof(git_diff_line));
+ 
+ 		line->content_len = ctx->parse_ctx.line_len - prefix;
+-		line->content = git__strndup(ctx->parse_ctx.line + prefix, line->content_len);
++		line->content = git__substrdup(ctx->parse_ctx.line + prefix, line->content_len);
+ 		GIT_ERROR_CHECK_ALLOC(line->content);
+ 		line->content_offset = ctx->parse_ctx.content_len - ctx->parse_ctx.remain_len;
+ 		line->origin = origin;
+@@ -697,7 +697,7 @@ static int parse_hunk_body(
+ 		memset(line, 0x0, sizeof(git_diff_line));
+ 
+ 		line->content_len = ctx->parse_ctx.line_len;
+-		line->content = git__strndup(ctx->parse_ctx.line, line->content_len);
++		line->content = git__substrdup(ctx->parse_ctx.line, line->content_len);
+ 		GIT_ERROR_CHECK_ALLOC(line->content);
+ 		line->content_offset = ctx->parse_ctx.content_len - ctx->parse_ctx.remain_len;
+ 		line->origin = eof_for_origin(last_origin);
+diff --git a/tests/libgit2/apply/fromfile.c b/tests/libgit2/apply/fromfile.c
+index 9a69ff77c..5d75e0145 100644
+--- a/tests/libgit2/apply/fromfile.c
++++ b/tests/libgit2/apply/fromfile.c
+@@ -485,3 +485,68 @@ void test_apply_fromfile__reapply_eofnl(void)
+ 	git_str_dispose(&second);
+ 	git_patch_free(patch);
+ }
++
++void test_apply_fromfile__nul_in_lines(void)
++{
++	const char old[] = "ab\0cd\nef\0gh\nij\0kl\n";
++	const char new[] = "ab\0cd\nxy\0zz\nij\0kl\n";
++	const char patchfile[] =
++		"diff --git a/file.txt b/file.txt\n"
++		"--- a/file.txt\n"
++		"+++ b/file.txt\n"
++		"@@ -1,3 +1,3 @@\n"
++		" ab\0cd\n"
++		"-ef\0gh\n"
++		"+xy\0zz\n"
++		" ij\0kl\n";
++	git_patch *patch;
++	git_str result = GIT_STR_INIT;
++	char *filename = NULL;
++	unsigned int mode;
++
++	cl_git_pass(git_patch_from_buffer(&patch,
++		patchfile, sizeof(patchfile) - 1, NULL));
++	cl_git_pass(git_apply__patch(&result, &filename, &mode,
++		old, sizeof(old) - 1, patch, NULL));
++
++	cl_assert_equal_sz(sizeof(new) - 1, result.size);
++	cl_assert(memcmp(new, result.ptr, result.size) == 0);
++	cl_assert_equal_s("file.txt", filename);
++	cl_assert_equal_i(0100644, mode);
++
++	git__free(filename);
++	git_str_dispose(&result);
++	git_patch_free(patch);
++}
++
++void test_apply_fromfile__nul_in_no_newline_marker(void)
++{
++	const char old[] = "ab\0cd\nef\0gh";
++	const char new[] = "ab\0cd\nxy\0zz";
++	const char patchfile[] =
++		"diff --git a/file.txt b/file.txt\n"
++		"--- a/file.txt\n"
++		"+++ b/file.txt\n"
++		"@@ -1,2 +1,2 @@\n"
++		" ab\0cd\n"
++		"-ef\0gh\n"
++		"\\ No newline\0 at end of file\n"
++		"+xy\0zz\n"
++		"\\ No newline\0 at end of file\n";
++	git_patch *patch;
++	git_str result = GIT_STR_INIT;
++	char *filename = NULL;
++	unsigned int mode;
++
++	cl_git_pass(git_patch_from_buffer(&patch,
++		patchfile, sizeof(patchfile) - 1, NULL));
++	cl_git_pass(git_apply__patch(&result, &filename, &mode,
++		old, sizeof(old) - 1, patch, NULL));
++
++	cl_assert_equal_sz(sizeof(new) - 1, result.size);
++	cl_assert(memcmp(new, result.ptr, result.size) == 0);
++
++	git__free(filename);
++	git_str_dispose(&result);
++	git_patch_free(patch);
++}
+diff --git a/tests/libgit2/apply/workdir.c b/tests/libgit2/apply/workdir.c
+index 5ae56847a..b64592ce2 100644
+--- a/tests/libgit2/apply/workdir.c
++++ b/tests/libgit2/apply/workdir.c
+@@ -356,3 +356,38 @@ void test_apply_workdir__apply_many_changes_two(void)
+ 
+ 	git_diff_free(diff);
+ }
++
++void test_apply_workdir__nul_in_lines(void)
++{
++	const char old[] = "ab\0cd\nef\0gh\nij\0kl\n";
++	const char new[] = "ab\0cd\nxy\0zz\nij\0kl\n";
++	const char patchfile[] =
++		"diff --git a/nul.txt b/nul.txt\n"
++		"--- a/nul.txt\n"
++		"+++ b/nul.txt\n"
++		"@@ -1,3 +1,3 @@\n"
++		" ab\0cd\n"
++		"-ef\0gh\n"
++		"+xy\0zz\n"
++		" ij\0kl\n";
++	git_diff *diff;
++	git_str contents = GIT_STR_INIT;
++
++	cl_git_write2file("merge-recursive/nul.txt",
++		old, sizeof(old) - 1, O_WRONLY | O_CREAT | O_TRUNC, 0644);
++
++#ifdef GIT_EXPERIMENTAL_SHA256
++	cl_git_pass(git_diff_from_buffer(&diff, patchfile, sizeof(patchfile) - 1, NULL));
++#else
++	cl_git_pass(git_diff_from_buffer(&diff, patchfile, sizeof(patchfile) - 1));
++#endif
++
++	cl_git_pass(git_apply(repo, diff, GIT_APPLY_LOCATION_WORKDIR, NULL));
++
++	cl_git_pass(git_futils_readbuffer(&contents, "merge-recursive/nul.txt"));
++	cl_assert_equal_sz(sizeof(new) - 1, contents.size);
++	cl_assert(memcmp(new, contents.ptr, contents.size) == 0);
++
++	git_str_dispose(&contents);
++	git_diff_free(diff);
++}
+diff --git a/tests/libgit2/diff/parse.c b/tests/libgit2/diff/parse.c
+index 59fc0280e..9e2ce3d40 100644
+--- a/tests/libgit2/diff/parse.c
++++ b/tests/libgit2/diff/parse.c
+@@ -499,3 +499,134 @@ void test_diff_parse__crlf(void)
+ 	git_patch_free(patch);
+ 	git_diff_free(diff);
+ }
++
++static void assert_patch_roundtrip(
++	const char *patchstr,
++	size_t patchlen,
++	const char *expected_content,
++	size_t expected_len,
++	size_t line_idx,
++	char expected_origin)
++{
++	git_patch *patch;
++	git_buf out = GIT_BUF_INIT;
++	const git_diff_line *line;
++
++	cl_git_pass(git_patch_from_buffer(&patch, patchstr, patchlen, NULL));
++	cl_git_pass(git_patch_get_line_in_hunk(&line, patch, 0, line_idx));
++
++	cl_assert_equal_i(expected_origin, line->origin);
++	cl_assert_equal_sz(expected_len, line->content_len);
++	cl_assert(memcmp(expected_content, line->content, expected_len) == 0);
++	cl_assert_equal_i(0, line->content[line->content_len]);
++
++	cl_git_pass(git_patch_to_buf(&out, patch));
++	cl_assert_equal_sz(patchlen, out.size);
++	cl_assert(memcmp(patchstr, out.ptr, patchlen) == 0);
++
++	git_buf_dispose(&out);
++	git_patch_free(patch);
++}
++
++void test_diff_parse__nul_in_context_line(void)
++{
++	const char patch[] =
++		"diff --git a/file.txt b/file.txt\n"
++		"index 1111111..2222222 100644\n"
++		"--- a/file.txt\n"
++		"+++ b/file.txt\n"
++		"@@ -1,2 +1,2 @@\n"
++		" ab\0cdefgh\n"
++		"-old\n"
++		"+new\n";
++
++	assert_patch_roundtrip(patch, sizeof(patch) - 1,
++		"ab\0cdefgh\n", 10, 0, GIT_DIFF_LINE_CONTEXT);
++}
++
++void test_diff_parse__nul_in_added_line(void)
++{
++	const char patch[] =
++		"diff --git a/file.txt b/file.txt\n"
++		"index 1111111..2222222 100644\n"
++		"--- a/file.txt\n"
++		"+++ b/file.txt\n"
++		"@@ -1 +1,2 @@\n"
++		" a\n"
++		"+ab\0cdefgh\n";
++
++	assert_patch_roundtrip(patch, sizeof(patch) - 1,
++		"ab\0cdefgh\n", 10, 1, GIT_DIFF_LINE_ADDITION);
++}
++
++void test_diff_parse__nul_in_removed_line(void)
++{
++	const char patch[] =
++		"diff --git a/file.txt b/file.txt\n"
++		"index 1111111..2222222 100644\n"
++		"--- a/file.txt\n"
++		"+++ b/file.txt\n"
++		"@@ -1,2 +1 @@\n"
++		" a\n"
++		"-ab\0cdefgh\n";
++
++	assert_patch_roundtrip(patch, sizeof(patch) - 1,
++		"ab\0cdefgh\n", 10, 1, GIT_DIFF_LINE_DELETION);
++}
++
++void test_diff_parse__nul_at_start_of_line(void)
++{
++	const char patch[] =
++		"diff --git a/file.txt b/file.txt\n"
++		"index 1111111..2222222 100644\n"
++		"--- a/file.txt\n"
++		"+++ b/file.txt\n"
++		"@@ -1 +1,2 @@\n"
++		" a\n"
++		"+\0abcdefgh\n";
++
++	assert_patch_roundtrip(patch, sizeof(patch) - 1,
++		"\0abcdefgh\n", 10, 1, GIT_DIFF_LINE_ADDITION);
++}
++
++void test_diff_parse__nul_in_no_newline_marker(void)
++{
++	const char patch[] =
++		"diff --git a/file.txt b/file.txt\n"
++		"index 1111111..2222222 100644\n"
++		"--- a/file.txt\n"
++		"+++ b/file.txt\n"
++		"@@ -1 +1,2 @@\n"
++		" a\n"
++		"+b\n"
++		"\\ No newline\0 at end of file\n";
++
++	assert_patch_roundtrip(patch, sizeof(patch) - 1,
++		"\\ No newline\0 at end of file\n", 29, 2,
++		GIT_DIFF_LINE_DEL_EOFNL);
++}
++
++void test_diff_parse__nul_in_diff_roundtrip(void)
++{
++	const char patch[] =
++		"diff --git a/file.txt b/file.txt\n"
++		"index 1111111..2222222 100644\n"
++		"--- a/file.txt\n"
++		"+++ b/file.txt\n"
++		"@@ -1,3 +1,3 @@\n"
++		" ab\0cdefgh\n"
++		"-ij\0klmnop\n"
++		"+qr\0stuvwx\n"
++		" yz\n";
++	git_diff *diff;
++	git_buf out = GIT_BUF_INIT;
++
++	cl_git_pass(diff_from_buffer(&diff, patch, sizeof(patch) - 1));
++	cl_git_pass(git_diff_to_buf(&out, diff, GIT_DIFF_FORMAT_PATCH));
++
++	cl_assert_equal_sz(sizeof(patch) - 1, out.size);
++	cl_assert(memcmp(patch, out.ptr, out.size) == 0);
++
++	git_buf_dispose(&out);
++	git_diff_free(diff);
++}

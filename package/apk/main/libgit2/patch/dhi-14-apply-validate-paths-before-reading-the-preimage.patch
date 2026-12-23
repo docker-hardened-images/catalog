@@ -1,0 +1,116 @@
+Subject: apply: validate paths before reading the preimage
+Origin: upstream, https://github.com/libgit2/libgit2/commit/8a29600732ac9edcb38d7f7cc7373a3798561b79
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-mg45-xxh9-48x3
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-v33w-7x44-624p
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-9v9r-jc77-4qjm
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/libgit2/apply.c b/src/libgit2/apply.c
+index b76783a92..d032bb5f6 100644
+--- a/src/libgit2/apply.c
++++ b/src/libgit2/apply.c
+@@ -20,6 +20,7 @@
+ #include "reader.h"
+ #include "index.h"
+ #include "repository.h"
++#include "path.h"
+ #include "hashmap_str.h"
+ #include "hashmap_str_icase.h"
+ #include "apply.h"
+@@ -77,6 +78,11 @@ static int apply_context_init(
+ 	size_t i, count = git_diff_num_deltas(diff);
+ 	int error;
+ 
++	ctx->repo = repo;
++	ctx->path_flags = (location == GIT_APPLY_LOCATION_INDEX) ?
++		GIT_PATH_REJECT_INDEX_DEFAULTS :
++		GIT_PATH_REJECT_WORKDIR_DEFAULTS;
++
+ 	if (location == GIT_APPLY_LOCATION_INDEX ||
+ 	    location == GIT_APPLY_LOCATION_BOTH) {
+ 		if ((error = git_repository_index(&ctx->index, repo)) < 0)
+@@ -180,11 +186,15 @@ static int apply_context_is_link(
+ static int apply_context_check(
+ 	apply_context *ctx,
+ 	const char *path,
++	uint16_t mode,
+ 	bool postimage)
+ {
+ 	const char *c;
+ 	int is_link;
+ 
++	if (!git_path_is_valid(ctx->repo, path, mode, ctx->path_flags))
++		return apply_err("invalid path '%s'", path);
++
+ 	for (c = strchr(path, '/'); c; c = strchr(c + 1, '/')) {
+ 		git_str_clear(&ctx->prefix);
+ 
+@@ -210,9 +220,12 @@ static int apply_context_check(
+ }
+ 
+ /*
+- * The preimage is always examined as it is (a symlink that the patch
+- * removes is still on disk when we read); the postimage paths account
+- * for symlinks that the patch creates or removes.
++ * Paths are validated before anything is read, so that (for example)
++ * check mode does not reveal whether a file outside of the working
++ * directory exists.  The preimage is always examined as it is (a
++ * symlink that the patch removes is still on disk when we read); the
++ * postimage paths account for symlinks that the patch creates or
++ * removes.
+  */
+ static int apply_context_check_delta(
+ 	apply_context *ctx,
+@@ -221,13 +234,13 @@ static int apply_context_check_delta(
+ 	int error = 0;
+ 
+ 	if (delta->status != GIT_DELTA_ADDED &&
+-	    (error = apply_context_check(ctx,
+-			delta->old_file.path, false)) < 0)
++	    (error = apply_context_check(ctx, delta->old_file.path,
++			delta->old_file.mode, false)) < 0)
+ 		return error;
+ 
+ 	if (delta->status != GIT_DELTA_DELETED &&
+-	    (error = apply_context_check(ctx,
+-			delta->new_file.path, true)) < 0)
++	    (error = apply_context_check(ctx, delta->new_file.path,
++			delta->new_file.mode, true)) < 0)
+ 		return error;
+ 
+ 	return 0;
+diff --git a/tests/libgit2/apply/symlinks.c b/tests/libgit2/apply/symlinks.c
+index c4c0aef24..c0353f03f 100644
+--- a/tests/libgit2/apply/symlinks.c
++++ b/tests/libgit2/apply/symlinks.c
+@@ -512,3 +512,30 @@ void test_apply_symlinks__skipped_symlink_removal_after_add(void)
+ 	cl_assert(!git_fs_path_exists(REPO_PATH "/.git/hooks/post-checkout"));
+ 	cl_assert(git_fs_path_islink(REPO_PATH "/h"));
+ }
++
++#define DIFF_MODIFY_TRAVERSAL \
++	"diff --git a/../outside/secret.txt b/../outside/secret.txt\n" \
++	"index 1d6a8d1..4bd6dc2 100644\n" \
++	"--- a/../outside/secret.txt\n" \
++	"+++ b/../outside/secret.txt\n" \
++	"@@ -1 +1 @@\n" \
++	"-hunter2\n" \
++	"+overwritten\n"
++
++static void assert_invalid_traversal(unsigned int flags)
++{
++	cl_git_fail_with(GIT_EAPPLYFAIL, apply_buf(DIFF_MODIFY_TRAVERSAL,
++		GIT_APPLY_LOCATION_WORKDIR, flags));
++	cl_assert(strstr(git_error_last()->message, "invalid path") != NULL);
++}
++
++/* Paths are rejected before reading, whether or not the file exists. */
++void test_apply_symlinks__check_rejects_traversal_without_reading(void)
++{
++	assert_invalid_traversal(GIT_APPLY_CHECK);
++
++	cl_git_mkfile(OUTSIDE_PATH "/secret.txt", "hunter2\n");
++	assert_invalid_traversal(GIT_APPLY_CHECK);
++	assert_invalid_traversal(0);
++	cl_assert_equal_file("hunter2\n", 0, OUTSIDE_PATH "/secret.txt");
++}

@@ -1,0 +1,468 @@
+Subject: odb: reject object ids of the wrong type
+Origin: upstream, https://github.com/libgit2/libgit2/commit/6f906b0c256a601181a21bec981261477133977c
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-cwpg-43gc-2778
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/libgit2/odb.c b/src/libgit2/odb.c
+index 653c7c039..03dbecc42 100644
+--- a/src/libgit2/odb.c
++++ b/src/libgit2/odb.c
+@@ -1010,9 +1010,14 @@ static int odb_freshen_1(
+ 
+ int git_odb__freshen(git_odb *db, const git_oid *id)
+ {
++	int error;
++
+ 	GIT_ASSERT_ARG(db);
+ 	GIT_ASSERT_ARG(id);
+ 
++	if ((error = git_odb__check_oid_type(db->options.oid_type, id)) < 0)
++		return error;
++
+ 	if (odb_freshen_1(db, id, false))
+ 		return 1;
+ 
+@@ -1035,7 +1040,7 @@ int git_odb_exists_ext(git_odb *db, const git_oid *id, unsigned int flags)
+ 	GIT_ASSERT_ARG(db);
+ 	GIT_ASSERT_ARG(id);
+ 
+-	if (git_oid_is_zero(id))
++	if (git_oid_is_zero(id) || git_oid_type(id) != db->options.oid_type)
+ 		return 0;
+ 
+ 	if ((object = git_cache_get_raw(odb_cache(db), id)) != NULL) {
+@@ -1114,6 +1119,9 @@ int git_odb_exists_prefix(
+ 	GIT_ASSERT_ARG(db);
+ 	GIT_ASSERT_ARG(short_id);
+ 
++	if ((error = git_odb__check_oid_type(db->options.oid_type, short_id)) < 0)
++		return error;
++
+ 	if (len < GIT_OID_MINPREFIXLEN)
+ 		return git_odb__error_ambiguous("prefix length too short");
+ 
+@@ -1160,6 +1168,11 @@ int git_odb_expand_ids(
+ 		if (!query->type)
+ 			query->type = GIT_OBJECT_ANY;
+ 
++		if (git_oid_type(&query->id) != db->options.oid_type) {
++			query->length = 0;
++			error = GIT_ENOTFOUND;
++		}
++
+ 		/* if we have a short OID, expand it first */
+ 		if (query->length >= GIT_OID_MINPREFIXLEN && query->length < hex_size) {
+ 			git_oid actual_id;
+@@ -1290,6 +1303,9 @@ int git_odb__read_header_or_object(
+ 	if (git_oid_is_zero(id))
+ 		return error_null_oid(GIT_ENOTFOUND, "cannot read object");
+ 
++	if ((error = git_odb__check_oid_type(db->options.oid_type, id)) < 0)
++		return error;
++
+ 	if ((object = git_cache_get_raw(odb_cache(db), id)) != NULL) {
+ 		*len_p = object->cached.size;
+ 		*type_p = object->cached.type;
+@@ -1407,6 +1423,9 @@ int git_odb_read(git_odb_object **out, git_odb *db, const git_oid *id)
+ 	if (git_oid_is_zero(id))
+ 		return error_null_oid(GIT_ENOTFOUND, "cannot read object");
+ 
++	if ((error = git_odb__check_oid_type(db->options.oid_type, id)) < 0)
++		return error;
++
+ 	*out = git_cache_get_raw(odb_cache(db), id);
+ 	if (*out != NULL)
+ 		return 0;
+@@ -1551,6 +1570,10 @@ int git_odb_read_prefix(
+ 
+ 	GIT_ASSERT_ARG(out);
+ 	GIT_ASSERT_ARG(db);
++	GIT_ASSERT_ARG(short_id);
++
++	if ((error = git_odb__check_oid_type(db->options.oid_type, short_id)) < 0)
++		return error;
+ 
+ 	hex_size = git_oid_hexsize(db->options.oid_type);
+ 
+@@ -1810,6 +1833,10 @@ int git_odb_open_rstream(
+ 
+ 	GIT_ASSERT_ARG(stream);
+ 	GIT_ASSERT_ARG(db);
++	GIT_ASSERT_ARG(oid);
++
++	if ((error = git_odb__check_oid_type(db->options.oid_type, oid)) < 0)
++		return error;
+ 
+ 	if ((error = git_mutex_lock(&db->lock)) < 0) {
+ 		git_error_set(GIT_ERROR_ODB, "failed to acquire the odb lock");
+@@ -1983,6 +2010,19 @@ static int error_null_oid(int error, const char *message)
+ 	return error;
+ }
+ 
++int git_odb__check_oid_type(git_oid_t expected, const git_oid *id)
++{
++	git_oid_t actual = git_oid_type(id);
++
++	if (actual == expected)
++		return 0;
++
++	git_error_set(GIT_ERROR_ODB,
++		"invalid object id type '%s' for an object database using '%s'",
++		git_oid_type_name(actual), git_oid_type_name(expected));
++	return GIT_EINVALID;
++}
++
+ int git_odb__error_ambiguous(const char *message)
+ {
+ 	git_error_set(GIT_ERROR_ODB, "ambiguous OID prefix - %s", message);
+diff --git a/src/libgit2/odb.h b/src/libgit2/odb.h
+index 7a712e202..32b7bbc37 100644
+--- a/src/libgit2/odb.h
++++ b/src/libgit2/odb.h
+@@ -137,6 +137,12 @@ int git_odb__error_notfound(
+  */
+ int git_odb__error_ambiguous(const char *message);
+ 
++/*
++ * Ensure that the given object id is of the expected type; returns
++ * GIT_EINVALID and sets an error message if it is not.
++ */
++int git_odb__check_oid_type(git_oid_t expected, const git_oid *id);
++
+ /*
+  * Attempt to read object header or just return whole object if it could
+  * not be read.
+diff --git a/src/libgit2/odb_loose.c b/src/libgit2/odb_loose.c
+index d2e3cb2ee..a10049c96 100644
+--- a/src/libgit2/odb_loose.c
++++ b/src/libgit2/odb_loose.c
+@@ -84,6 +84,10 @@ static int object_file_name(
+ {
+ 	/* append loose object filename: aa/aaa... (41 bytes plus NUL) */
+ 	size_t path_size = be->oid_hexsize + 1;
++	int error;
++
++	if ((error = git_odb__check_oid_type(be->options.oid_type, id)) < 0)
++		return error;
+ 
+ 	git_str_set(name, be->objects_dir, be->objects_dirlen);
+ 	git_fs_path_to_dir(name);
+@@ -518,6 +522,10 @@ static int locate_object_short_oid(
+ 	loose_locate_object_state state;
+ 	int error;
+ 
++	if ((error = git_odb__check_oid_type(backend->options.oid_type,
++			short_oid)) < 0)
++		return error;
++
+ 	/* prealloc memory for OBJ_DIR/xx/xx..38x..xx */
+ 	GIT_ERROR_CHECK_ALLOC_ADD(&alloc_len, dir_len, backend->oid_hexsize);
+ 	GIT_ERROR_CHECK_ALLOC_ADD(&alloc_len, alloc_len, 3);
+@@ -602,9 +610,11 @@ static int loose_backend__read_header(size_t *len_p, git_object_t *type_p, git_o
+ 	raw.len = 0;
+ 	raw.type = GIT_OBJECT_INVALID;
+ 
+-	if (locate_object(&object_path, (loose_backend *)backend, oid) < 0) {
+-		error = git_odb__error_notfound("no matching loose object",
+-			oid, ((struct loose_backend *)backend)->oid_hexsize);
++	if ((error = locate_object(&object_path,
++			(loose_backend *)backend, oid)) < 0) {
++		if (error == GIT_ENOTFOUND)
++			error = git_odb__error_notfound("no matching loose object",
++				oid, ((struct loose_backend *)backend)->oid_hexsize);
+ 	} else if ((error = read_header_loose(&raw, &object_path)) == 0) {
+ 		*len_p = raw.len;
+ 		*type_p = raw.type;
+@@ -624,9 +634,11 @@ static int loose_backend__read(void **buffer_p, size_t *len_p, git_object_t *typ
+ 	GIT_ASSERT_ARG(backend);
+ 	GIT_ASSERT_ARG(oid);
+ 
+-	if (locate_object(&object_path, (loose_backend *)backend, oid) < 0) {
+-		error = git_odb__error_notfound("no matching loose object",
+-			oid, ((struct loose_backend *)backend)->oid_hexsize);
++	if ((error = locate_object(&object_path,
++			(loose_backend *)backend, oid)) < 0) {
++		if (error == GIT_ENOTFOUND)
++			error = git_odb__error_notfound("no matching loose object",
++				oid, ((struct loose_backend *)backend)->oid_hexsize);
+ 	} else if ((error = read_loose(&raw, &object_path)) == 0) {
+ 		*buffer_p = raw.data;
+ 		*len_p = raw.len;
+@@ -650,6 +662,10 @@ static int loose_backend__read_prefix(
+ 	struct loose_backend *backend = (struct loose_backend *)_backend;
+ 	int error = 0;
+ 
++	if ((error = git_odb__check_oid_type(backend->options.oid_type,
++			short_oid)) < 0)
++		return error;
++
+ 	GIT_ASSERT_ARG(len >= GIT_OID_MINPREFIXLEN &&
+ 	               len <= backend->oid_hexsize);
+ 
+@@ -1032,9 +1048,10 @@ static int loose_backend__readstream(
+ 	*len_out = 0;
+ 	*type_out = GIT_OBJECT_INVALID;
+ 
+-	if (locate_object(&object_path, backend, oid) < 0) {
+-		error = git_odb__error_notfound("no matching loose object",
+-			oid, backend->oid_hexsize);
++	if ((error = locate_object(&object_path, backend, oid)) < 0) {
++		if (error == GIT_ENOTFOUND)
++			error = git_odb__error_notfound("no matching loose object",
++				oid, backend->oid_hexsize);
+ 		goto done;
+ 	}
+ 
+@@ -1133,8 +1150,8 @@ static int loose_backend__freshen(
+ 	git_str path = GIT_STR_INIT;
+ 	int error;
+ 
+-	if (object_file_name(&path, backend, oid) < 0)
+-		return -1;
++	if ((error = object_file_name(&path, backend, oid)) < 0)
++		return error;
+ 
+ 	error = git_futils_touch(path.ptr, NULL);
+ 	git_str_dispose(&path);
+diff --git a/src/libgit2/odb_pack.c b/src/libgit2/odb_pack.c
+index ef8d35309..84988afde 100644
+--- a/src/libgit2/odb_pack.c
++++ b/src/libgit2/odb_pack.c
+@@ -273,6 +273,10 @@ static int pack_entry_find(struct git_pack_entry *e, struct pack_backend *backen
+ 	git_midx_entry midx_entry;
+ 	size_t oid_hexsize = git_oid_hexsize(backend->opts.oid_type);
+ 	size_t i;
++	int error;
++
++	if ((error = git_odb__check_oid_type(backend->opts.oid_type, oid)) < 0)
++		return error;
+ 
+ 	if (backend->midx &&
+ 		git_midx_entry_find(&midx_entry, backend->midx, oid, oid_hexsize) == 0 &&
+@@ -314,11 +318,11 @@ static int pack_entry_find_prefix(
+ 	struct git_pack_file *last_found = backend->last_found, *p;
+ 	git_midx_entry midx_entry;
+ 
+-#ifdef GIT_EXPERIMENTAL_SHA256
+-	git_oid_clear(&found_full_oid, short_oid->type);
+-#else
+-	git_oid_clear(&found_full_oid, GIT_OID_SHA1);
+-#endif
++	if ((error = git_odb__check_oid_type(backend->opts.oid_type,
++			short_oid)) < 0)
++		return error;
++
++	git_oid_clear(&found_full_oid, backend->opts.oid_type);
+ 
+ 	if (backend->midx) {
+ 		error = git_midx_entry_find(&midx_entry, backend->midx, short_oid, len);
+diff --git a/tests/libgit2/odb/oidtype.c b/tests/libgit2/odb/oidtype.c
+new file mode 100644
+index 000000000..f29579888
+--- /dev/null
++++ b/tests/libgit2/odb/oidtype.c
+@@ -0,0 +1,204 @@
++#include "clar_libgit2.h"
++#include "odb.h"
++#include "git2/sys/odb_backend.h"
++
++#define SHA1_ID "1a443023183e3f2bfbef8ac923cd81c1018a18fd"
++#define SHA1_AS_SHA256_ID \
++	"1a443023183e3f2bfbef8ac923cd81c1018a18fd0000000000000000000000ff"
++
++#define SHA256_ID \
++	"00404e6179d86039bbc01a925bdc34ccdab778bd1d824f5562aaa319c6c8f045"
++#define SHA256_AS_SHA1_ID "00404e6179d86039bbc01a925bdc34ccdab778bd"
++
++void test_odb_oidtype__initialize(void)
++{
++	cl_fixture_sandbox("testrepo.git");
++	cl_fixture_sandbox("testrepo_256.git");
++}
++
++void test_odb_oidtype__cleanup(void)
++{
++	cl_fixture_cleanup("testrepo.git");
++	cl_fixture_cleanup("testrepo_256.git");
++}
++
++#ifdef GIT_EXPERIMENTAL_SHA256
++static void open_odb(git_odb **out, const char *path, git_oid_t oid_type)
++{
++	git_odb_options opts = GIT_ODB_OPTIONS_INIT;
++
++	opts.oid_type = oid_type;
++	cl_git_pass(git_odb__open(out, path, &opts));
++}
++
++static void assert_odb_rejects(git_odb *odb, const git_oid *id)
++{
++	git_odb_object *obj = NULL;
++	git_odb_stream *stream = NULL;
++	git_odb_expand_id expand;
++	git_object_t type;
++	git_oid found;
++	size_t len;
++
++	cl_assert_equal_i(0, git_odb_exists(odb, id));
++	cl_assert_equal_i(0, git_odb_exists_ext(odb, id,
++		GIT_ODB_LOOKUP_NO_REFRESH));
++
++	cl_assert_equal_i(GIT_EINVALID, git_odb_read(&obj, odb, id));
++	cl_assert_equal_i(GIT_EINVALID,
++		git_odb_read_header(&len, &type, odb, id));
++	cl_assert_equal_i(GIT_EINVALID, git_odb__freshen(odb, id));
++	cl_assert_equal_i(GIT_EINVALID,
++		git_odb_read_prefix(&obj, odb, id, 10));
++	cl_assert_equal_i(GIT_EINVALID,
++		git_odb_read_prefix(&obj, odb, id,
++			git_oid_hexsize(git_oid_type(id))));
++	cl_assert_equal_i(GIT_EINVALID,
++		git_odb_exists_prefix(&found, odb, id, 10));
++	cl_assert_equal_i(GIT_EINVALID,
++		git_odb_exists_prefix(&found, odb, id,
++			git_oid_hexsize(git_oid_type(id))));
++	cl_assert_equal_i(GIT_EINVALID,
++		git_odb_open_rstream(&stream, &len, &type, odb, id));
++
++	git_oid_cpy(&expand.id, id);
++	expand.length = (unsigned short)git_oid_hexsize(git_oid_type(id));
++	expand.type = GIT_OBJECT_ANY;
++	cl_git_pass(git_odb_expand_ids(odb, &expand, 1));
++	cl_assert_equal_i(0, expand.length);
++	cl_assert_equal_i(0, expand.type);
++
++	cl_assert(obj == NULL);
++	cl_assert(stream == NULL);
++}
++#endif
++
++void test_odb_oidtype__sha256_id_in_sha1_odb(void)
++{
++#ifndef GIT_EXPERIMENTAL_SHA256
++	cl_skip();
++#else
++	git_odb *odb;
++	git_oid id, matched;
++
++	open_odb(&odb, "testrepo.git/objects", GIT_OID_SHA1);
++
++	cl_git_pass(git_oid__fromstr(&matched, SHA1_ID, GIT_OID_SHA1));
++	cl_assert_equal_i(1, git_odb_exists(odb, &matched));
++
++	cl_git_pass(git_oid__fromstr(&id, SHA1_AS_SHA256_ID,
++		GIT_OID_SHA256));
++	assert_odb_rejects(odb, &id);
++
++	git_odb_free(odb);
++#endif
++}
++
++void test_odb_oidtype__sha1_id_in_sha256_odb(void)
++{
++#ifndef GIT_EXPERIMENTAL_SHA256
++	cl_skip();
++#else
++	git_odb *odb;
++	git_oid id, matched;
++
++	open_odb(&odb, "testrepo_256.git/objects", GIT_OID_SHA256);
++
++	cl_git_pass(git_oid__fromstr(&matched, SHA256_ID, GIT_OID_SHA256));
++	cl_assert_equal_i(1, git_odb_exists(odb, &matched));
++
++	cl_git_pass(git_oid__fromstr(&id, SHA256_AS_SHA1_ID,
++		GIT_OID_SHA1));
++	assert_odb_rejects(odb, &id);
++
++	git_odb_free(odb);
++#endif
++}
++
++#ifdef GIT_EXPERIMENTAL_SHA256
++static void assert_backend_rejects(git_odb_backend *be, const git_oid *id)
++{
++	git_odb_stream *stream = NULL;
++	git_object_t type;
++	void *data = NULL;
++	git_oid found;
++	size_t len;
++
++	cl_assert_equal_i(0, be->exists(be, id));
++	cl_assert(be->read(&data, &len, &type, be, id) < 0);
++	cl_assert(be->read_header(&len, &type, be, id) < 0);
++	cl_assert(be->freshen(be, id) < 0);
++	cl_assert(be->read_prefix(&found, &data, &len, &type, be, id, 10) < 0);
++	cl_assert(be->read_prefix(&found, &data, &len, &type, be, id,
++		git_oid_hexsize(git_oid_type(id))) < 0);
++	cl_assert(be->exists_prefix(&found, be, id, 10) < 0);
++
++	if (be->readstream)
++		cl_assert(be->readstream(&stream, &len, &type, be, id) < 0);
++
++	cl_assert(data == NULL);
++	cl_assert(stream == NULL);
++}
++
++static void assert_loose_rejects(
++	const char *path, git_oid_t oid_type, const git_oid *id)
++{
++	git_odb_backend_loose_options opts =
++		GIT_ODB_BACKEND_LOOSE_OPTIONS_INIT;
++	git_odb_backend *be;
++
++	opts.oid_type = oid_type;
++	cl_git_pass(git_odb_backend_loose(&be, path, &opts));
++
++	assert_backend_rejects(be, id);
++	cl_assert(be->write(be, id, "test\n", 5, GIT_OBJECT_BLOB) < 0);
++
++	be->free(be);
++}
++#endif
++
++#ifdef GIT_EXPERIMENTAL_SHA256
++static void assert_pack_rejects(
++	const char *path, git_oid_t oid_type, const git_oid *id)
++{
++	git_odb_backend_pack_options opts = GIT_ODB_BACKEND_PACK_OPTIONS_INIT;
++	git_odb_backend *be;
++
++	opts.oid_type = oid_type;
++	cl_git_pass(git_odb_backend_pack(&be, path, &opts));
++
++	assert_backend_rejects(be, id);
++
++	be->free(be);
++}
++#endif
++
++void test_odb_oidtype__sha256_id_in_sha1_backends(void)
++{
++#ifndef GIT_EXPERIMENTAL_SHA256
++	cl_skip();
++#else
++	git_oid id;
++
++	cl_git_pass(git_oid__fromstr(&id, SHA1_AS_SHA256_ID,
++		GIT_OID_SHA256));
++
++	assert_loose_rejects("testrepo.git/objects", GIT_OID_SHA1, &id);
++	assert_pack_rejects("testrepo.git/objects", GIT_OID_SHA1, &id);
++#endif
++}
++
++void test_odb_oidtype__sha1_id_in_sha256_backends(void)
++{
++#ifndef GIT_EXPERIMENTAL_SHA256
++	cl_skip();
++#else
++	git_oid id;
++
++	cl_git_pass(git_oid__fromstr(&id, SHA256_AS_SHA1_ID,
++		GIT_OID_SHA1));
++
++	assert_loose_rejects("testrepo_256.git/objects", GIT_OID_SHA256, &id);
++	assert_pack_rejects("testrepo_256.git/objects", GIT_OID_SHA256, &id);
++#endif
++}

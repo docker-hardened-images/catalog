@@ -1,0 +1,104 @@
+Subject: object: look up bypath objects as their entry's type
+Origin: upstream, https://github.com/libgit2/libgit2/commit/0e4bb32baebf7cbd7f72b3bab9b8a453827c56dd
+Advisory: https://github.com/libgit2/libgit2/security/advisories/GHSA-6vm9-x3m6-rcc4
+Base-Tree: tarball https://github.com/libgit2/libgit2/archive/v1.9.7.tar.gz sha256:1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7
+
+diff --git a/src/libgit2/object.c b/src/libgit2/object.c
+index 36665c676..c6a1ad5ec 100644
+--- a/src/libgit2/object.c
++++ b/src/libgit2/object.c
+@@ -484,35 +484,36 @@ int git_object_dup(git_object **dest, git_object *source)
+ }
+ 
+ int git_object_lookup_bypath(
+-		git_object **out,
+-		const git_object *treeish,
+-		const char *path,
+-		git_object_t type)
++	git_object **out,
++	const git_object *treeish,
++	const char *path,
++	git_object_t type)
+ {
+ 	int error = -1;
+ 	git_tree *tree = NULL;
+ 	git_tree_entry *entry = NULL;
++	git_object_t entry_type;
+ 
+ 	GIT_ASSERT_ARG(out);
+ 	GIT_ASSERT_ARG(treeish);
+ 	GIT_ASSERT_ARG(path);
+ 
+ 	if ((error = git_object_peel((git_object**)&tree, treeish, GIT_OBJECT_TREE)) < 0 ||
+-		 (error = git_tree_entry_bypath(&entry, tree, path)) < 0)
+-	{
++	    (error = git_tree_entry_bypath(&entry, tree, path)) < 0)
+ 		goto cleanup;
+-	}
+ 
+-	if (type != GIT_OBJECT_ANY && git_tree_entry_type(entry) != type)
+-	{
++	entry_type = git_tree_entry_type(entry);
++
++	if (type != GIT_OBJECT_ANY && entry_type != type) {
+ 		git_error_set(GIT_ERROR_OBJECT,
+-				"object at path '%s' is not of the asked-for type %d",
+-				path, type);
++			"object at path '%s' is not of the asked-for type %d",
++			path, type);
+ 		error = GIT_EINVALIDSPEC;
+ 		goto cleanup;
+ 	}
+ 
+-	error = git_tree_entry_to_object(out, git_object_owner(treeish), entry);
++	error = git_object_lookup(out, git_object_owner(treeish),
++		git_tree_entry_id(entry), entry_type);
+ 
+ cleanup:
+ 	git_tree_entry_free(entry);
+diff --git a/tests/libgit2/object/lookupbypath.c b/tests/libgit2/object/lookupbypath.c
+index f2257f556..0380268e0 100644
+--- a/tests/libgit2/object/lookupbypath.c
++++ b/tests/libgit2/object/lookupbypath.c
+@@ -81,3 +81,41 @@ void test_object_lookupbypath__from_subdir_tree(void)
+ 	git_tree_free(tree);
+ }
+ 
++void test_object_lookupbypath__entry_with_a_mode_that_is_not_its_type(void)
++{
++	git_repository *repo;
++	git_treebuilder *bld;
++	git_tree_entry *subdir;
++	git_object *obj = NULL;
++	git_tree *root, *bad;
++	git_oid bad_id;
++
++	repo = cl_git_sandbox_init("attr");
++
++	cl_git_pass(git_revparse_single((git_object **)&root, repo,
++		"HEAD^{tree}"));
++	cl_git_pass(git_tree_entry_bypath(&subdir, root, "subdir"));
++
++	/* a blob-mode entry that names a tree */
++	cl_git_pass(git_libgit2_opts(GIT_OPT_ENABLE_STRICT_OBJECT_CREATION, 0));
++	cl_git_pass(git_treebuilder_new(&bld, repo, NULL));
++	cl_git_pass(git_treebuilder_insert(NULL, bld, "file",
++		git_tree_entry_id(subdir), GIT_FILEMODE_BLOB));
++	cl_git_pass(git_treebuilder_write(&bad_id, bld));
++	cl_git_pass(git_libgit2_opts(GIT_OPT_ENABLE_STRICT_OBJECT_CREATION, 1));
++	cl_git_pass(git_tree_lookup(&bad, repo, &bad_id));
++
++	cl_assert_equal_i(GIT_ENOTFOUND, git_object_lookup_bypath(&obj,
++		(git_object *)bad, "file", GIT_OBJECT_BLOB));
++	cl_assert_equal_p(NULL, obj);
++
++	cl_assert_equal_i(GIT_ENOTFOUND, git_object_lookup_bypath(&obj,
++		(git_object *)bad, "file", GIT_OBJECT_ANY));
++	cl_assert_equal_p(NULL, obj);
++
++	git_tree_free(bad);
++	git_treebuilder_free(bld);
++	git_tree_entry_free(subdir);
++	git_tree_free(root);
++	cl_git_sandbox_cleanup();
++}
