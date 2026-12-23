@@ -1,0 +1,65 @@
+Subject: Schedule repeating jobs through job schedulers on bullmq 6
+Origin: DHI-internal (repeat option translation for the bullmq 6 pin in patch/yarn-patches.json)
+Base-Tree: git https://github.com/gristlabs/grist-core.git b6eb2f03fe4e9c04d4b17a68c041d429474a92bb
+Verify: test tests/grist_test.go::TestGristRedisRepeatSchedule
+Forwarded: no (grist-core pins bullmq 5.8.7; this translation only serves the DHI bullmq 6 pin)
+Drop-When: never: required while this tree pins bullmq 6.9.0, which no longer accepts repeat in Queue.add
+
+bullmq 6 removed the repeat option from Queue.add, and GristBullMQQueueScope.add forwards its options unchanged, so a repeat request would silently run once. This change sends repeat requests to upsertJobScheduler, with an id built from the same fields as the BullMQ 5 repeat key. A new scheduler starts at the next interval boundary, preserving BullMQ 5's timing. Adds without repeat and the in-memory fallback are unchanged.
+
+diff --git a/app/server/lib/GristJobs.ts b/app/server/lib/GristJobs.ts
+--- a/app/server/lib/GristJobs.ts
++++ b/app/server/lib/GristJobs.ts
+@@ -2,7 +2,7 @@ import { getSetMapValue } from "app/common/gutil";
+ import { makeId } from "app/server/lib/idUtils";
+ import log from "app/server/lib/log";
+ 
+-import { Job as BullMQJob, JobsOptions, Queue, Worker } from "bullmq";
++import { Job as BullMQJob, Queue, Worker } from "bullmq";
+ import IORedis from "ioredis";
+ 
+ // Name of the queue for doc-notification emails. Let's define queue names in this file, to ensure
+@@ -251,10 +251,10 @@ export class GristBullMQQueueScope extends GristQueueScopeBase<Worker, BullMQJob
+ 
+   public getQueue(): Queue | undefined { return this._queue; }
+ 
+-  public async add(name: string, data: any, options?: JobsOptions) {
+-    await this._getQueue().add(name, data, {
+-      // These settings are quite arbitrary, and should be
+-      // revised when it matters, or made controllable.
++  public async add(name: string, data: any, options?: JobAddOptions) {
++    // These settings are quite arbitrary, and should be
++    // revised when it matters, or made controllable.
++    const { repeat, ...addOptions } = {
+       removeOnComplete: {
+         age: 3600, // keep up to 1 hour
+         count: 1000, // keep up to 1000 jobs
+@@ -263,7 +263,27 @@ export class GristBullMQQueueScope extends GristQueueScopeBase<Worker, BullMQJob
+         age: 24 * 3600, // keep up to 24 hours
+       },
+       ...options,
+-    });
++    };
++    if (!repeat) {
++      await this._getQueue().add(name, data, addOptions);
++      return;
++    }
++    if (addOptions.delay) {
++      // Same rule as GristInMemoryQueueScope.
++      throw new Error("cannot delay and repeat");
++    }
++    // BullMQ 6 no longer accepts `repeat` in Queue.add, so a repeating job is a
++    // job scheduler there. The id follows the BullMQ 5 repeat key (name, jobId and
++    // interval), so adding the same schedule again replaces it instead of stacking.
++    const { jobId, ...template } = addOptions;
++    const { every } = repeat;
++    // BullMQ 6 starts new schedulers immediately unless given a start date.
++    const startDate = (Math.floor(Date.now() / every) + 1) * every;
++    await this._getQueue().upsertJobScheduler(
++      `${name}:${jobId ?? ""}:${every}`,
++      { every, startDate },
++      { name, data, opts: template },
++    );
+   }
+ 
+   public getJobRedisKey(jobId: string): string {
