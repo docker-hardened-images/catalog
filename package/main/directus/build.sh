@@ -115,6 +115,9 @@ node -e '
   ws = ws.replace(overrideAnchor, overrideAnchor + overrideLines + "\n");
   for (const [from, to, current, why] of [
     ["qs: 6.16.0", "qs: 6.16.1", "qs: 6.16.1", "CVE-2026-110816"],
+    // knex fills its optional mysql2 peer from this catalog line, so the
+    // lockfile re-resolve below moves those copies with the catalog pin.
+    ["mysql2: 3.24.4", "mysql2: 3.25.0", "mysql2: 3.25.0", "CVE-2026-139877"],
   ]) {
     const line = "\n  " + from + "\n";
     const currentLine = "\n  " + current + "\n";
@@ -156,6 +159,8 @@ node -e '
   ws = ws.replace(buildsAnchor, "\npatchedDependencies:\n" + patchedEntries.join("\n") + "\n" + buildsAnchor);
   fs.writeFileSync(wsFile, ws);
 '
+# Refresh the knex peer snapshots that a catalog edit alone would leave on the old mysql2.
+pnpm --store-dir="${PNPM_STORE_DIR}" update --recursive --lockfile-only mysql2
 pnpm --store-dir="${PNPM_STORE_DIR}" install --recursive --lockfile-only
 pnpm --store-dir="${PNPM_STORE_DIR}" install --recursive --frozen-lockfile
 
