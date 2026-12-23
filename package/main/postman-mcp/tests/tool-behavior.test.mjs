@@ -52,6 +52,16 @@ test('compiled stdio server accepts ordinary collections and enforces the MCP to
   const client = new Client({ name: 'tool-behavior-test', version: '0.0.0' });
   try {
     await client.connect(transport, { timeout: 10_000 });
+    const { tools } = await client.listTools(undefined, { timeout: 10_000 });
+    const getTeam = tools.find(({ name }) => name === 'getTeam');
+    assert.ok(getTeam, 'tools/list includes getTeam');
+    assert.equal(getTeam.inputSchema.properties.teamId.type, 'integer');
+    const updateCollectionTags = tools.find(({ name }) => name === 'updateCollectionTags');
+    assert.ok(updateCollectionTags, 'tools/list includes updateCollectionTags');
+    const tagsSchema = updateCollectionTags.inputSchema.properties.tags;
+    assert.equal(tagsSchema.type, 'array');
+    assert.equal(tagsSchema.maxItems, 5);
+    assert.equal(tagsSchema.items.properties.slug.pattern, '^[a-z][a-z0-9-]*[a-z0-9]+$');
     const result = await client.callTool({
       name: 'createCollection',
       arguments: { workspace, collection: { info: collectionInfo, item: [{ name: 'ping' }] } },
@@ -86,6 +96,16 @@ test('getCollections validates integer offsets for a workspace', async () => {
   }
 });
 
+test('tool schemas keep the Zod 3 input grammar on zod 4.6.6', async () => {
+  const detected = await parameters('getDetectedSecretsLocations');
+  const secret = { secretId: 'secret-1', workspaceId: workspace };
+  assert.equal(detected.safeParse({ ...secret, since: '2026-01-02T03:04:05+0000' }).success, true);
+  assert.equal(detected.safeParse({ ...secret, since: '2026-01-02T03:04:05+00:00' }).success, true);
+  const team = await parameters('getTeam');
+  assert.equal(team.safeParse({ teamId: Number.MAX_SAFE_INTEGER + 2 }).success, true);
+  assert.equal(team.safeParse({ teamId: 1.5 }).success, false);
+});
+
 test('putCollection validates the collection creation timestamp', async () => {
   const schema = await parameters('putCollection');
   const withCreatedAt = (createdAt) => ({
@@ -102,6 +122,7 @@ test('updateCollectionTags accepts five valid tags and preserves upstream valida
   const schema = await parameters('updateCollectionTags');
   const collectionId = '12345-33823532ab9e41c9b6fd12d0fd459b8b';
   const tags = Array.from({ length: 5 }, (_, index) => ({ slug: `tag-${index}` }));
+  assert.equal(schema.safeParse({ collectionId, tags: [] }).success, true);
   assert.equal(schema.safeParse({ collectionId, tags }).success, true);
 
   const extraTag = schema.safeParse({ collectionId, tags: [...tags, { slug: 'tag-5' }] });
@@ -112,4 +133,41 @@ test('updateCollectionTags accepts five valid tags and preserves upstream valida
   assert.equal(invalidTag.success, false);
   assert.ok(invalidTag.error.issues.length > 0);
   assert.ok(invalidTag.error.issues.every(({ path }) => path[0] === 'tags' && path[1] === 1));
+});
+
+test('updateCollectionTags rejects a sixth tag without reading array elements', async () => {
+  const schema = await parameters('updateCollectionTags');
+  const tags = Array.from({ length: 6 }, (_, index) => ({ slug: `tag-${index}` }));
+  let reads = 0;
+  Object.defineProperty(tags, '0', {
+    get() {
+      reads++;
+      return { slug: 'tag-0' };
+    },
+  });
+  const input = { collectionId: workspace, tags };
+  for (const result of [schema.safeParse(input), await schema.safeParseAsync(input)]) {
+    assert.equal(result.success, false);
+    assert.deepEqual(result.error.issues.map(({ code, path, maximum }) => ({ code, path, maximum })), [
+      { code: 'too_big', path: ['tags'], maximum: 5 },
+    ]);
+  }
+  assert.equal(reads, 0, 'neither parser should read entries after the size check fails');
+});
+
+test('packaged CommonJS Zod 3 bounds exact-length arrays and capped sets', () => {
+  const { z } = requireFromPackage('zod/v3');
+  let parsed = 0;
+  const element = z.string().superRefine(() => { parsed++; });
+  const exact = z.array(element).length(1);
+  const set = z.set(element).size(1);
+  for (const [schema, input] of [[exact, ['a', 'b']], [set, new Set(['a', 'b'])]]) {
+    const result = schema.safeParse(input);
+    assert.equal(result.success, false);
+    assert.deepEqual(result.error.issues.map(({ code }) => code), ['too_big']);
+  }
+  assert.equal(parsed, 0, 'upper bounds are checked before element validation');
+  assert.equal(exact.safeParse(['a']).success, true);
+  assert.equal(set.safeParse(new Set(['a'])).success, true);
+  assert.equal(parsed, 2, 'inputs within the bounds still validate elements');
 });
