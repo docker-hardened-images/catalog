@@ -1,0 +1,312 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-kubewatch
+variant: runtime
+tags:
+  - 2.17.0-alpine3.24
+  - 2.17.0-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 4e13d4c5f11555fb2ac1e3384c574c8bfb4d9353
+  GO_RELEASE: 1.27.5
+  GOLANG_VERSION: 1.27.5-r3
+  PACKAGE_LICENSE: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT AND MPL-2.0
+  PACKAGE_NAME: kubewatch-2
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "2.17"
+  SEMVER_MAJOR_VERSION: "2"
+  SEMVER_VERSION: 2.17.0
+  VERSION: 2.17.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: kubewatch-2
+      work-dir: /go/src/github.com/bitnami-labs/kubewatch
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - golang-1.27=1.27.5-r3
+          - golang-1.27-oci-config=1.27.5-r3
+        files:
+          - url: git+https://github.com/robusta-dev/kubewatch.git#v2.17.0
+            checksum: 4e13d4c5f11555fb2ac1e3384c574c8bfb4d9353
+            path: /go/src/github.com/bitnami-labs/kubewatch
+            spdx:
+              name: kubewatch
+              version: 2.17.0
+              packages:
+                - name: kubewatch
+                  purl: pkg:golang/github.com/bitnami-labs/kubewatch@2.17.0
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /tmp/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /tmp/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local CGO_ENABLED=0
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+              export GODEBUG=fips140=on
+            fi
+
+            go list ./... | grep -vx 'github.com/bitnami-labs/kubewatch/pkg/handlers/slackwebhook' > /tmp/test-packages
+            test "$(wc -l < /tmp/test-packages)" -gt 1
+            go test -count=1 $(cat /tmp/test-packages)
+        - name: build
+          uses: go/build@v1
+          with:
+            extra-env: GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+            fips: false
+            ldflags:
+              - -s
+              - -X github.com/bitnami-labs/kubewatch/cmd.gitCommit=v2.17.0
+            output: ${target.dir}/usr/bin/kubewatch
+        - name: build dev
+          uses: go/build@v1
+          with:
+            extra-env: GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+            fips: false
+            ldflags:
+              - -X github.com/bitnami-labs/kubewatch/cmd.gitCommit=v2.17.0
+            output: ${target.dir}/usr/bin/kubewatch-dev
+            strip: false
+        - name: third-party licenses
+          runs: |
+            set -eux -o pipefail
+
+            export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local CGO_ENABLED=0
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+            fi
+            src=/go/src/github.com/bitnami-labs/kubewatch
+            runtime=${target.dir}/usr/bin/kubewatch
+            devbin=${target.dir}/usr/bin/kubewatch-dev
+            out=${target.dir}/usr/share/licenses/kubewatch
+            expect='Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT AND MPL-2.0'
+            work=$(mktemp -d)
+
+            cd "$src"
+            rm -rf "$out"
+            install -d "$out/third_party"
+
+            go list -deps -f '{{if not .Standard}}{{with .Module}}{{if not .Main}}{{.Path}}|{{with .Replace}}{{.Version}}{{else}}{{.Version}}{{end}}|{{with .Replace}}{{.Dir}}{{else}}{{.Dir}}{{end}}|{{$.Dir}}{{end}}{{end}}{{end}}' . \
+              | grep . | LC_ALL=C sort -u > "$work/rows"
+            test -s "$work/rows"
+            cut -d'|' -f1,2 "$work/rows" | tr '|' '@' | LC_ALL=C sort -u > "$work/modules.txt"
+
+            bin_deps() {
+              go version -m "$1" | awk '
+                function emit() { if (p != "") print p "@" v }
+                $1 == "dep" { emit(); p = $2; v = $3; next }
+                $1 == "=>" { v = $3; next }
+                END { emit() }' | LC_ALL=C sort -u
+            }
+            for bin in "$runtime" "$devbin"; do
+              bin_deps "$bin" > "$work/bin.txt"
+              test -s "$work/bin.txt"
+              if ! cmp -s "$work/modules.txt" "$work/bin.txt"; then
+                echo "go list -deps and go version -m $bin disagree on the linked modules:" >&2
+                LC_ALL=C comm -3 "$work/modules.txt" "$work/bin.txt" >&2
+                exit 1
+              fi
+            done
+
+            : > "$work/files"
+            while IFS='|' read -r mod ver moddir pkgdir; do
+              case "$pkgdir" in
+                "$moddir" | "$moddir"/*) ;;
+                *)
+                  echo "package dir $pkgdir is outside module dir $moddir" >&2
+                  exit 1
+                  ;;
+              esac
+              d=$pkgdir
+              while :; do
+                find "$d" -maxdepth 1 -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname 'notice*' -o -iname 'patents*' -o -iname 'authors*' \) ! -name '*.go' \
+                  | while IFS= read -r f; do printf '%s\t%s\t%s\n' "$mod@$ver" "${f#"$moddir"/}" "$f"; done >> "$work/files"
+                [ "$d" = "$moddir" ] && break
+                d=$(dirname "$d")
+              done
+            done < "$work/rows"
+            LC_ALL=C sort -u "$work/files" > "$work/files.txt"
+            while IFS=$'\t' read -r key rel abs; do
+              install -D -m 0644 "$abs" "$out/third_party/$key/$rel"
+            done < "$work/files.txt"
+
+            test "$(go env GOVERSION)" = "go1.27.5"
+            gover=1.27.5
+            grep -q 'Copyright 2009 The Go Authors' /tmp/go-license/LICENSE
+            install -D -m 0644 /tmp/go-license/LICENSE "$out/third_party/golang@$gover/LICENSE"
+            install -D -m 0644 /tmp/go-license/PATENTS "$out/third_party/golang@$gover/PATENTS"
+            install -D -m 0644 "$src/LICENSE" "$out/LICENSE"
+            grep -q 'Apache License' "$out/LICENSE"
+
+            spdx_of() {
+              cat "$@" | tr -s '[:space:]' ' ' > "$work/text"
+              {
+                if grep -q 'Apache License' "$work/text" && grep -q 'Version 2.0' "$work/text"; then echo Apache-2.0; fi
+                if grep -qi 'Permission is hereby granted, free of charge' "$work/text"; then echo MIT; fi
+                if grep -qi 'Permission to use, copy, modify, and/or distribute this software for any purpose' "$work/text"; then echo ISC; fi
+                if grep -q 'Mozilla Public License' "$work/text" && grep -q 'Version 2.0' "$work/text"; then echo MPL-2.0; fi
+                if grep -qi 'Redistribution and use in source and binary forms' "$work/text"; then
+                  if grep -qiE 'Neither the name|names of its contributors may be used|name of the copyright holder nor' "$work/text"; then
+                    echo BSD-3-Clause
+                  else
+                    echo BSD-2-Clause
+                  fi
+                fi
+              } | LC_ALL=C sort -u | paste -sd' ' -
+            }
+
+            notices=$out/THIRD-PARTY-NOTICES.txt
+            {
+              echo "Third-party software linked into /usr/bin/kubewatch 2.17.0."
+              echo "License and notice files: /usr/share/licenses/kubewatch/third_party/<module>@<version>/."
+              echo
+            } > "$notices"
+            echo Apache-2.0 > "$work/ids"
+            while IFS= read -r m; do
+              roots=$(find "$out/third_party/$m" -maxdepth 1 -type f \( -iname 'licen[cs]e*' -o -iname 'copying*' \) | LC_ALL=C sort)
+              if [ -z "$roots" ]; then
+                echo "no module-root license for $m" >&2
+                exit 1
+              fi
+              ids=$(spdx_of $roots)
+              if [ -z "$ids" ]; then
+                echo "unrecognised module-root license for $m: $roots" >&2
+                exit 1
+              fi
+              echo "$ids" | tr ' ' '\n' >> "$work/ids"
+              path=$(echo "$m" | sed 's/@[^@]*$//')
+              ver=$(echo "$m" | sed 's/^.*@//')
+              {
+                echo "Module: $path"
+                echo "Version: $ver"
+                echo "License: $(echo "$ids" | sed 's/ / AND /g')"
+                echo "Source: https://proxy.golang.org/$path/@v/$ver.zip"
+                echo "Files:"
+                (cd "$out/third_party/$m" && find . -type f | sed 's#^\./#  #' | LC_ALL=C sort)
+                case " $ids " in
+                  *" MPL-2.0 "*)
+                    echo "Source Code Form (MPL-2.0 section 3.2(a)): the module zip above at exactly this version, or the"
+                    echo "upstream repository at the commit named in the version. kubewatch uses the module unmodified."
+                    ;;
+                esac
+                echo
+              } >> "$notices"
+            done < "$work/modules.txt"
+            {
+              echo "Module: golang (Go runtime and standard library, including the Go Cryptographic Module on FIPS builds)"
+              echo "Version: $gover"
+              echo "License: BSD-3-Clause"
+              echo "Files:"
+              echo "  LICENSE"
+              echo "  PATENTS"
+            } >> "$notices"
+            echo BSD-3-Clause >> "$work/ids"
+
+            got=$(LC_ALL=C sort -u "$work/ids" | paste -sd' ' - | sed 's/ / AND /g')
+            if [ "$got" != "$expect" ]; then
+              echo "reconciled license expression '$got' differs from the package license '$expect'" >&2
+              exit 1
+            fi
+            install -m 0644 "$work/modules.txt" "$out/modules.txt"
+
+            t=$out/third_party
+            if grep -q '^github.com/josharian/intern@v1.0.0$' "$work/modules.txt"; then
+              grep -q 'MIT License' "$t/github.com/josharian/intern@v1.0.0/license.md"
+              grep -q 'Josh Bleecher Snyder' "$t/github.com/josharian/intern@v1.0.0/license.md"
+            fi
+            grep -q 'Mozilla Public License' "$t"/github.com/hashicorp/hcl@*/LICENSE
+            grep -q 'Redistribution and use in source and binary forms' "$t"/github.com/magiconair/properties@*/LICENSE
+            test -s "$t"/gopkg.in/yaml.v3@*/LICENSE
+            test -s "$t"/gopkg.in/yaml.v3@*/NOTICE
+            test -s "$t"/github.com/prometheus/client_golang@*/NOTICE
+            test -s "$t"/github.com/gorilla/websocket@*/AUTHORS
+        - name: stage sbom and licenses
+          runs: |
+            set -eux -o pipefail
+
+            sbom=/opt/docker/sbom/kubewatch
+            test -s "$sbom/.spdx.kubewatch.json"
+            install -d "${target.dir}/opt/docker/sbom" "${target.dir}/opt/docker/sbom-dev"
+            cp -a "$sbom" "${target.dir}/opt/docker/sbom/"
+            cp -a "$sbom" "${target.dir}/opt/docker/sbom-dev/"
+            cp -a "${target.dir}/usr/share/licenses/kubewatch" "${target.dir}/usr/share/licenses/kubewatch-dev"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!kubewatch-2-dev'
+                - '!kubewatch-2-fips'
+                - '!kubewatch-2-fips-dev'
+            conflicts:
+              - kubewatch-2-dev
+              - kubewatch-2-fips
+              - kubewatch-2-fips-dev
+            description: Watches Kubernetes resources and sends change notifications to Slack, webhooks and other targets
+            files:
+              - usr/bin/kubewatch
+              - usr/share/licenses/kubewatch
+              - opt/docker/sbom/kubewatch
+            license: Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT AND MPL-2.0
+            name: kubewatch-2
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!kubewatch-2'
+                    - '!kubewatch-2-fips'
+                    - '!kubewatch-2-fips-dev'
+                conflicts:
+                  - kubewatch-2
+                  - kubewatch-2-fips
+                  - kubewatch-2-fips-dev
+                files:
+                  - path: usr/bin/kubewatch
+                    source: usr/bin/kubewatch-dev
+                  - path: usr/share/licenses/kubewatch
+                    source: usr/share/licenses/kubewatch-dev
+                  - path: opt/docker/sbom/kubewatch
+                    source: opt/docker/sbom-dev/kubewatch
+                name: kubewatch-2-dev
+            url: https://github.com/robusta-dev/kubewatch
+            version: 2.17.0
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
