@@ -80,11 +80,11 @@ dev tags are meant for debugging and build stages.
 
 ### Chart settings that differ between lines
 
-| Line          | FIPS setting                                        | GPU sharing setting                                                                  |
-| ------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| 0.12 and 0.14 | None                                                | `global.gpuSharing` (default `false`)                                                |
-| 0.16          | `global.fips` (default `false`)                     | `global.gpuSharing` (default `false`)                                                |
-| 0.18 and 0.19 | `global.fipsMode`: `off` (default), `on`, or `only` | `global.gpuSharingMode` (empty selects `NonMemoryEnforced`; `Disabled` turns it off) |
+| Line                 | FIPS setting                                        | GPU sharing setting                                                                  |
+| -------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| 0.12 and 0.14        | None                                                | `global.gpuSharing` (default `false`)                                                |
+| 0.16                 | `global.fips` (default `false`)                     | `global.gpuSharing` (default `false`)                                                |
+| 0.18, 0.19, and 0.22 | `global.fipsMode`: `off` (default), `on`, or `only` | `global.gpuSharingMode` (empty selects `NonMemoryEnforced`; `Disabled` turns it off) |
 
 For the GPU sharing modes, see the
 [KAI Scheduler GPU sharing documentation](https://github.com/kai-scheduler/KAI-scheduler/blob/main/docs/gpu-sharing/README.md).
