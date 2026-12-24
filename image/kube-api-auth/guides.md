@@ -17,13 +17,40 @@ Rancher deploys it as the `kube-api-auth` DaemonSet in the `cattle-system` names
 the authorized cluster endpoint enabled. The DaemonSet runs on the control plane nodes with host networking, so the
 kube-apiserver reaches the webhook on `127.0.0.1:6440`.
 
-Use the tag line for your Rancher version: `0.15` for Rancher 2.15, and `0.13` for Rancher 2.13 and 2.14. The
-Debian-based tags also come in the upstream form, for example `v0.15.4`.
+Use the tag line for your Rancher version: `0.16` for Rancher 2.16 and 2.17, `0.15` for Rancher 2.15, and `0.13` for
+Rancher 2.13 and 2.14. The floating `0` tag currently points to the `0.16` line. The Debian-based tags also come in the
+upstream form, for example `v0.16.1`.
 
-### Flags
+### Environment variables (0.16)
 
-kube-api-auth takes its settings as flags. The image runs `kube-api-auth serve` by default. A command you pass replaces
-it, so start it with `kube-api-auth`, end the flags with `serve`, and put `--listen` after it. For example:
+The `0.16` image runs `kube-api-auth` with no arguments. Remove `serve` and any flags from custom commands, and set
+these environment variables instead:
+
+| Variable           | Description                                                                                              | Default          |
+| ------------------ | -------------------------------------------------------------------------------------------------------- | ---------------- |
+| `CATTLE_NAMESPACE` | Namespace containing the `ClusterAuthToken` and `ClusterUserAttribute` resources and token hash Secrets. | `cattle-system`  |
+| `CATTLE_LISTEN`    | Host and port the webhook listens on.                                                                    | `127.0.0.1:6440` |
+| `CATTLE_DEBUG`     | Set to `true` to turn on debug logging.                                                                  | off              |
+| `KUBECONFIG`       | Path inside the container to a kubeconfig file.                                                          | in-cluster       |
+
+For Rancher's DaemonSet, set the variables in the container's `env` and leave `KUBECONFIG` unset to use its service
+account. To run standalone on a Linux host, mount a kubeconfig that the container's UID 65532 can read and that points
+to a reachable Kubernetes API. For example:
+
+```bash
+docker run --rm --network host \
+  --mount "type=bind,src=$PWD/kubeconfig,dst=/kubeconfig,readonly" \
+  -e KUBECONFIG=/kubeconfig \
+  -e CATTLE_NAMESPACE=cattle-system \
+  -e CATTLE_LISTEN=127.0.0.1:6440 \
+  -e CATTLE_DEBUG=true \
+  dhi.io/kube-api-auth:0.16
+```
+
+### Flags (0.13 and 0.15 only)
+
+The `0.13` and `0.15` images run `kube-api-auth serve` by default. A command you pass replaces it, so start it with
+`kube-api-auth`, put global flags before `serve`, and put `--listen` after it. For example:
 `kube-api-auth --debug --namespace cattle-system serve --listen 127.0.0.1:6440`.
 
 | Flag             | Description                                                                                                                              | Default          |
