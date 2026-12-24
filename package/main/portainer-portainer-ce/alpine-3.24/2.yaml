@@ -1,0 +1,291 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-portainer-portainer-ce
+variant: runtime
+tags:
+  - 2.45.6-alpine3.24
+  - 2.45.6-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2020-08-31"
+vars:
+  COMMIT_SHA: 1036679ff41d5899c7ea7bbb86ec2c2fbbb901a9
+  COREPACK_VERSION: 0.37.0-r0
+  DOCKER_VERSION: v28.5.2+incompatible
+  GO_VERSION: 1.26.12
+  GOLANG_VERSION: 1.26.12-r3
+  HELM_MODULE: helm.sh/helm/v4
+  HELM_VERSION: v4.1.4
+  LINE_PATCH_DIR: patch
+  NODE_VERSION: 22.24.0
+  NODEJS_VERSION: 22.24.0-r1
+  PACKAGE_NAME: portainer-ce-2
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "2.45"
+  SEMVER_MAJOR_VERSION: "2"
+  SEMVER_VERSION: 2.45.6
+  VERSION: 2.45.6
+  WEBPACK_VERSION: 5.107.2
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: portainer-ce-2
+      work-dir: /go/src/github.com/portainer/portainer
+      environment:
+        CI: "true"
+        COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        GOTOOLCHAIN: local
+      caches:
+        - path: /root/.cache/go-build
+        - path: /root/.local/share/pnpm/store
+      contents:
+        packages:
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - git
+          - golang-1.26=1.26.12-r3
+          - golang-1.26-oci-config=1.26.12-r3
+          - jq
+          - nodejs-22=22.24.0-r1
+          - corepack=0.37.0-r0
+        files:
+          - url: git+https://github.com/portainer/portainer.git#2.45.6
+            checksum: 1036679ff41d5899c7ea7bbb86ec2c2fbbb901a9
+            path: /go/src/github.com/portainer/portainer
+            spdx:
+              name: portainer-ce
+              version: 2.45.6
+              packages:
+                - name: portainer-ce
+                  purl: pkg:dhi/portainer-portainer-ce@2.45.6
+                  license: Zlib
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - github.com/docker/distribution@v2.8.4-0.20260923142519-db037680f2ac+incompatible
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.47.0
+            download: true
+            pin-only: true
+            tidy: true
+        - uses: go/hermetic@v1
+        - name: patch release check and build version
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/update-check.patch
+              - ${source.dir}/patch/scanner-version.patch
+        - name: verify source version and update-check removal
+          runs: |
+            set -eux -o pipefail
+
+            grep -q 'APIVersion = "2.45.6"' api/portainer.go
+            ! grep -q VersionCheckURL api/http/handler/system/version.go
+        - name: backend unit tests
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go test -count=1 \
+              ./api/cli/... ./api/http/handler/system/... \
+              ./api/http/handler/stacks/... ./pkg/liboras/... \
+              github.com/docker/distribution/registry/client
+        - name: prepare pnpm
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            corepack enable
+            corepack prepare pnpm@10.26.2 --activate
+            test "$(node -v)" = v22.24.0
+
+            pnpm_cjs=$(find "${COREPACK_HOME:-$HOME/.cache/node/corepack}" -path '*/pnpm/10.26.2/*' -name pnpm.cjs | sort | sed -n 1p)
+            test -f "$pnpm_cjs"
+            test "$(timeout 60 node "$pnpm_cjs" --version)" = 10.26.2
+            rm -f /usr/bin/pnpm
+            printf '#!/bin/sh\nexec node "%s" "$@"\n' "$pnpm_cjs" > /usr/bin/pnpm
+            chmod 0755 /usr/bin/pnpm
+            test "$(timeout 60 /usr/bin/pnpm --version)" = 10.26.2
+        - name: install frontend dependencies before bump
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            pnpm install --no-frozen-lockfile --ignore-scripts
+        - name: bump pnpm dependencies
+          uses: pnpm/bump@v1
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/pnpm-bumps.json
+            override-location: package.json
+            pnpm-root: /go/src/github.com/portainer/portainer
+        - name: patch frontend overrides
+          uses: patch@v1
+          with:
+            options: -p1 --fuzz=0
+            patches:
+              - ${source.dir}/patch/frontend-overrides.patch
+        - name: install frontend dependencies
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            pnpm install --no-frozen-lockfile
+        - name: build frontend
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            pnpm typecheck
+            NODE_ENV=production pnpm exec webpack --config webpack/webpack.production.js
+            test -f dist/public/index.html
+            grep -q '<html' dist/public/index.html
+            test -d dist/public/locales
+        - name: production frontend modules
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            pnpm prune --prod
+        - name: frontend sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: javascript-package-cataloger
+            prefix: portainer-ce-frontend
+            source: /go/src/github.com/portainer/portainer
+        - name: pin informational build versions
+          runs: |
+            set -eux -o pipefail
+
+            test "$(go env GOVERSION)" = go1.26.12
+            test "$(go list -m -f '{{.Version}}' github.com/docker/docker)" = v28.5.2+incompatible
+            test "$(go list -m -f '{{.Version}}' github.com/docker/compose/v2)" = v2.40.3
+            test "$(go list -modfile go.mod -m -f '{{.Version}}' k8s.io/kubectl)" = v0.35.1
+            test "$(go list -modfile go.mod -m -f '{{.Version}}' helm.sh/helm/v4)" = v4.1.4
+            test "$(node -v)" = v22.24.0
+            grep -q "^  webpack@5.107.2:" pnpm-lock.yaml
+        - name: build portainer
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            extra-args: -buildvcs=false
+            fips: false
+            ldflags:
+              - -s
+              - -X main.version=2.45.6
+              - -X github.com/portainer/portainer/pkg/build.GitCommit=1036679ff41d5899c7ea7bbb86ec2c2fbbb901a9
+              - -X github.com/portainer/portainer/pkg/build.GoVersion=go1.26.12
+              - -X github.com/portainer/portainer/pkg/build.NodejsVersion=v22.24.0
+              - -X github.com/portainer/portainer/pkg/build.PnpmVersion=10.26.2
+              - -X github.com/portainer/portainer/pkg/build.WebpackVersion=5.107.2
+              - -X github.com/portainer/portainer/pkg/build.DepDockerVersion=v28.5.2+incompatible
+              - -X github.com/portainer/portainer/pkg/build.DepComposeVersion=v2.40.3
+              - -X github.com/portainer/portainer/pkg/build.DepKubectlVersion=v1.35.1
+              - -X github.com/portainer/portainer/pkg/build.DepHelmVersion=v4.1.4
+            output: ${target.dir}/usr/lib/portainer-ce/portainer
+            packages: ./api/cmd/portainer
+        - name: verify binary version metadata
+          runs: |
+            set -eux -o pipefail
+
+            binary='${target.dir}/usr/lib/portainer-ce/portainer'
+            test "$("$binary" --version 2>&1)" = "2.45.6"
+            go version -m "$binary" | awk -v expected="main.version=2.45.6" '
+              $1 == "build" && $2 ~ /^-ldflags=/ {
+                for (i = 3; i <= NF; i++) {
+                  if ($i == "-X") {
+                    if ($(i+1) == expected) valid = 1
+                    break
+                  }
+                }
+              }
+              END { exit !valid }
+            '
+        - name: stage payload
+          runs: |
+            set -eux -o pipefail
+
+            dest='${target.dir}'
+            license_dir="$dest/usr/share/licenses/"'portainer-ce-2'
+            sbom="$dest/opt/docker/sbom"
+            mkdir -p "$dest/usr/lib/portainer-ce" "$dest/usr/bin" "$license_dir" "$sbom"
+
+            cp -a dist/public "$dest/usr/lib/portainer-ce/public"
+            cp -a mustache-templates "$dest/usr/lib/portainer-ce/mustache-templates"
+            cp -a /opt/docker/sbom/portainer-ce /opt/docker/sbom/portainer-ce-frontend "$sbom/"
+            jq -e --arg purl "pkg:dhi/portainer-portainer-ce@2.45.6" '
+              any(.packages[]?.externalRefs[]?; .referenceType == "purl" and .referenceLocator == $purl)
+            ' "$sbom/portainer-ce/.spdx.portainer-ce.json"
+            jq -e '
+              any(.packages[]?.externalRefs[]?; .referenceType == "purl" and (.referenceLocator | startswith("pkg:npm/axios@")))
+            ' "$sbom/portainer-ce-frontend/.spdx.portainer-ce-frontend.json"
+
+            cp LICENSE ATTRIBUTIONS.md "$license_dir/"
+            grep -q 'CC BY 4.0' "$license_dir/ATTRIBUTIONS.md"
+            grep -q fontawesome-free "$license_dir/ATTRIBUTIONS.md"
+
+            ln -s ../lib/portainer-ce/portainer "$dest/usr/bin/portainer"
+            test -L "$dest/usr/bin/portainer"
+            test -e "$dest/usr/bin/portainer"
+            test -x "$dest/usr/lib/portainer-ce/portainer"
+            test -f "$dest/usr/lib/portainer-ce/public/index.html"
+            test -f "$dest/usr/lib/portainer-ce/mustache-templates/upgrade-docker.yml.mustache"
+        - uses: dhi/build-pkg:0
+          with:
+            description: Portainer Community Edition, container management for Docker, Swarm and Kubernetes
+            files:
+              - usr/lib/portainer-ce
+              - usr/bin/portainer
+              - usr/share/licenses/portainer-ce-2
+              - opt/docker/sbom/portainer-ce
+              - opt/docker/sbom/portainer-ce-frontend
+            license: Zlib
+            name: portainer-ce-2
+            rel: 0
+            url: https://www.portainer.io/
+            version: 2.45.6
+      paths:
+        - type: file
+          path: ${source.dir}/patch/update-check.patch
+          uid: 0
+          gid: 0
+          source: package/main/portainer-portainer-ce/patch/update-check.patch
+        - type: file
+          path: ${source.dir}/patch/scanner-version.patch
+          uid: 0
+          gid: 0
+          source: package/main/portainer-portainer-ce/patch/scanner-version.patch
+        - type: file
+          path: ${source.dir}/patch/pnpm-bumps.json
+          uid: 0
+          gid: 0
+          source: package/main/portainer-portainer-ce/patch/pnpm-bumps.json
+        - type: file
+          path: ${source.dir}/patch/frontend-overrides.patch
+          uid: 0
+          gid: 0
+          source: package/main/portainer-portainer-ce/patch/frontend-overrides.patch
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
