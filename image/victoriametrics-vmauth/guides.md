@@ -1,14 +1,18 @@
 ## How to use this image
 
-All examples in this guide use the public image. If you’ve mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+The examples use the public image. Run `docker login dhi.io` before pulling from `dhi.io`. If you have mirrored the
+repository, use your mirrored image reference instead.
 
 For example:
 
 - Public image: `dhi.io/<repository>:<tag>`
 - Mirrored image: `<your-namespace>/dhi-<repository>:<tag>`
 
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+The `1-fips` runtime and `1-fips-dev` build-time tags require a Docker Hardened Images Select or Enterprise subscription
+and an [entitled mirror](https://docs.docker.com/dhi/how-to/mirror/). Use the mirrored reference, for example
+`<your-namespace>/dhi-victoriametrics-vmauth:1-fips` or `<your-namespace>/dhi-victoriametrics-vmauth:1-fips-dev`,
+instead of `dhi.io`. For Docker, sign in to the mirror registry if it requires authentication. For Helm, configure the
+mirror registry and repository, and provide an image pull secret for that registry if needed.
 
 ### What's included in this VictoriaMetrics VMAuth Hardened Image
 
@@ -18,28 +22,54 @@ components.
 
 ### Start a VictoriaMetrics VMAuth image
 
+Save the following as `vmauth.yml`. Replace the demo token before exposing VMAuth to other users, and set `url_prefix`
+to a VictoriaMetrics backend reachable from the container before sending proxy requests.
+
+```yaml
+users:
+  - bearer_token: local-demo-token
+    url_prefix: http://127.0.0.1:8428
+```
+
+Mount the config read-only and make sure the container's nonroot user can read it. To run the FIPS runtime, substitute
+your mirrored `1-fips` image reference in the same command.
+
 ```bash
-docker run -d --name victoriametrics-vmauth -p 8443:443 dhi.io/victoriametrics-vmauth:<tag>
+docker run -d --name victoriametrics-vmauth \
+  -p 127.0.0.1:8427:8427 \
+  --mount "type=bind,source=${PWD}/vmauth.yml,target=/vmauth.yml,readonly" \
+  dhi.io/victoriametrics-vmauth:1-debian13 -auth.config=/vmauth.yml
+```
+
+Check startup with the following command. The backend does not need to be running for this check.
+
+```bash
+curl --fail http://localhost:8427/health
 ```
 
 ## Common use cases
 
 ### Install VictoriaMetrics using Helm
 
-You can install VictoriaMetrics using the official helm chart and replace the image. Replace `<your-registry-secret>`
-with your [Kubernetes image pull secret](https://docs.docker.com/dhi/how-to/k8s/) and `<tag>` with the desired image
-tag.
+You can install VictoriaMetrics using the official Helm chart and replace the VMAuth image. Before installing, create
+the release namespace (`victoriametrics` below) and a Secret named `vmauth-config` in it with an `auth.yml` key
+containing your VMAuth configuration. For FIPS, set `vmauth.image.registry` to the mirror registry,
+`vmauth.image.repository` to the mirrored repository path (including its namespace), and `vmauth.image.tag` to `1-fips`.
+Use `1-fips-dev` only for development. If the registry requires authentication, create a
+[Kubernetes image pull secret](https://docs.docker.com/dhi/how-to/k8s/) for that registry in the release namespace and
+set `global.imagePullSecrets[0].name` to its name.
 
 ```bash
 helm repo add victoriametrics https://victoriametrics.github.io/helm-charts
 helm repo update
 
 helm upgrade --install victoria-metrics-cluster victoriametrics/victoria-metrics-cluster \
-  -n victoriametrics --create-namespace --wait \
-  --set "global.pullSecrets[0].name=<your-registry-secret>" \
-  --set vmauth.image.registry="" \
-  --set vmauth.image.repository="<IMAGE_REPOSITORY>" \
-  --set vmauth.image.tag="<IMAGE_TAG>" \
+  -n victoriametrics --wait \
+  --set vmauth.enabled=true \
+  --set vmauth.configSecretName=vmauth-config \
+  --set vmauth.image.registry=dhi.io \
+  --set vmauth.image.repository=victoriametrics-vmauth \
+  --set vmauth.image.tag=1-debian13 \
   --set vmauth.podSecurityContext.enabled=true \
   --set vmauth.podSecurityContext.fsGroup=65532 \
   --set vmauth.securityContext.enabled=true \
@@ -93,6 +123,14 @@ docker run --rm -it --pid container:my-container \
   dhi.io/victoriametrics-vmauth:<tag> /dbg/bin/sh
 ```
 
+## TLS in FIPS variants
+
+The FIPS runtime and development variants use Go's FIPS cryptographic module for VMAuth. Configure both clients
+connecting to VMAuth and HTTPS backends to support an approved TLS key exchange, such as P-256 with TLS 1.3. A peer that
+offers only X25519 cannot negotiate TLS with VMAuth in either direction. This also applies to HTTPS identity providers
+for OIDC or SSO and HTTPS destinations for optional metrics pushes. Configure `tls_ca_file` for backends that use a
+private CA.
+
 ## Image variants
 
 Docker Hardened Images come in different variants depending on their intended use.
@@ -108,8 +146,14 @@ Build-time variants typically include `dev` in the variant name and are intended
 multi-stage Dockerfile. These images typically:
 
 - Run as the root user
+
 - Include a shell and package manager
+
 - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
 
 ## Migrate to a Docker Hardened Image
 
