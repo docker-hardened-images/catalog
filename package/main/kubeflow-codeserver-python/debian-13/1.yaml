@@ -4,9 +4,9 @@ image: dhi.io/pkg-kubeflow-codeserver-python
 variant: runtime
 tags:
   - 1.11.1
-  - 1.11.1-r9
+  - 1.11.1-r10
   - 1.11.1-debian13
-  - 1.11.1-r9-debian13
+  - 1.11.1-r10-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -69,7 +69,7 @@ vars:
   PYTHON_MINOR: "3.12"
   PYTHON_VERSION: 3.12.13
   PYTHON_VSIX_SHA256: 232aeafb01f069824fdd92d3e628c1c442bbcfa1d3cc945ff97076340bb2b4a6
-  REL: "9"
+  REL: "10"
   RIPGREP_VERSION: 15.0.0
   S6_AARCH64_SHA256: 0952056ff913482163cc30e35b2e944b507ba1025d78f5becbb89367bf344581
   S6_ARCH_SHA256: '#{ target.arch == "amd64" ? "a93f02882c6ed46b21e7adb5c0add86154f01236c93cd82c7d682722e8840563" : "0952056ff913482163cc30e35b2e944b507ba1025d78f5becbb89367bf344581" }'
@@ -524,6 +524,7 @@ contents:
             cp ${target.dir}/etc/profile.d/kubeflow-codeserver-python-conda.sh $home/.bashrc
             printf '%s\n' /opt/conda > $home/.conda/environments.txt
             install -m 0644 $nb/codeserver-python/home/README__CODESERVER_PYTHON.md $home/
+            cp -a $home ${target.dir}/usr/share/kubeflow-codeserver-python/tmp_home
 
             {
               cat ${source.dir}/notebooks/LICENSE
@@ -994,7 +995,7 @@ contents:
               - deb
             license: Apache-2.0 AND MIT AND ISC AND BSD-3-Clause
             name: kubeflow-codeserver-python-1
-            rel: 9
+            rel: 10
             url: https://github.com/kubeflow/notebooks
             version: 1.11.1
         - name: set runtime ownership in payload
@@ -1002,13 +1003,24 @@ contents:
             set -eux -o pipefail
 
             arch="$(dpkg --print-architecture)"
-            deb="${target.dir}/packages/deb/13/kubeflow-codeserver-python-1_1.11.1-9_${arch}.deb"
+            deb="${target.dir}/packages/deb/13/kubeflow-codeserver-python-1_1.11.1-10_${arch}.deb"
             work="$(mktemp -d)"
             probe="$(mktemp -d)"
             trap 'rm -rf "${work}" "${probe}"' EXIT
 
             dpkg-deb -R "${deb}" "${work}"
             chown -h -R 1000:0 "${work}/opt/conda" "${work}/etc/cont-init.d" "${work}/etc/services.d"
+            seeds="${work}/usr/share/kubeflow-codeserver-python"
+            chown -h -R 1000:100 "${seeds}/home" "${seeds}/tmp_home"
+            chown -h -R 1000:0 "${seeds}/code-server-data"
+            chown 1000:0 "${seeds}/home/README__CODESERVER_PYTHON.md" "${seeds}/tmp_home/README__CODESERVER_PYTHON.md"
+            find "${seeds}/home" -type d -exec chmod 2755 {} +
+            find "${seeds}/tmp_home" -type d -exec chmod 2775 {} +
+            find "${seeds}/home" -type f -exec chmod 0644 {} +
+            find "${seeds}/tmp_home" -type f -exec chmod 0664 {} +
+            chmod 2775 "${seeds}/home" "${seeds}/tmp_home"
+            chmod 0755 "${seeds}/code-server-data"
+            chmod 0700 "${seeds}/code-server-data/extensions"
             chmod 0755 "${work}"
             dpkg-deb -Zgzip -b "${work}" "${deb}"
 
@@ -1025,18 +1037,37 @@ contents:
               echo "extraction changed the root mode" >&2
               exit 1
             fi
-            for seed in home code-server-data; do
-              tree="${probe}/usr/share/kubeflow-codeserver-python/${seed}"
+            seedroot="${probe}/usr/share/kubeflow-codeserver-python"
+            for seed in home tmp_home code-server-data; do
+              tree="${seedroot}/${seed}"
               if [ ! -d "${tree}" ] || [ -L "${tree}" ]; then
                 echo "missing seed directory in repacked deb: ${seed}" >&2
                 exit 1
               fi
-              wrong_owner="$(find "${tree}" ! \( -uid 0 -gid 0 \) -print -quit)"
-              if [ -n "${wrong_owner}" ]; then
-                echo "seed entry is not root:root: ${wrong_owner#"${probe}/"}" >&2
+            done
+            expect() {
+              got="$(stat -c '%a %u:%g' "$1")"
+              if [ "${got}" != "$2" ]; then
+                echo "seed entry $1 is ${got}, expected $2" >&2
                 exit 1
               fi
-            done
+            }
+            expect "${seedroot}/home" '2775 1000:100'
+            expect "${seedroot}/tmp_home" '2775 1000:100'
+            expect "${seedroot}/home/.conda" '2755 1000:100'
+            expect "${seedroot}/tmp_home/.conda" '2775 1000:100'
+            expect "${seedroot}/home/.bashrc" '644 1000:100'
+            expect "${seedroot}/tmp_home/.bashrc" '664 1000:100'
+            expect "${seedroot}/home/README__CODESERVER_PYTHON.md" '644 1000:0'
+            expect "${seedroot}/tmp_home/README__CODESERVER_PYTHON.md" '664 1000:0'
+            expect "${seedroot}/code-server-data" '755 1000:0'
+            expect "${seedroot}/code-server-data/extensions" '700 1000:0'
+            test -z "$(find "${seedroot}/home/" -mindepth 1 -type d ! -perm 2755 -print -quit)"
+            test -z "$(find "${seedroot}/tmp_home/" -mindepth 1 -type d ! -perm 2775 -print -quit)"
+            test -z "$(find "${seedroot}/home/" -type f ! -perm 0644 ! -name README__CODESERVER_PYTHON.md -print -quit)"
+            test -z "$(find "${seedroot}/tmp_home/" -type f ! -perm 0664 ! -name README__CODESERVER_PYTHON.md -print -quit)"
+            test -z "$(find "${seedroot}/home" "${seedroot}/tmp_home" \( ! -user 1000 -o ! -group 100 \) ! -name README__CODESERVER_PYTHON.md -print -quit)"
+            test -z "$(find "${seedroot}/code-server-data" \( ! -user 1000 -o ! -group 0 \) -print -quit)"
             if grep -E ' \./(opt/conda|etc/cont-init\.d|etc/services\.d)[/ ]' "${listing}" | grep -vF ' 1000/0 '; then
               echo "payload entries with the wrong owner (expected 1000/0)" >&2
               exit 1
