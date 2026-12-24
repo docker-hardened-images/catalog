@@ -218,6 +218,13 @@ spec:
     size: 1Gi
 ```
 
+## Upgrading to CloudNativePG 1.31
+
+The floating `dhi.io/cloudnative-pg:1` tag moves to the 1.31 operator. Upgrading to 1.31 triggers a one-time rolling
+update of every managed PostgreSQL cluster. CloudNativePG 1.31 tests Kubernetes 1.34 but no longer officially supports
+it. Review the [1.31 release notes](https://github.com/cloudnative-pg/cloudnative-pg/releases/tag/v1.31.0) before
+upgrading. If you need to defer the upgrade, pin your operator image to `dhi.io/cloudnative-pg:1.30`.
+
 ## Image variants
 
 Docker Hardened Images come in different variants depending on their intended use. Image variants are identified by
