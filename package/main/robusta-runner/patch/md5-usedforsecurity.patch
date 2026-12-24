@@ -1,0 +1,36 @@
+Subject: Mark robusta's playbook and action identity hashes as not used for security
+Origin: DHI-internal (FIPS provider compatibility of the robusta-runner-0 venv)
+Base-Tree: git https://github.com/robusta-dev/robusta.git e1998f8551ffd13665f141281b26541fd82304b9
+Verify: cmd `go test ./package/main/robusta-runner/tests -run TestRobustaRunnerDEB -count=1` expect "ok"
+Forwarded: no (worth proposing upstream; the change is behaviour-neutral outside FIPS mode)
+Drop-When: never: robusta 0.57.0 calls hashlib.md5 without usedforsecurity in both places; drop once upstream passes it
+
+Robusta derives a playbook identifier and an action identifier from an MD5 digest of the playbook definition and of the
+action parameters. The digests are cache keys, not integrity or authentication checks. Under an OpenSSL FIPS provider,
+hashlib.md5() without usedforsecurity=False raises ValueError, and the first call runs for every active playbook while
+the runner loads its configuration. Passing usedforsecurity=False keeps the same digest values on every interpreter and
+lets the same venv load its playbooks when the consuming image activates the FIPS provider.
+
+diff --git a/src/robusta/model/playbook_definition.py b/src/robusta/model/playbook_definition.py
+index e350657..e9bea62 100644
+--- a/src/robusta/model/playbook_definition.py
++++ b/src/robusta/model/playbook_definition.py
+@@ -35,7 +35,7 @@ class PlaybookDefinition(BaseModel):
+             + f"{self.sinks}"
+             + str(self.stop)
+         )
+-        return hashlib.md5(hash_input.encode()).hexdigest()
++        return hashlib.md5(hash_input.encode(), usedforsecurity=False).hexdigest()
+ 
+     def post_init(self):
+         self._playbook_id = self.__playbook_hash()
+diff --git a/src/robusta/utils/function_hashes.py b/src/robusta/utils/function_hashes.py
+index a87c0d1..3ed61a9 100644
+--- a/src/robusta/utils/function_hashes.py
++++ b/src/robusta/utils/function_hashes.py
+@@ -21,4 +21,4 @@ def action_hash(func, action_params: BaseModel, additional_data: dict) -> str:
+         + ("None" if additional_data is None else json.dumps(additional_data))
+         + ("None" if action_params is None else action_params.json())
+     )
+-    return hashlib.md5(hash_input.encode()).hexdigest()
++    return hashlib.md5(hash_input.encode(), usedforsecurity=False).hexdigest()
