@@ -1,4 +1,4 @@
-## About Loki Helm Test
+## About Grafana Loki Helm Test
 
 Loki Helm Test image provides a collection of go tests that test if a Loki canary is running correctly. It's primary use
 is to test that the helm chart is working correctly by using metrics from the Loki canary. In the helm chart, the

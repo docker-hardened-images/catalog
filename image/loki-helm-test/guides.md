@@ -1,14 +1,14 @@
 ## Prerequisites
 
-All examples in this guide use the public image. If you’ve mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+The standard examples use the public image. If you've mirrored the repository, update those commands to reference your
+mirror. For FIPS images, use the [entitled mirror instructions](#use-a-fips-image).
 
 For example:
 
 - Public image: `dhi.io/<repository>:<tag>`
 - Mirrored image: `<your-namespace>/dhi-<repository>:<tag>`
 
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+Use `docker login dhi.io` for public images or authenticate to your mirror's registry for mirrored images.
 
 ## About Loki Helm Test
 
@@ -55,29 +55,29 @@ To run the complete test suite, you need:
 
 1. A running Loki instance
 1. Loki canary service enabled and running
-1. Self-monitoring enabled in Loki (canary logs must be stored in Loki)
-1. Network connectivity between the test container and Loki
+1. Canary activity producing metrics, either scraped by Prometheus or available on the canary's `/metrics` endpoint
+1. Network connectivity from the test container to the selected metrics endpoint
 
 ### Run with Docker
 
-If you have a Loki canary running locally:
-
-```bash
-docker run --rm \
-  --network host \
-  dhi.io/loki-helm-test:<tag> \
-  -test.v \
-  -loki-address=http://localhost:3100
-```
-
-With a custom Loki address:
+If Prometheus already scrapes the Loki canary and is reachable on your Docker network, pass the Prometheus base URL. The
+test binary adds the query API path:
 
 ```bash
 docker run --rm \
   --network <your-network> \
-  dhi.io/loki-helm-test:<tag> \
-  -test.v \
-  -loki-address=http://loki:3100
+  -e CANARY_PROMETHEUS_ADDRESS=http://prometheus:9090 \
+  dhi.io/loki-helm-test:<tag> -test.v
+```
+
+On 3.6 and later, you can instead scrape the canary directly. Pass the full `/metrics` URL and leave
+`CANARY_PROMETHEUS_ADDRESS` unset; Prometheus takes precedence when both variables are set.
+
+```bash
+docker run --rm \
+  --network <your-network> \
+  -e CANARY_SERVICE_ADDRESS=http://loki-canary:3500/metrics \
+  dhi.io/loki-helm-test:3.6 -test.v
 ```
 
 ### Run as a Kubernetes Job
@@ -99,10 +99,9 @@ spec:
           image: dhi.io/loki-helm-test:<tag>
           args:
             - "-test.v"
-            - "-loki-address=http://loki-gateway.monitoring.svc.cluster.local"
           env:
-            - name: LOKI_ADDRESS
-              value: "http://loki-gateway.monitoring.svc.cluster.local"
+            - name: CANARY_PROMETHEUS_ADDRESS
+              value: "http://prometheus.monitoring.svc.cluster.local:9090"
 ```
 
 Apply the Job:
@@ -119,51 +118,37 @@ kubectl logs -n monitoring job/loki-helm-test
 
 ### Integration with Loki Helm chart
 
-When using the official Grafana Loki Helm chart, this test is available as a Helm test. The chart automatically includes
-this test when both conditions are met:
+In the Loki Helm chart, enable both `test.enabled` and `lokiCanary.enabled` to include the Helm test. Configure the
+metrics endpoint in your Helm values:
 
-1. Loki canary is enabled
-1. Self-monitoring is enabled
+- Set `test.prometheusAddress` to the Prometheus base URL to query Prometheus.
+- With a 3.6 or later test image, leave `test.prometheusAddress` empty to scrape the canary directly. The chart defaults
+  `test.canaryServiceAddress` to the canary Service's `/metrics` URL. Override it with a full URL if needed.
 
-To run Helm tests after deployment:
+Run the test after the release and its canary are ready:
 
 ```bash
-# Install Loki with canary and self-monitoring
-helm install loki grafana/loki \
-  --namespace monitoring \
-  --create-namespace \
-  --set loki.canary.enabled=true \
-  --set monitoring.selfMonitoring.enabled=true
-
-# Wait for Loki to be ready
-kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=loki -n monitoring --timeout=300s
-
-# Run Helm tests (includes loki-helm-test)
-helm test loki -n monitoring
-
-# View test results
-kubectl logs -n monitoring -l helm.sh/hook=test
+helm test loki -n monitoring --logs
 ```
 
 ## Common test scenarios
 
 ### Basic connectivity test
 
-Test that the helm-test binary can reach Loki:
+Run just the canary check against a reachable Prometheus instance:
 
 ```bash
-# Test with verbose output
 docker run --rm \
-  --network host \
+  --network <your-network> \
+  -e CANARY_PROMETHEUS_ADDRESS=http://prometheus:9090 \
   dhi.io/loki-helm-test:<tag> \
-  -test.v \
-  -test.run TestCanary \
-  -loki-address=http://localhost:3100
+  -test.v -test.run '^TestCanary$'
 ```
 
 ### CI/CD pipeline integration
 
-Use in a CI pipeline to validate Loki deployments:
+Use in a CI pipeline to validate Loki deployments. Set the job's `CANARY_PROMETHEUS_ADDRESS` to a Prometheus base URL
+reachable from the CI runner's Docker containers:
 
 ```yaml
 # Example GitLab CI job
@@ -173,59 +158,39 @@ test-loki-deployment:
   services:
     - docker:dind
   script:
-    - docker run --rm --network host dhi.io/loki-helm-test:3.6 -test.v -loki-address=http://loki:3100
+    - docker run --rm -e CANARY_PROMETHEUS_ADDRESS dhi.io/loki-helm-test:3.6 -test.v
   only:
     - main
 ```
 
 ### Docker Compose example
 
-Test a Loki stack deployed with Docker Compose:
+Run a one-off test against a canary already running as `loki-canary` on the `loki-net` Docker network:
 
 ```yaml
-version: '3'
-
 services:
-  loki:
-    image: dhi.io/loki:3.6
-    ports:
-      - "3100:3100"
-    command: -config.file=/etc/loki/local-config.yaml
-    networks:
-      - loki-net
-
-  loki-canary:
-    image: grafana/loki-canary:latest
-    command: -addr=loki:3100
-    depends_on:
-      - loki
-    networks:
-      - loki-net
-
   loki-helm-test:
     image: dhi.io/loki-helm-test:3.6
-    command: -test.v -loki-address=http://loki:3100
-    depends_on:
-      - loki
-      - loki-canary
+    command: ["-test.v"]
+    environment:
+      CANARY_SERVICE_ADDRESS: http://loki-canary:3500/metrics
     networks:
       - loki-net
 
 networks:
   loki-net:
+    external: true
 ```
 
 Run the test:
 
 ```bash
-docker-compose up loki loki-canary -d
-sleep 30  # Wait for services to be ready
-docker-compose up loki-helm-test
+docker compose run --rm loki-helm-test
 ```
 
 ## Test arguments and configuration
 
-The helm-test binary accepts standard Go test flags plus Loki-specific arguments:
+The helm-test binary accepts standard Go test flags. The endpoint is configured through the environment:
 
 **Go test flags:**
 
@@ -234,19 +199,19 @@ The helm-test binary accepts standard Go test flags plus Loki-specific arguments
 - `-test.timeout <duration>` - Test timeout (default: 10m)
 - `-test.list <pattern>` - List tests without running them
 
-**Loki-specific flags:**
+**Canary settings:**
 
-- `-loki-address <url>` - Loki server address (default: http://localhost:3100)
+- `CANARY_PROMETHEUS_ADDRESS` - Prometheus base URL, without a query path.
+- `CANARY_SERVICE_ADDRESS` - Full canary `/metrics` URL, on 3.6 and later when no Prometheus URL is set.
 
 Example with custom timeout:
 
 ```bash
 docker run --rm \
-  --network host \
+  --network <your-network> \
+  -e CANARY_PROMETHEUS_ADDRESS=http://prometheus:9090 \
   dhi.io/loki-helm-test:<tag> \
-  -test.v \
-  -test.timeout 5m \
-  -loki-address=http://localhost:3100
+  -test.v -test.timeout 5m
 ```
 
 ## Troubleshooting
@@ -257,9 +222,8 @@ docker run --rm \
 
 **Solution:**
 
-- Verify Loki is running: `curl http://localhost:3100/ready`
-- Check network connectivity between containers
-- Ensure correct Loki address is specified
+- Check DNS and network connectivity from the test container to Prometheus or the canary Service.
+- Verify the Prometheus base URL or the full canary `/metrics` URL. A Loki gateway URL does not serve either endpoint.
 
 ### Test fails with "canary not found"
 
@@ -268,8 +232,7 @@ docker run --rm \
 **Solution:**
 
 - Verify Loki canary is running
-- Check that canary is logging to the Loki instance
-- Verify self-monitoring is enabled in Loki
+- If using Prometheus, verify it is scraping the canary and has data for the `loki_canary_*` metrics.
 - Allow time for canary to generate metrics (30-60 seconds)
 
 ### Test times out
@@ -300,14 +263,14 @@ docker run --rm \
 
 ### Key differences
 
-| Feature         | Docker Official Loki                | Docker Hardened Loki                                |
-| --------------- | ----------------------------------- | --------------------------------------------------- |
-| Security        | Standard base with common utilities | Minimal, hardened base with security patches        |
-| Shell access    | Full shell (bash/sh) available      | No shell in runtime variants                        |
-| Package manager | apt/apk available                   | No package manager in runtime variants              |
-| User            | Runs as user loki (UID 10001)       | Runs as nonroot user (UID 65532)                    |
-| Attack surface  | Larger due to additional utilities  | Minimal, only essential components                  |
-| Debugging       | Traditional shell debugging         | Use Docker Debug or Image Mount for troubleshooting |
+| Feature         | Docker Official Loki                | Docker Hardened Loki                         |
+| --------------- | ----------------------------------- | -------------------------------------------- |
+| Security        | Standard base with common utilities | Minimal, hardened base with security patches |
+| Shell access    | Full shell (bash/sh) available      | No shell in runtime variants                 |
+| Package manager | apt/apk available                   | No package manager in runtime variants       |
+| User            | Runs as user loki (UID 10001)       | Runs as nonroot user (UID 65532)             |
+| Attack surface  | Larger due to additional utilities  | Minimal, only essential components           |
+| Debugging       | Traditional shell debugging         | Use Docker Debug for troubleshooting         |
 
 ### Why no shell or package manager?
 
@@ -321,7 +284,6 @@ The hardened images intended for runtime don't contain a shell nor any tools for
 applications built with Docker Hardened Images include:
 
 - [Docker Debug](https://docs.docker.com/reference/cli/docker/debug/) to attach to containers
-- Docker's Image Mount feature to mount debugging tools
 - Ecosystem-specific debugging approaches
 
 Docker Debug provides a shell, common debugging tools, and lets you install other tools in an ephemeral, writable layer
@@ -333,16 +295,72 @@ For example, you can use Docker Debug:
 docker debug <image-name>
 ```
 
-or mount debugging tools with the Image Mount feature:
+## Use a FIPS image
+
+FIPS images require a Docker Hardened Images entitlement that includes FIPS. Follow
+[Mirror a Docker Hardened Image](https://docs.docker.com/dhi/how-to/mirror/) to mirror the `loki-helm-test` repository
+and its FIPS tags, then authenticate to the mirror's registry. For example, with a Docker Hub mirror:
 
 ```bash
-docker run --rm -it \
-  --pid container:loki \
-  --network container:loki-helm-test \
-  --cap-add SYS_PTRACE \
-  --mount=type=image,source=dhi.io/busybox,destination=/dbg,ro \
-  dhi.io/loki:<tag>/dbg/bin/sh
+docker login
+docker pull <your-namespace>/dhi-loki-helm-test:3.7-debian13-fips
+docker pull <your-namespace>/dhi-loki-helm-test:3.7-debian13-fips-dev
 ```
+
+Use the runtime `-fips` tag for the Helm test and standalone checks. Use `-fips-dev` for development or debugging.
+Select the tag for your Loki release line (`2.9`, `3.6`, or `3.7`).
+
+For HTTPS, configure the Prometheus or canary endpoint to offer a FIPS-approved cipher suite and key exchange, such as
+ECDHE with P-256 and AES-GCM. The test binary uses Go's default FIPS mode, not strict `fips140=only` mode. HTTP URLs
+still use plaintext. For example, with the mirrored runtime image:
+
+```bash
+docker run --rm \
+  -e CANARY_PROMETHEUS_ADDRESS=https://prometheus.example.com \
+  <your-namespace>/dhi-loki-helm-test:3.7-debian13-fips -test.v
+
+# On 3.6 and later, scrape the canary directly instead:
+docker run --rm \
+  -e CANARY_SERVICE_ADDRESS=https://loki-canary.example.com/metrics \
+  <your-namespace>/dhi-loki-helm-test:3.7-debian13-fips -test.v
+```
+
+### Use the mirrored image for the Helm test
+
+Add these overrides to your Loki release values. Set `test.image.digest` to `null` to select the tag instead of the
+chart's pinned image digest. To pin by digest, use the digest of the FIPS image in your mirror.
+
+```yaml
+imagePullSecrets:
+  - name: dhi-fips-pull
+lokiCanary:
+  enabled: true
+test:
+  enabled: true
+  image:
+    registry: docker.io
+    repository: <your-namespace>/dhi-loki-helm-test
+    tag: 3.7-debian13-fips
+    digest: null
+  prometheusAddress: https://prometheus.example.com
+  # For a direct scrape on 3.6 and later, replace prometheusAddress above with:
+  # prometheusAddress: ""
+  # canaryServiceAddress: https://loki-canary.example.com/metrics
+```
+
+For a private mirror,
+[create a registry pull secret](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/)
+named `dhi-fips-pull` in the release namespace with credentials that can read the mirrored repository. Keep any existing
+chart `imagePullSecrets` entries. The DHI Loki 21.6.7 chart's test hook does not copy that list and uses the namespace's
+`default` ServiceAccount. Add `dhi-fips-pull` to that ServiceAccount's `imagePullSecrets` as well, preserving any
+existing entries. If your mirror is public, omit the pull-secret settings. Apply the updated values and run
+`helm test <release> -n <namespace> --logs`.
+
+The `-fips-dev` tags include the debug build of `helm-test`, a shell, and APT. APT uses the system OpenSSL policy for
+HTTPS, but verifies repository signatures with Debian's `gpgv` and `libgcrypt`, outside the validated module boundary.
+Repository authentication remains required. Use APT in these images for development and build steps that do not require
+FIPS-validated repository signature verification, and keep those steps separate from the FIPS runtime. Software
+installed with APT is not covered by the Go FIPS module used by `helm-test`.
 
 ## Image variants
 
@@ -367,13 +385,6 @@ multi-stage Dockerfile. These images typically:
 FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
 variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
 cryptographic operations.
-
-**FIPS Runtime Requirements:**
-
-- FIPS mode enforces strict cryptographic operations
-- MD5 and other non-compliant algorithms will fail
-- Ensure your Loki configuration doesn't use deprecated hash algorithms
-- TLS/SSL connections use FIPS 140-validated cryptographic modules
 
 ## Migrate to a Docker Hardened Image
 
