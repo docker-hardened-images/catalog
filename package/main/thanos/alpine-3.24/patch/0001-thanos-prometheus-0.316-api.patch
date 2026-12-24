@@ -1,0 +1,3159 @@
+Subject: thanos: port the v0.42.5 tree to the prometheus v0.316 API
+Description: Ports the thanos v0.42.5 tree to the prometheus v0.316 API so the dependency bump can select the prometheus line that carries the fixed findings.
+Origin: backport, https://github.com/thanos-io/thanos/commit/b0de06f7b3efe466e0b6053494b94d5722da2381
+Base-Tree: git https://github.com/thanos-io/thanos.git 4f05efeeadbacdc6552d68ef0850b40317109b4f
+CVE: CVE-2026-42154
+CVE: CVE-2026-44903
+CVE: CVE-2026-42151
+Adaptation: The upstream migration targets main and does not apply to v0.42.5, so its API changes were ported by hand against v0.42.5 for prometheus v0.316.0. Upstream main-only code paths that v0.42.5 does not contain were left out, and the tsdb/errors helper that prometheus v0.316.0 no longer exports is replaced with the standard library errors.Join. The Query exemplar proxy retains v0.42.5's unconditional support for Thanos functions when extracting selectors.
+Verify: cmd `CGO_ENABLED=0 go test -mod=readonly -tags=netgo,slicelabels -count=1 -v ./cmd/thanos -run '^TestQueryExemplarsDefaultParser$'` expect "PASS: TestQueryExemplarsDefaultParser"
+Drop-When: upstream >= 0.43.0
+
+diff --git a/cmd/thanos/config.go b/cmd/thanos/config.go
+index b7fe119..a0410b7 100644
+--- a/cmd/thanos/config.go
++++ b/cmd/thanos/config.go
+@@ -372,7 +372,7 @@ func configureGoAutoMemLimit(common goMemLimitConfig) (int64, error) {
+ 	}
+ 
+ 	if common.enableAutoGoMemlimit {
+-		limits, err = memlimit.SetGoMemLimitWithOpts(
++		limits, err = memlimit.Set(
+ 			memlimit.WithRatio(common.memlimitRatio),
+ 			memlimit.WithProvider(
+ 				memlimit.ApplyFallback(
+diff --git a/cmd/thanos/query.go b/cmd/thanos/query.go
+--- a/cmd/thanos/query.go
++++ b/cmd/thanos/query.go
+@@ -32,9 +32,11 @@ import (
+ 	"github.com/thanos-io/thanos/pkg/discovery/dns"
+ 	"github.com/thanos-io/thanos/pkg/exemplars"
++	"github.com/thanos-io/thanos/pkg/exemplars/exemplarspb"
+ 	"github.com/thanos-io/thanos/pkg/extgrpc"
+ 	"github.com/thanos-io/thanos/pkg/extkingpin"
+ 	"github.com/thanos-io/thanos/pkg/extprom"
+ 	extpromhttp "github.com/thanos-io/thanos/pkg/extprom/http"
++	"github.com/thanos-io/thanos/pkg/extpromql"
+ 	"github.com/thanos-io/thanos/pkg/gate"
+ 	"github.com/thanos-io/thanos/pkg/info"
+ 	"github.com/thanos-io/thanos/pkg/info/infopb"
+@@ -63,6 +65,27 @@ const (
+ 	promqlExperimentalFunctions = "promql-experimental-functions"
+ )
+ 
++func hasFeature(features []string, target string) bool {
++	for _, f := range features {
++		for _, part := range strings.Split(f, ",") {
++			if strings.TrimSpace(part) == target {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func newPromQLParser(features []string, enableXFunctions bool) parser.Parser {
++	return extpromql.NewParser(hasFeature(features, promqlExperimentalFunctions), enableXFunctions)
++}
++
++// The exemplar proxy extracts selectors without evaluating functions. It accepts
++// Thanos functions even when the query engine's extended functions are disabled.
++func newQueryExemplarsProxy(logger log.Logger, stores func() []*exemplarspb.ExemplarStore, selectorLabels labels.Labels, enableExperimentalFunctions bool) *exemplars.Proxy {
++	return exemplars.NewProxy(logger, stores, selectorLabels, exemplars.WithParser(extpromql.NewParser(enableExperimentalFunctions, true)))
++}
++
+ // registerQuery registers a query command.
+ func registerQuery(app *extkingpin.App) {
+ 	comp := component.Query
+@@ -222,20 +245,18 @@ func registerQuery(app *extkingpin.App) {
+ 			return errors.Wrap(err, "parse federation labels")
+ 		}
+ 
+-		for _, feature := range *featureList {
+-			if feature == promqlExperimentalFunctions {
+-				parser.EnableExperimentalFunctions = true
+-				level.Info(logger).Log("msg", "Experimental PromQL functions enabled.", "option", promqlExperimentalFunctions)
+-			}
+-			if feature == promqlAtModifier {
+-				level.Warn(logger).Log("msg", "This option for --enable-feature is now permanently enabled and therefore a no-op.", "option", promqlAtModifier)
+-			}
+-			if feature == promqlNegativeOffset {
+-				level.Warn(logger).Log("msg", "This option for --enable-feature is now permanently enabled and therefore a no-op.", "option", promqlNegativeOffset)
+-			}
+-			if feature == queryPushdown {
+-				level.Warn(logger).Log("msg", "This option for --enable-feature is now permanently deprecated and therefore ignored.", "option", queryPushdown)
+-			}
++		enableExperimentalFunctions := hasFeature(*featureList, promqlExperimentalFunctions)
++		if enableExperimentalFunctions {
++			level.Info(logger).Log("msg", "Experimental PromQL functions enabled.", "option", promqlExperimentalFunctions)
++		}
++		if hasFeature(*featureList, promqlAtModifier) {
++			level.Warn(logger).Log("msg", "This option for --enable-feature is now permanently enabled and therefore a no-op.", "option", promqlAtModifier)
++		}
++		if hasFeature(*featureList, promqlNegativeOffset) {
++			level.Warn(logger).Log("msg", "This option for --enable-feature is now permanently enabled and therefore a no-op.", "option", promqlNegativeOffset)
++		}
++		if hasFeature(*featureList, queryPushdown) {
++			level.Warn(logger).Log("msg", "This option for --enable-feature is now permanently deprecated and therefore ignored.", "option", queryPushdown)
+ 		}
+ 
+ 		httpLogOpts, err := logging.ParseHTTPOptions(reqLogConfig)
+@@ -372,6 +393,7 @@ func registerQuery(app *extkingpin.App) {
+ 			*queryTelemetrySeriesQuantiles,
+ 			storeRateLimits,
+ 			*extendedFunctionsEnabled,
++			enableExperimentalFunctions,
+ 			store.NewTSDBSelector(tsdbSelector),
+ 			apiv1.PromqlEngineType(*defaultEngine),
+ 			apiv1.PromqlQueryMode(*promqlQueryMode),
+@@ -438,6 +460,7 @@ func runQuery(
+ 	queryTelemetrySeriesQuantiles []float64,
+ 	storeRateLimits store.SeriesSelectLimits,
+ 	extendedFunctionsEnabled bool,
++	enableExperimentalFunctions bool,
+ 	tsdbSelector *store.TSDBSelector,
+ 	defaultEngine apiv1.PromqlEngineType,
+ 	queryMode apiv1.PromqlQueryMode,
+@@ -475,7 +498,7 @@ func runQuery(
+ 		rulesProxy       = rules.NewProxy(logger, endpointSet.GetRulesClients)
+ 		targetsProxy     = targets.NewProxy(logger, endpointSet.GetTargetsClients)
+ 		metadataProxy    = metadata.NewProxy(logger, endpointSet.GetMetricMetadataClients)
+-		exemplarsProxy   = exemplars.NewProxy(logger, endpointSet.GetExemplarsStores, selectorLset)
++		exemplarsProxy   = newQueryExemplarsProxy(logger, endpointSet.GetExemplarsStores, selectorLset, enableExperimentalFunctions)
+ 		statusProxy      = status.NewProxy(logger, endpointSet.GetStatusClients)
+ 		queryableCreator = query.NewQueryableCreator(
+ 			logger,
+@@ -508,7 +531,11 @@ func runQuery(
+ 	// Otherwise, the nil active query tracker from existing engine options will be used.
+ 	var activeQueryTracker *promql.ActiveQueryTracker
+ 	if activeQueryDir != "" {
+-		activeQueryTracker = promql.NewActiveQueryTracker(activeQueryDir, maxConcurrentQueries, logutil.GoKitLogToSlog(logger))
++		var err error
++		activeQueryTracker, err = promql.NewActiveQueryTracker(activeQueryDir, maxConcurrentQueries, logutil.GoKitLogToSlog(logger))
++		if err != nil {
++			return errors.Wrapf(err, "initialize active query tracker at %q", activeQueryDir)
++		}
+ 	}
+ 
+ 	queryCreator := apiv1.NewQueryFactory(
+@@ -521,6 +548,7 @@ func runQuery(
+ 		activeQueryTracker,
+ 		queryMode,
+ 		disableQueryFallback,
++		enableExperimentalFunctions,
+ 	)
+ 
+ 	lookbackDeltaCreator := LookbackDeltaFactory(lookbackDelta, dynamicLookbackDelta)
+diff --git a/cmd/thanos/query_frontend.go b/cmd/thanos/query_frontend.go
+index 0022d0a..c84db3f 100644
+--- a/cmd/thanos/query_frontend.go
++++ b/cmd/thanos/query_frontend.go
+@@ -5,7 +5,6 @@ package main
+ 
+ import (
+ 	"context"
+-	"maps"
+ 	"net"
+ 	"net/http"
+ 	"time"
+@@ -18,8 +17,6 @@ import (
+ 	"github.com/opentracing/opentracing-go"
+ 	"github.com/pkg/errors"
+ 	"github.com/prometheus/client_golang/prometheus"
+-	"github.com/prometheus/prometheus/promql/parser"
+-	"github.com/thanos-io/promql-engine/execution/parse"
+ 	"github.com/weaveworks/common/user"
+ 	"gopkg.in/yaml.v2"
+ 
+@@ -303,20 +300,14 @@ func runQueryFrontend(
+ 		return errors.Wrap(err, "error validating the config")
+ 	}
+ 
+-	if cfg.EnableXFunctions {
+-		maps.Copy(parser.Functions, parse.XFunctions)
++	// NOTE: Preserve previous query-frontend default behavior where extpromql.ParseExpr
++	// always accepted x-functions regardless of --query-frontend.enable-x-functions.
++	promQLParser := newPromQLParser(cfg.EnableFeatures, true)
++	if hasFeature(cfg.EnableFeatures, promqlExperimentalFunctions) {
++		level.Info(logger).Log("msg", "Experimental PromQL functions enabled.", "option", promqlExperimentalFunctions)
+ 	}
+ 
+-	if len(cfg.EnableFeatures) > 0 {
+-		for _, feature := range cfg.EnableFeatures {
+-			if feature == promqlExperimentalFunctions {
+-				parser.EnableExperimentalFunctions = true
+-				level.Info(logger).Log("msg", "Experimental PromQL functions enabled.", "option", promqlExperimentalFunctions)
+-			}
+-		}
+-	}
+-
+-	tripperWare, err := queryfrontend.NewTripperware(cfg.Config, reg, logger)
++	tripperWare, err := queryfrontend.NewTripperware(cfg.Config, reg, logger, promQLParser)
+ 	if err != nil {
+ 		return errors.Wrap(err, "setup tripperwares")
+ 	}
+diff --git a/cmd/thanos/query_test.go b/cmd/thanos/query_test.go
+--- a/cmd/thanos/query_test.go
++++ b/cmd/thanos/query_test.go
+@@ -10,6 +10,67 @@ import (
+ 	"github.com/efficientgo/core/testutil"
++	"github.com/go-kit/log"
++	"github.com/prometheus/prometheus/model/labels"
++
++	"github.com/thanos-io/thanos/pkg/exemplars"
++	"github.com/thanos-io/thanos/pkg/exemplars/exemplarspb"
+ )
+ 
++func TestQueryExemplarsDefaultParser(t *testing.T) {
++	// Query defaults to experimental functions off, with no --query.enable-x-functions.
++	listedStores := false
++	proxy := newQueryExemplarsProxy(log.NewNopLogger(), func() []*exemplarspb.ExemplarStore {
++		listedStores = true
++		return nil
++	}, labels.EmptyLabels(), false)
++
++	_, _, err := exemplars.NewGRPCClient(proxy).Exemplars(t.Context(), &exemplarspb.ExemplarsRequest{
++		Query: "xrate(up[5m])",
++	})
++	testutil.Ok(t, err)
++	testutil.Assert(t, listedStores, "expected the parsed selector to reach store discovery")
++}
++
++func TestHasFeature(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		features []string
++		target   string
++		want     bool
++	}{
++		{name: "empty", target: promqlExperimentalFunctions, want: false},
++		{name: "single exact match", features: []string{promqlExperimentalFunctions}, target: promqlExperimentalFunctions, want: true},
++		{name: "comma separated with spaces", features: []string{" promql-at-modifier , promql-experimental-functions "}, target: promqlExperimentalFunctions, want: true},
++		{name: "repeated flags", features: []string{promqlAtModifier, "type-and-unit-labels"}, target: "type-and-unit-labels", want: true},
++		{name: "partial prefix does not match", features: []string{"type-and-unit-labels-v2"}, target: "type-and-unit-labels", want: false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			testutil.Equals(t, tc.want, hasFeature(tc.features, tc.target))
++		})
++	}
++}
++
++func TestNewPromQLParserExperimentalFunctions(t *testing.T) {
++	for _, tc := range []struct {
++		name             string
++		features         []string
++		enableXFunctions bool
++		expr             string
++		wantErr          bool
++	}{
++		{name: "disabled", expr: "double_exponential_smoothing(up[1h], 0.5, 0.5)", wantErr: true},
++		{name: "unrelated feature", features: []string{promqlAtModifier}, expr: "double_exponential_smoothing(up[1h], 0.5, 0.5)", wantErr: true},
++		{name: "enabled", features: []string{promqlExperimentalFunctions}, expr: "double_exponential_smoothing(up[1h], 0.5, 0.5)", wantErr: false},
++		{name: "comma separated enabled", features: []string{promqlAtModifier + "," + promqlExperimentalFunctions}, expr: "double_exponential_smoothing(up[1h], 0.5, 0.5)", wantErr: false},
++		{name: "xfunctions disabled", expr: "xrate(up[5m])", wantErr: true},
++		{name: "xfunctions enabled", enableXFunctions: true, expr: "xrate(up[5m])", wantErr: false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			_, err := newPromQLParser(tc.features, tc.enableXFunctions).ParseExpr(tc.expr)
++			testutil.Equals(t, tc.wantErr, err != nil)
++		})
++	}
++}
++
+ func TestLookbackDeltaFactory(t *testing.T) {
+ 	type testCase struct {
+ 		stepMillis int64
+diff --git a/cmd/thanos/rule.go b/cmd/thanos/rule.go
+index 14f3f2f..f8857c3 100644
+--- a/cmd/thanos/rule.go
++++ b/cmd/thanos/rule.go
+@@ -8,7 +8,6 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"html/template"
+-	"maps"
+ 	"math/rand"
+ 	"net/http"
+ 	"net/url"
+@@ -48,7 +47,6 @@ import (
+ 	"github.com/thanos-io/objstore"
+ 	"github.com/thanos-io/objstore/client"
+ 	objstoretracing "github.com/thanos-io/objstore/tracing/opentracing"
+-	"github.com/thanos-io/promql-engine/execution/parse"
+ 
+ 	"github.com/thanos-io/thanos/pkg/alert"
+ 	v1 "github.com/thanos-io/thanos/pkg/api/rule"
+@@ -465,7 +463,7 @@ func runRule(
+ 	}
+ 
+ 	var (
+-		appendable storage.Appendable
++		appendable storage.AppendableV2
+ 		queryable  storage.Queryable
+ 		tsdbDB     *tsdb.DB
+ 		agentDB    *agent.DB
+@@ -595,17 +593,9 @@ func runRule(
+ 		alertQ  = alert.NewQueue(logger, reg, 10000, 100, labelsTSDBToProm(conf.lset), conf.alertmgr.alertExcludeLabels, alertRelabelConfigs)
+ 	)
+ 	{
+-		if conf.extendedFunctionsEnabled {
+-			maps.Copy(parser.Functions, parse.XFunctions)
+-		}
+-
+-		if len(conf.EnableFeatures) > 0 {
+-			for _, feature := range conf.EnableFeatures {
+-				if feature == promqlExperimentalFunctions {
+-					parser.EnableExperimentalFunctions = true
+-					level.Info(logger).Log("msg", "Experimental PromQL functions enabled.", "option", promqlExperimentalFunctions)
+-				}
+-			}
++		promQLParser := newPromQLParser(conf.EnableFeatures, conf.extendedFunctionsEnabled)
++		if hasFeature(conf.EnableFeatures, promqlExperimentalFunctions) {
++			level.Info(logger).Log("msg", "Experimental PromQL functions enabled.", "option", promqlExperimentalFunctions)
+ 		}
+ 
+ 		// Run rule evaluation and alert notifications.
+@@ -639,13 +629,14 @@ func runRule(
+ 		managerOpts := rules.ManagerOptions{
+ 			NotifyFunc:             notifyFunc,
+ 			Logger:                 logutil.GoKitLogToSlog(logger),
+-			Appendable:             appendable,
++			AppendableV2:           appendable,
+ 			ExternalURL:            nil,
+ 			Queryable:              queryable,
+ 			ResendDelay:            conf.resendDelay,
+ 			OutageTolerance:        conf.outageTolerance,
+ 			ForGracePeriod:         conf.forGracePeriod,
+ 			DefaultRuleQueryOffset: func() time.Duration { return conf.queryOffset },
++			Parser:                 promQLParser,
+ 		}
+ 		if conf.ruleConcurrentEval > 1 {
+ 			managerOpts.MaxConcurrentEvals = conf.ruleConcurrentEval
+@@ -659,7 +650,7 @@ func runRule(
+ 			reg,
+ 			conf.dataDir,
+ 			managerOpts,
+-			queryFuncCreator(logger, queryClients, promClients, grpcEndpointSet, metrics.duplicatedQuery, metrics.ruleEvalWarnings, conf.query.httpMethod, conf.query.doNotAddThanosParams),
++			queryFuncCreator(logger, queryClients, promClients, grpcEndpointSet, metrics.duplicatedQuery, metrics.ruleEvalWarnings, conf.query.httpMethod, conf.query.doNotAddThanosParams, promQLParser),
+ 			conf.lset,
+ 			// In our case the querying URL is the external URL because in Prometheus
+ 			// --web.external-url points to it i.e. it points at something where the user
+@@ -962,6 +953,7 @@ func queryFuncCreator(
+ 	ruleEvalWarnings *prometheus.CounterVec,
+ 	httpMethod string,
+ 	doNotAddThanosParams bool,
++	promQLParser parser.Parser,
+ ) func(partialResponseStrategy storepb.PartialResponseStrategy) rules.QueryFunc {
+ 
+ 	// queryFunc returns query function that hits the HTTP query API of query peers in randomized order until we get a result
+@@ -1014,7 +1006,7 @@ func queryFuncCreator(
+ 					e := query.NewRemoteEngine(logger, queryAPIClients[i], query.Opts{
+ 						PartialResponse: partialResponseStrategy == storepb.PartialResponseStrategy_WARN,
+ 					})
+-					expr, err := extpromql.ParseExpr(qs)
++					expr, err := extpromql.ParseExprWithParser(promQLParser, qs)
+ 					if err != nil {
+ 						level.Error(logger).Log("err", err, "query", qs)
+ 						continue
+diff --git a/internal/cortex/querier/queryrange/results_cache.go b/internal/cortex/querier/queryrange/results_cache.go
+index bdb2f3f..8648063 100644
+--- a/internal/cortex/querier/queryrange/results_cache.go
++++ b/internal/cortex/querier/queryrange/results_cache.go
+@@ -50,9 +50,10 @@ type CacheGenNumberLoader interface {
+ 
+ // ResultsCacheConfig is the config for the results cache.
+ type ResultsCacheConfig struct {
+-	CacheConfig                cache.Config `yaml:"cache"`
+-	Compression                string       `yaml:"compression"`
+-	CacheQueryableSamplesStats bool         `yaml:"cache_queryable_samples_stats"`
++	CacheConfig                cache.Config  `yaml:"cache"`
++	Compression                string        `yaml:"compression"`
++	CacheQueryableSamplesStats bool          `yaml:"cache_queryable_samples_stats"`
++	Parser                     parser.Parser `yaml:"-"`
+ }
+ 
+ // RegisterFlags registers flags.
+@@ -324,7 +325,7 @@ func (s resultsCache) isAtModifierCachable(r Request, maxCacheTime int64) bool {
+ 	if !strings.Contains(query, "@") {
+ 		return true
+ 	}
+-	expr, err := extpromql.ParseExpr(query)
++	expr, err := extpromql.ParseExprWithParser(s.cfg.Parser, query)
+ 	if err != nil {
+ 		// We are being pessimistic in such cases.
+ 		level.Warn(s.logger).Log("msg", "failed to parse query, considering @ modifier as not cachable", "query", query, "err", err)
+@@ -374,7 +375,7 @@ func (s resultsCache) isOffsetCachable(r Request) bool {
+ 	if !strings.Contains(query, "offset") {
+ 		return true
+ 	}
+-	expr, err := extpromql.ParseExpr(query)
++	expr, err := extpromql.ParseExprWithParser(s.cfg.Parser, query)
+ 	if err != nil {
+ 		level.Warn(s.logger).Log("msg", "failed to parse query, considering offset as not cachable", "query", query, "err", err)
+ 		return false
+diff --git a/internal/cortex/querier/queryrange/split_by_interval.go b/internal/cortex/querier/queryrange/split_by_interval.go
+index 1267e6b..f987a56 100644
+--- a/internal/cortex/querier/queryrange/split_by_interval.go
++++ b/internal/cortex/querier/queryrange/split_by_interval.go
+@@ -99,7 +99,12 @@ func splitQuery(r Request, interval time.Duration) ([]Request, error) {
+ // For example given the start of the query is 10.00, `http_requests_total[1h] @ start()` query will be replaced with `http_requests_total[1h] @ 10.00`
+ // If the modifier is already a constant, it will be returned as is.
+ func EvaluateAtModifierFunction(query string, start, end int64) (string, error) {
+-	expr, err := extpromql.ParseExpr(query)
++	return EvaluateAtModifierFunctionWithParser(nil, query, start, end)
++}
++
++// EvaluateAtModifierFunctionWithParser evaluates `start()` and `end()` at modifier functions using p.
++func EvaluateAtModifierFunctionWithParser(p parser.Parser, query string, start, end int64) (string, error) {
++	expr, err := extpromql.ParseExprWithParser(p, query)
+ 	if err != nil {
+ 		return "", httpgrpc.Errorf(http.StatusBadRequest, `{"status": "error", "error": "%s"}`, err)
+ 	}
+diff --git a/internal/cortex/querier/queryrange/split_by_interval_test.go b/internal/cortex/querier/queryrange/split_by_interval_test.go
+index 9eb9bb8..6329647 100644
+--- a/internal/cortex/querier/queryrange/split_by_interval_test.go
++++ b/internal/cortex/querier/queryrange/split_by_interval_test.go
+@@ -404,4 +404,17 @@ func Test_evaluateAtModifier(t *testing.T) {
+ 			}
+ 		})
+ 	}
++
++	t.Run("experimental functions with configured parser", func(t *testing.T) {
++		in := `double_exponential_smoothing(up[1h] @ start(), 0.5, 0.5)`
++		_, err := EvaluateAtModifierFunction(in, start, end)
++		require.Error(t, err)
++
++		p := extpromql.NewParser(true, false)
++		out, err := EvaluateAtModifierFunctionWithParser(p, in, start, end)
++		require.NoError(t, err)
++		expectedExpr, err := extpromql.ParseExprWithParser(p, `double_exponential_smoothing(up[1h] @ 1546300.800, 0.5, 0.5)`)
++		require.NoError(t, err)
++		require.Equal(t, expectedExpr.String(), out)
++	})
+ }
+diff --git a/internal/cortex/querier/series/series_set.go b/internal/cortex/querier/series/series_set.go
+index a870b86..8686388 100644
+--- a/internal/cortex/querier/series/series_set.go
++++ b/internal/cortex/querier/series/series_set.go
+@@ -137,6 +137,10 @@ func (c *concreteSeriesIterator) AtT() int64 {
+ 	return t
+ }
+ 
++func (c *concreteSeriesIterator) AtST() int64 {
++	return 0
++}
++
+ func (c *concreteSeriesIterator) Next() chunkenc.ValueType {
+ 	c.cur++
+ 
+@@ -185,6 +189,10 @@ func (errIterator) AtT() int64 {
+ 	return 0
+ }
+ 
++func (errIterator) AtST() int64 {
++	return 0
++}
++
+ func (e errIterator) Err() error {
+ 	return e.err
+ }
+@@ -264,6 +272,10 @@ func (d DeletedSeriesIterator) AtT() int64 {
+ 	return t
+ }
+ 
++func (d DeletedSeriesIterator) AtST() int64 {
++	return d.itr.AtST()
++}
++
+ func (d DeletedSeriesIterator) Next() chunkenc.ValueType {
+ 	for valueType := d.itr.Next(); valueType != chunkenc.ValNone; valueType = d.itr.Next() {
+ 		ts, _ := d.itr.At()
+diff --git a/internal/cortex/querier/series/series_set_test.go b/internal/cortex/querier/series/series_set_test.go
+index c097aa0..b9af8bc 100644
+--- a/internal/cortex/querier/series/series_set_test.go
++++ b/internal/cortex/querier/series/series_set_test.go
+@@ -115,6 +115,20 @@ func TestDeletedSeriesIterator(t *testing.T) {
+ 	}
+ }
+ 
++func TestDeletedSeriesIteratorPreservesStartTimestamps(t *testing.T) {
++	it := NewDeletedSeriesIterator(
++		chunkenc.MockSeriesIterator([]int64{10, 20, 30}, []int64{100, 200, 300}, []float64{1, 2, 3}),
++		[]model.Interval{{Start: 200, End: 200}},
++	)
++
++	require.Equal(t, chunkenc.ValFloat, it.Next())
++	require.Equal(t, int64(10), it.AtST())
++	require.Equal(t, chunkenc.ValFloat, it.Next())
++	require.Equal(t, int64(30), it.AtST())
++	require.Equal(t, chunkenc.ValNone, it.Next())
++	require.NoError(t, it.Err())
++}
++
+ func TestDeletedIterator_WithSeek(t *testing.T) {
+ 	cs := ConcreteSeries{labels: labels.FromStrings("foo", "bar")}
+ 	// Insert random stuff from (0, 1000).
+diff --git a/internal/cortex/util/metrics_helper.go b/internal/cortex/util/metrics_helper.go
+index 27d1320..af9ada3 100644
+--- a/internal/cortex/util/metrics_helper.go
++++ b/internal/cortex/util/metrics_helper.go
+@@ -14,7 +14,6 @@ import (
+ 	"github.com/prometheus/client_golang/prometheus"
+ 	dto "github.com/prometheus/client_model/go"
+ 	"github.com/prometheus/prometheus/model/labels"
+-	tsdb_errors "github.com/prometheus/prometheus/tsdb/errors"
+ 
+ 	util_log "github.com/thanos-io/thanos/internal/cortex/util/log"
+ )
+@@ -756,7 +755,7 @@ func GetLabels(c prometheus.Collector, filter map[string]string) ([]labels.Label
+ 		c.Collect(ch)
+ 	}()
+ 
+-	errs := tsdb_errors.NewMulti()
++	var errs []error
+ 	var result []labels.Labels
+ 	dtoMetric := &dto.Metric{}
+ 	lbls := labels.NewBuilder(labels.EmptyLabels())
+@@ -765,7 +764,7 @@ nextMetric:
+ 	for m := range ch {
+ 		err := m.Write(dtoMetric)
+ 		if err != nil {
+-			errs.Add(err)
++			errs = append(errs, err)
+ 			// We cannot return here, to avoid blocking goroutine calling c.Collect()
+ 			continue
+ 		}
+@@ -785,7 +784,7 @@ nextMetric:
+ 		result = append(result, lbls.Labels())
+ 	}
+ 
+-	return result, errs.Err()
++	return result, errors.Join(errs...)
+ }
+ 
+ // DeleteMatchingLabels removes metric with labels matching the filter.
+diff --git a/pkg/alert/alert.go b/pkg/alert/alert.go
+index ee5389b..c946121 100644
+--- a/pkg/alert/alert.go
++++ b/pkg/alert/alert.go
+@@ -159,8 +159,8 @@ func (q *Queue) Push(alerts []*notifier.Alert) {
+ 		q.toAddLset.Range(func(l labels.Label) {
+ 			b.Set(l.Name, l.Value)
+ 		})
+-		if lset, keep := relabel.Process(b.Labels(), q.alertRelabelConfigs...); keep {
+-			a.Labels = lset
++		if keep := relabel.ProcessBuilder(b, q.alertRelabelConfigs...); keep {
++			a.Labels = b.Labels()
+ 			relabeledAlerts = append(relabeledAlerts, a)
+ 		}
+ 	}
+diff --git a/pkg/api/query/engine.go b/pkg/api/query/engine.go
+index 2f778c4..f2a9538 100644
+--- a/pkg/api/query/engine.go
++++ b/pkg/api/query/engine.go
+@@ -27,12 +27,14 @@ import (
+ 	"github.com/go-kit/log"
+ 	"github.com/prometheus/client_golang/prometheus"
+ 	"github.com/prometheus/prometheus/promql"
++	"github.com/prometheus/prometheus/promql/parser"
+ 	"github.com/prometheus/prometheus/storage"
+ 
+ 	"github.com/thanos-io/promql-engine/api"
+ 	"github.com/thanos-io/promql-engine/engine"
+ 	"github.com/thanos-io/promql-engine/logicalplan"
+ 	"github.com/thanos-io/thanos/pkg/extprom"
++	"github.com/thanos-io/thanos/pkg/extpromql"
+ 	"github.com/thanos-io/thanos/pkg/logutil"
+ )
+ 
+@@ -76,6 +78,7 @@ type queryCreator interface {
+ type QueryFactory struct {
+ 	mode            PromqlQueryMode
+ 	disableFallback bool
++	parser          parser.Parser
+ 
+ 	prometheus        *promql.Engine
+ 	thanosLocal       *engine.Engine
+@@ -92,24 +95,48 @@ func NewQueryFactory(
+ 	activeQueryTracker *promql.ActiveQueryTracker,
+ 	mode PromqlQueryMode,
+ 	disableFallback bool,
++	enableExperimentalFunctions bool,
+ ) *QueryFactory {
++	// Keep XFunctions out of Prometheus's engine parser because Prometheus's evaluator
++	// looks up parsed functions directly in FunctionCalls without a nil check.
++	promParser := extpromql.NewParser(enableExperimentalFunctions, false)
++	tenancyParser := extpromql.NewParser(enableExperimentalFunctions, enableXFunctions)
++
++	makePromOpts := func(registry prometheus.Registerer) promql.EngineOpts {
++		opts := promql.EngineOpts{
++			Logger: logutil.GoKitLogToSlog(logger),
++			Reg:    registry,
++			// TODO(bwplotka): Expose this as a flag: https://github.com/thanos-io/thanos/issues/703.
++			MaxSamples:    math.MaxInt32,
++			Timeout:       queryTimeout,
++			LookbackDelta: lookbackDelta,
++			NoStepSubqueryIntervalFn: func(int64) int64 {
++				return evaluationInterval.Milliseconds()
++			},
++			EnableNegativeOffset: true,
++			EnableAtModifier:     true,
++			Parser:               promParser,
++		}
++		if activeQueryTracker != nil {
++			opts.ActiveQueryTracker = activeQueryTracker
++		}
++		return opts
++	}
++
+ 	makeOpts := func(registry prometheus.Registerer) engine.Opts {
+ 		opts := engine.Opts{
+-			EngineOpts: promql.EngineOpts{
+-				Logger: logutil.GoKitLogToSlog(logger),
+-				Reg:    registry,
+-				// TODO(bwplotka): Expose this as a flag: https://github.com/thanos-io/thanos/issues/703.
+-				MaxSamples:    math.MaxInt32,
+-				Timeout:       queryTimeout,
+-				LookbackDelta: lookbackDelta,
+-				NoStepSubqueryIntervalFn: func(int64) int64 {
+-					return evaluationInterval.Milliseconds()
+-				},
+-				EnableNegativeOffset: true,
+-				EnableAtModifier:     true,
++			Logger: logutil.GoKitLogToSlog(logger),
++			Reg:    registry,
++			// TODO(bwplotka): Expose this as a flag: https://github.com/thanos-io/thanos/issues/703.
++			MaxSamples:    math.MaxInt32,
++			Timeout:       queryTimeout,
++			LookbackDelta: lookbackDelta,
++			NoStepSubqueryIntervalFn: func(int64) int64 {
++				return evaluationInterval.Milliseconds()
+ 			},
+-			EnableXFunctions: enableXFunctions,
+-			EnableAnalysis:   true,
++			EnableExperimentalFunctions: enableExperimentalFunctions,
++			EnableXFunctions:            enableXFunctions,
++			EnableAnalysis:              true,
+ 		}
+ 		if activeQueryTracker != nil {
+ 			opts.ActiveQueryTracker = activeQueryTracker
+@@ -117,10 +144,10 @@ func NewQueryFactory(
+ 		return opts
+ 	}
+ 
+-	promEngine := promql.NewEngine(makeOpts(extprom.WrapRegistererWith(
++	promEngine := promql.NewEngine(makePromOpts(extprom.WrapRegistererWith(
+ 		map[string]string{
+ 			"mode":   string(PromqlQueryModeLocal),
+-			"engine": string(PromqlEnginePrometheus)}, reg)).EngineOpts)
++			"engine": string(PromqlEnginePrometheus)}, reg)))
+ 
+ 	thanosLocal := engine.New(makeOpts(extprom.WrapRegistererWith(
+ 		map[string]string{
+@@ -133,6 +160,7 @@ func NewQueryFactory(
+ 
+ 	return &QueryFactory{
+ 		mode:              mode,
++		parser:            tenancyParser,
+ 		prometheus:        promEngine,
+ 		thanosLocal:       thanosLocal,
+ 		thanosDistributed: thanosDistributed,
+diff --git a/pkg/api/query/v1.go b/pkg/api/query/v1.go
+index cdc5c73..2725d29 100644
+--- a/pkg/api/query/v1.go
++++ b/pkg/api/query/v1.go
+@@ -97,6 +97,7 @@ type QueryAPI struct {
+ 	queryableCreate       query.QueryableCreator
+ 	remoteEndpointsCreate query.RemoteEndpointsCreator
+ 	queryCreate           queryCreator
++	promQLParser          parser.Parser
+ 	defaultEngine         PromqlEngineType
+ 	lookbackDeltaCreate   func(int64) time.Duration
+ 	ruleGroups            rules.UnaryClient
+@@ -173,10 +174,15 @@ func NewQueryAPI(
+ 	if statsAggregatorFactory == nil {
+ 		statsAggregatorFactory = &store.NoopSeriesStatsAggregatorFactory{}
+ 	}
++	var promQLParser parser.Parser
++	if queryCreate != nil {
++		promQLParser = queryCreate.parser
++	}
+ 	return &QueryAPI{
+ 		baseAPI:                                api.NewBaseAPI(logger, disableCORS, flagsMap),
+ 		logger:                                 logger,
+ 		queryCreate:                            queryCreate,
++		promQLParser:                           promQLParser,
+ 		defaultEngine:                          defaultEngine,
+ 		lookbackDeltaCreate:                    lookbackDeltaCreate,
+ 		queryableCreate:                        queryableCreate,
+@@ -553,7 +559,7 @@ func (qapi *QueryAPI) queryExplain(r *http.Request) (any, []error, *api.ApiError
+ 	if lookbackDeltaFromReq > 0 {
+ 		lookbackDelta = lookbackDeltaFromReq
+ 	}
+-	queryStr, _, ctx, err := tenancy.RewritePromQL(ctx, r, qapi.tenantHeader, qapi.defaultTenant, qapi.tenantCertField, qapi.enforceTenancy, qapi.tenantLabel, queryParam)
++	queryStr, _, ctx, err := tenancy.RewritePromQL(ctx, r, qapi.tenantHeader, qapi.defaultTenant, qapi.tenantCertField, qapi.enforceTenancy, qapi.tenantLabel, queryParam, qapi.promQLParser)
+ 	if err != nil {
+ 		return nil, nil, &api.ApiError{Typ: api.ErrorBadData, Err: err}, func() {}
+ 	}
+@@ -659,7 +665,7 @@ func (qapi *QueryAPI) query(r *http.Request) (any, []error, *api.ApiError, func(
+ 	if lookbackDeltaFromReq > 0 {
+ 		lookbackDelta = lookbackDeltaFromReq
+ 	}
+-	queryStr, tenant, ctx, err := tenancy.RewritePromQL(ctx, r, qapi.tenantHeader, qapi.defaultTenant, qapi.tenantCertField, qapi.enforceTenancy, qapi.tenantLabel, queryParam)
++	queryStr, tenant, ctx, err := tenancy.RewritePromQL(ctx, r, qapi.tenantHeader, qapi.defaultTenant, qapi.tenantCertField, qapi.enforceTenancy, qapi.tenantLabel, queryParam, qapi.promQLParser)
+ 	if err != nil {
+ 		return nil, nil, &api.ApiError{Typ: api.ErrorBadData, Err: err}, func() {}
+ 	}
+@@ -847,7 +853,7 @@ func (qapi *QueryAPI) queryRangeExplain(r *http.Request) (any, []error, *api.Api
+ 	if lookbackDeltaFromReq > 0 {
+ 		lookbackDelta = lookbackDeltaFromReq
+ 	}
+-	queryStr, _, ctx, err := tenancy.RewritePromQL(ctx, r, qapi.tenantHeader, qapi.defaultTenant, qapi.tenantCertField, qapi.enforceTenancy, qapi.tenantLabel, queryParam)
++	queryStr, _, ctx, err := tenancy.RewritePromQL(ctx, r, qapi.tenantHeader, qapi.defaultTenant, qapi.tenantCertField, qapi.enforceTenancy, qapi.tenantLabel, queryParam, qapi.promQLParser)
+ 	if err != nil {
+ 		return nil, nil, &api.ApiError{Typ: api.ErrorBadData, Err: err}, func() {}
+ 	}
+@@ -979,7 +985,7 @@ func (qapi *QueryAPI) queryRange(r *http.Request) (any, []error, *api.ApiError,
+ 	if lookbackDeltaFromReq > 0 {
+ 		lookbackDelta = lookbackDeltaFromReq
+ 	}
+-	queryStr, tenant, ctx, err := tenancy.RewritePromQL(ctx, r, qapi.tenantHeader, qapi.defaultTenant, qapi.tenantCertField, qapi.enforceTenancy, qapi.tenantLabel, queryParam)
++	queryStr, tenant, ctx, err := tenancy.RewritePromQL(ctx, r, qapi.tenantHeader, qapi.defaultTenant, qapi.tenantCertField, qapi.enforceTenancy, qapi.tenantLabel, queryParam, qapi.promQLParser)
+ 	if err != nil {
+ 		return nil, nil, &api.ApiError{Typ: api.ErrorBadData, Err: err}, func() {}
+ 	}
+diff --git a/pkg/api/query/v1_test.go b/pkg/api/query/v1_test.go
+index 01b1129..cf8caf3 100644
+--- a/pkg/api/query/v1_test.go
++++ b/pkg/api/query/v1_test.go
+@@ -63,6 +63,7 @@ import (
+ 	"github.com/thanos-io/thanos/pkg/store/labelpb"
+ 	"github.com/thanos-io/thanos/pkg/store/storepb"
+ 	storetestutil "github.com/thanos-io/thanos/pkg/store/storepb/testutil"
++	"github.com/thanos-io/thanos/pkg/tenancy"
+ 	"github.com/thanos-io/thanos/pkg/testutil/custom"
+ 	"github.com/thanos-io/thanos/pkg/testutil/e2eutil"
+ 	"github.com/thanos-io/thanos/pkg/testutil/testpromcompatibility"
+@@ -72,6 +73,114 @@ func TestMain(m *testing.M) {
+ 	custom.TolerantVerifyLeakMain(m)
+ }
+ 
++func TestQueryFactoryExperimentalFunctions(t *testing.T) {
++	for _, tc := range []struct {
++		name               string
++		engineType         PromqlEngineType
++		mode               PromqlQueryMode
++		enableXFunctions   bool
++		enableExperimental bool
++		expr               string
++		wantErr            bool
++	}{
++		{
++			name:       "prometheus disabled",
++			engineType: PromqlEnginePrometheus,
++			mode:       PromqlQueryModeLocal,
++			expr:       "double_exponential_smoothing(up[1h], 0.5, 0.5)",
++			wantErr:    true,
++		},
++		{
++			name:               "prometheus enabled",
++			engineType:         PromqlEnginePrometheus,
++			mode:               PromqlQueryModeLocal,
++			enableExperimental: true,
++			expr:               "double_exponential_smoothing(up[1h], 0.5, 0.5)",
++		},
++		{
++			name:             "prometheus rejects xrate even when enableXFunctions is true",
++			engineType:       PromqlEnginePrometheus,
++			mode:             PromqlQueryModeLocal,
++			enableXFunctions: true,
++			expr:             "xrate(up[5m])",
++			wantErr:          true,
++		},
++		{
++			name:       "thanos local disabled",
++			engineType: PromqlEngineThanos,
++			mode:       PromqlQueryModeLocal,
++			expr:       "double_exponential_smoothing(up[1h], 0.5, 0.5)",
++			wantErr:    true,
++		},
++		{
++			name:               "thanos local enabled",
++			engineType:         PromqlEngineThanos,
++			mode:               PromqlQueryModeLocal,
++			enableExperimental: true,
++			expr:               "double_exponential_smoothing(up[1h], 0.5, 0.5)",
++		},
++		{
++			name:               "thanos distributed enabled with xfunctions",
++			engineType:         PromqlEngineThanos,
++			mode:               PromqlQueryModeDistributed,
++			enableXFunctions:   true,
++			enableExperimental: true,
++			expr:               "double_exponential_smoothing(xrate(up[5m])[1h:1m], 0.5, 0.5)",
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			factory := NewQueryFactory(
++				prometheus.NewRegistry(),
++				log.NewNopLogger(),
++				time.Minute,
++				5*time.Minute,
++				time.Minute,
++				tc.enableXFunctions,
++				nil,
++				tc.mode,
++				true,
++				tc.enableExperimental,
++			)
++			now := time.Now()
++			q, err := factory.makeInstantQuery(
++				context.Background(),
++				tc.engineType,
++				storage.QueryableFunc(func(_, _ int64) (storage.Querier, error) { return storage.NoopQuerier(), nil }),
++				emptyRemoteEndpointsCreate(nil, false),
++				planOrQuery{query: tc.expr},
++				&engine.QueryOpts{},
++				now,
++			)
++			if q != nil {
++				q.Close()
++			}
++			testutil.Equals(t, tc.wantErr, err != nil)
++
++			rq, rerr := factory.makeRangeQuery(
++				context.Background(),
++				tc.engineType,
++				storage.QueryableFunc(func(_, _ int64) (storage.Querier, error) { return storage.NoopQuerier(), nil }),
++				emptyRemoteEndpointsCreate(nil, false),
++				planOrQuery{query: tc.expr},
++				&engine.QueryOpts{},
++				now.Add(-time.Minute),
++				now,
++				time.Minute,
++			)
++			if rq != nil {
++				rq.Close()
++			}
++			testutil.Equals(t, tc.wantErr, rerr != nil)
++
++			if tc.enableXFunctions {
++				rewritten, err := tenancy.EnforceQueryTenancy("tenant_id", "t1", "xrate(up[5m])", factory.parser)
++				testutil.Ok(t, err)
++				testutil.Equals(t, `xrate(up{tenant_id="t1"}[5m])`, rewritten)
++			}
++		})
++	}
++}
++
+ type endpointTestCase struct {
+ 	endpoint baseAPI.ApiFunc
+ 	params   map[string]string
+@@ -102,6 +211,7 @@ var (
+ 		nil,
+ 		PromqlQueryModeLocal,
+ 		false,
++		false,
+ 	)
+ 
+ 	emptyRemoteEndpointsCreate = query.NewRemoteEndpointsCreator(
+@@ -2014,6 +2124,10 @@ func (s sample) T() int64 {
+ 	return s.t
+ }
+ 
++func (s sample) ST() int64 {
++	return 0
++}
++
+ func (s sample) F() float64 {
+ 	return s.f
+ }
+diff --git a/pkg/block/fetcher.go b/pkg/block/fetcher.go
+index fd7d519..18f19b3 100644
+--- a/pkg/block/fetcher.go
++++ b/pkg/block/fetcher.go
+@@ -813,7 +813,7 @@ func (f *LabelShardedMetaFilter) Filter(_ context.Context, metas map[ulid.ULID]*
+ 			b.Set(k, v)
+ 		}
+ 
+-		if processedLabels, _ := relabel.Process(b.Labels(), f.relabelConfig...); processedLabels.IsEmpty() {
++		if !relabel.ProcessBuilder(&b, f.relabelConfig...) || b.Labels().IsEmpty() {
+ 			synced.WithLabelValues(labelExcludedMeta).Inc()
+ 			delete(metas, id)
+ 		}
+diff --git a/pkg/block/fetcher_test.go b/pkg/block/fetcher_test.go
+index b3023b6..795cf92 100644
+--- a/pkg/block/fetcher_test.go
++++ b/pkg/block/fetcher_test.go
+@@ -440,6 +440,23 @@ func TestLabelShardedMetaFilter_Filter_DedupReplicaLabel(t *testing.T) {
+ 	}
+ }
+ 
++func TestLabelShardedMetaFilter_Filter_EmptyLabelsAfterRelabel(t *testing.T) {
++	relabelContentYaml := `
++    - action: labeldrop
++      regex: ".*"
++    `
++	relabelConfig, err := ParseRelabelConfig([]byte(relabelContentYaml), nil)
++	testutil.Ok(t, err)
++
++	input := map[ulid.ULID]*metadata.Meta{
++		ULID(1): {Thanos: metadata.Thanos{Labels: map[string]string{"cluster": "A"}}},
++	}
++	m := newTestFetcherMetrics()
++	testutil.Ok(t, NewLabelShardedMetaFilter(relabelConfig).Filter(t.Context(), input, m.Synced, nil))
++	testutil.Equals(t, map[ulid.ULID]*metadata.Meta{}, input)
++	testutil.Equals(t, 1.0, promtest.ToFloat64(m.Synced.WithLabelValues(labelExcludedMeta)))
++}
++
+ func TestLabelShardedMetaFilter_Filter_Hashmod(t *testing.T) {
+ 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+ 	defer cancel()
+diff --git a/pkg/block/writer.go b/pkg/block/writer.go
+index c7c9997..c303ed8 100644
+--- a/pkg/block/writer.go
++++ b/pkg/block/writer.go
+@@ -5,6 +5,7 @@ package block
+ 
+ import (
+ 	"context"
++	stderrors "errors"
+ 	"io"
+ 	"os"
+ 	"path/filepath"
+@@ -16,7 +17,6 @@ import (
+ 	"github.com/prometheus/prometheus/storage"
+ 	"github.com/prometheus/prometheus/tsdb"
+ 	"github.com/prometheus/prometheus/tsdb/chunks"
+-	tsdb_errors "github.com/prometheus/prometheus/tsdb/errors"
+ 	"github.com/prometheus/prometheus/tsdb/fileutil"
+ 	"github.com/prometheus/prometheus/tsdb/index"
+ )
+@@ -69,9 +69,9 @@ func NewDiskWriter(ctx context.Context, logger log.Logger, bDir string) (_ *Disk
+ 	}
+ 	defer func() {
+ 		if err != nil {
+-			err = tsdb_errors.NewMulti(err, tsdb_errors.CloseAll(d.closers)).Err()
++			err = stderrors.Join(err, closeAll(d.closers))
+ 			if err := os.RemoveAll(bTmp); err != nil {
+-				level.Error(logger).Log("msg", "removed tmp folder after failed compaction", "err", err.Error())
++				level.Error(logger).Log("msg", "failed to remove tmp folder after failed compaction", "err", err.Error())
+ 			}
+ 		}
+ 	}()
+@@ -103,9 +103,9 @@ func NewDiskWriter(ctx context.Context, logger log.Logger, bDir string) (_ *Disk
+ func (d *DiskWriter) Flush() (_ tsdb.BlockStats, err error) {
+ 	defer func() {
+ 		if err != nil {
+-			err = tsdb_errors.NewMulti(err, tsdb_errors.CloseAll(d.closers)).Err()
++			err = stderrors.Join(err, closeAll(d.closers))
+ 			if err := os.RemoveAll(d.bTmp); err != nil {
+-				level.Error(d.logger).Log("msg", "removed tmp folder failed after block(s) write", "err", err.Error())
++				level.Error(d.logger).Log("msg", "failed to remove tmp folder after block(s) write", "err", err.Error())
+ 			}
+ 		}
+ 	}()
+@@ -115,7 +115,7 @@ func (d *DiskWriter) Flush() (_ tsdb.BlockStats, err error) {
+ 	}
+ 	defer func() {
+ 		if df != nil {
+-			err = tsdb_errors.NewMulti(err, df.Close()).Err()
++			err = stderrors.Join(err, df.Close())
+ 		}
+ 	}()
+ 
+@@ -129,7 +129,7 @@ func (d *DiskWriter) Flush() (_ tsdb.BlockStats, err error) {
+ 	}
+ 	df = nil
+ 
+-	if err := tsdb_errors.CloseAll(d.closers); err != nil {
++	if err := closeAll(d.closers); err != nil {
+ 		d.closers = nil
+ 		return tsdb.BlockStats{}, err
+ 	}
+@@ -181,5 +181,14 @@ func (s *statsGatheringSeriesWriter) WriteChunks(chks ...chunks.Meta) error {
+ }
+ 
+ func (s statsGatheringSeriesWriter) Close() error {
+-	return tsdb_errors.NewMulti(s.iw.Close(), s.cw.Close()).Err()
++	return stderrors.Join(s.iw.Close(), s.cw.Close())
++}
++
++// closeAll closes all given closers, joining any errors.
++func closeAll(cs []io.Closer) error {
++	errs := make([]error, 0, len(cs))
++	for _, c := range cs {
++		errs = append(errs, c.Close())
++	}
++	return stderrors.Join(errs...)
+ }
+diff --git a/pkg/cache/groupcache.go b/pkg/cache/groupcache.go
+index c688288..038a5a1 100644
+--- a/pkg/cache/groupcache.go
++++ b/pkg/cache/groupcache.go
+@@ -5,11 +5,9 @@ package cache
+ 
+ import (
+ 	"context"
+-	"crypto/tls"
+ 	"encoding/json"
+ 	"fmt"
+ 	"io"
+-	"net"
+ 	"net/http"
+ 	"path/filepath"
+ 	"strconv"
+@@ -23,7 +21,6 @@ import (
+ 	"github.com/thanos-io/objstore"
+ 	"github.com/vimeo/galaxycache"
+ 	galaxyhttp "github.com/vimeo/galaxycache/http"
+-	"golang.org/x/net/http2"
+ 	"gopkg.in/yaml.v2"
+ 
+ 	"github.com/thanos-io/thanos/pkg/discovery/dns"
+@@ -114,13 +111,12 @@ func NewGroupcache(logger log.Logger, reg prometheus.Registerer, conf []byte, ba
+ // NewGroupcacheWithConfig creates a new Groupcache instance with the given config.
+ func NewGroupcacheWithConfig(logger log.Logger, reg prometheus.Registerer, conf GroupcacheConfig, basepath string, r *route.Router, bucket objstore.Bucket,
+ 	cfg *CachingBucketConfig) (*Groupcache, error) {
++	var protocols http.Protocols
++	protocols.SetUnencryptedHTTP2(true)
+ 	httpProto := galaxyhttp.NewHTTPFetchProtocol(&galaxyhttp.HTTPOptions{
+ 		BasePath: basepath,
+-		Transport: &http2.Transport{
+-			AllowHTTP: true,
+-			DialTLS: func(network, addr string, cfg *tls.Config) (net.Conn, error) {
+-				return net.Dial(network, addr)
+-			},
++		Transport: &http.Transport{
++			Protocols: &protocols,
+ 		},
+ 	})
+ 	universe := galaxycache.NewUniverse(httpProto, conf.SelfURL)
+diff --git a/pkg/cache/groupcache_test.go b/pkg/cache/groupcache_test.go
+index 87e056a..160a280 100644
+--- a/pkg/cache/groupcache_test.go
++++ b/pkg/cache/groupcache_test.go
+@@ -5,9 +5,7 @@ package cache
+ 
+ import (
+ 	"context"
+-	"crypto/tls"
+ 	"fmt"
+-	"net"
+ 	"net/http"
+ 	"os"
+ 	"strings"
+@@ -19,7 +17,6 @@ import (
+ 	"github.com/prometheus/common/route"
+ 	"github.com/thanos-io/objstore"
+ 	galaxyhttp "github.com/vimeo/galaxycache/http"
+-	"golang.org/x/net/http2"
+ 
+ 	"github.com/efficientgo/core/testutil"
+ 	"github.com/thanos-io/thanos/pkg/component"
+@@ -108,12 +105,11 @@ func TestMain(m *testing.M) {
+ // Benchmark retrieval of one key from one groupcache node.
+ func BenchmarkGroupcacheRetrieval(b *testing.B) {
+ 	b.Run("h2c", func(b *testing.B) {
++		var protocols http.Protocols
++		protocols.SetUnencryptedHTTP2(true)
+ 		fetcher := galaxyhttp.NewHTTPFetchProtocol(&galaxyhttp.HTTPOptions{
+-			Transport: &http2.Transport{
+-				AllowHTTP: true,
+-				DialTLS: func(network, addr string, cfg *tls.Config) (net.Conn, error) {
+-					return net.Dial(network, addr)
+-				},
++			Transport: &http.Transport{
++				Protocols: &protocols,
+ 			},
+ 			BasePath: basePath,
+ 		})
+diff --git a/pkg/clientconfig/http.go b/pkg/clientconfig/http.go
+index 5c3f403..7ad0b76 100644
+--- a/pkg/clientconfig/http.go
++++ b/pkg/clientconfig/http.go
+@@ -27,7 +27,6 @@ import (
+ 	"github.com/prometheus/prometheus/discovery"
+ 	"github.com/prometheus/prometheus/discovery/file"
+ 	"github.com/prometheus/prometheus/discovery/targetgroup"
+-	"golang.org/x/net/http2"
+ 	"gopkg.in/yaml.v2"
+ 
+ 	"github.com/thanos-io/thanos/pkg/discovery/cache"
+@@ -130,6 +129,9 @@ func NewHTTPClientConfigFromYAML(cfg []byte) (*HTTPClientConfig, error) {
+ // given http.HTTPClientConfig and http.HTTPClientOption.
+ func NewRoundTripperFromConfig(cfg config_util.HTTPClientConfig, transportConfig TransportConfig, name string) (http.RoundTripper, error) {
+ 	newRT := func(tlsConfig *tls.Config) (http.RoundTripper, error) {
++		var protocols http.Protocols
++		protocols.SetHTTP1(true)
++		protocols.SetHTTP2(true)
+ 		var rt http.RoundTripper = &http.Transport{
+ 			Proxy:                 http.ProxyURL(cfg.ProxyURL.URL),
+ 			MaxIdleConns:          transportConfig.MaxIdleConns,
+@@ -141,6 +143,7 @@ func NewRoundTripperFromConfig(cfg config_util.HTTPClientConfig, transportConfig
+ 			ResponseHeaderTimeout: time.Duration(transportConfig.ResponseHeaderTimeout),
+ 			ExpectContinueTimeout: time.Duration(transportConfig.ExpectContinueTimeout),
+ 			TLSHandshakeTimeout:   time.Duration(transportConfig.TLSHandshakeTimeout),
++			Protocols:             &protocols,
+ 			DialContext: conntrack.NewDialContextFunc(
+ 				conntrack.DialWithDialer(&net.Dialer{
+ 					Timeout: time.Duration(transportConfig.DialerTimeout),
+@@ -149,18 +152,6 @@ func NewRoundTripperFromConfig(cfg config_util.HTTPClientConfig, transportConfig
+ 				conntrack.DialWithName(name)),
+ 		}
+ 
+-		// HTTP/2 support is golang has many problematic cornercases where
+-		// dead connections would be kept and used in connection pools.
+-		// https://github.com/golang/go/issues/32388
+-		// https://github.com/golang/go/issues/39337
+-		// https://github.com/golang/go/issues/39750
+-		// TODO: Re-Enable HTTP/2 once upstream issue is fixed.
+-		// TODO: use ForceAttemptHTTP2 when we move to Go 1.13+.
+-		err := http2.ConfigureTransport(rt.(*http.Transport))
+-		if err != nil {
+-			return nil, err
+-		}
+-
+ 		// If an authorization_credentials is provided, create a round tripper that will set the
+ 		// Authorization header correctly on each request.
+ 		if cfg.Authorization != nil && len(cfg.Authorization.Credentials) > 0 {
+diff --git a/pkg/compact/downsample/aggr_test.go b/pkg/compact/downsample/aggr_test.go
+index cbbab28..9ee3744 100644
+--- a/pkg/compact/downsample/aggr_test.go
++++ b/pkg/compact/downsample/aggr_test.go
+@@ -31,7 +31,7 @@ func TestAggrChunk(t *testing.T) {
+ 		testutil.Ok(t, err)
+ 
+ 		for _, s := range smpls {
+-			a.Append(s.t, s.v)
++			a.Append(0, s.t, s.v)
+ 		}
+ 	}
+ 
+diff --git a/pkg/compact/downsample/downsample.go b/pkg/compact/downsample/downsample.go
+index 043a419..a309e46 100644
+--- a/pkg/compact/downsample/downsample.go
++++ b/pkg/compact/downsample/downsample.go
+@@ -49,24 +49,19 @@ const (
+ 	ResLevel2DownsampleRange = 10 * 24 * 60 * 60 * 1000 // 10 days.
+ )
+ 
++func isHistogramEncoding(c chunkenc.Encoding) bool {
++	return c == chunkenc.EncFloatHistogram ||
++		c == chunkenc.EncFloatHistogramST ||
++		c == chunkenc.EncHistogram ||
++		c == chunkenc.EncHistogramST
++}
++
+ // cutNewChunk returns true when a new chunk needs to be cut.
+ // Float histograms & regular histograms are the same
+ // from our point of view (we always write float histograms)
+ // so we only need to cut a chunk when we are going from any histogram encoding to non-histogram encoding.
+ func cutNewChunk(curEnc, prevEnc chunkenc.Encoding) bool {
+-	isHist := func(c chunkenc.Encoding) bool {
+-		return c == chunkenc.EncFloatHistogram || c == chunkenc.EncHistogram
+-	}
+-
+-	if isHist(curEnc) && !isHist(prevEnc) {
+-		return true
+-	}
+-
+-	if !isHist(curEnc) && isHist(prevEnc) {
+-		return true
+-	}
+-
+-	return false
++	return isHistogramEncoding(curEnc) != isHistogramEncoding(prevEnc)
+ }
+ 
+ // Downsample downsamples the given block. It writes a new block into dir and returns its ID.
+@@ -360,7 +355,11 @@ func (h *histogramAggregator) add(s sample) {
+ 	// If schema of the sample is greater than the
+ 	// aggregator schema, we need to reduce the resolution.
+ 	if fh.Schema > h.schema {
+-		fh = fh.CopyToSchema(h.schema)
++		var err error
++		fh, err = fh.CopyToSchema(h.schema)
++		if err != nil {
++			panic(fmt.Sprintf("unexpected error: %v", err))
++		}
+ 	}
+ 
+ 	if h.total > 0 {
+@@ -440,10 +439,10 @@ func minSchema(samples []sample) int32 {
+ func downsampleFloatBatch(batch []sample, resolution int64) chunks.Meta {
+ 	ab := newAggrChunkBuilder()
+ 	// Encode first raw value; see ApplyCounterResetsSeriesIterator.
+-	ab.apps[AggrCounter].Append(batch[0].t, batch[0].v)
++	ab.apps[AggrCounter].Append(0, batch[0].t, batch[0].v)
+ 	lastT := downsampleBatch(batch, resolution, &floatAggregator{}, ab.add)
+ 	// Encode last raw value; see ApplyCounterResetsSeriesIterator.
+-	ab.apps[AggrCounter].Append(lastT, batch[len(batch)-1].v)
++	ab.apps[AggrCounter].Append(0, lastT, batch[len(batch)-1].v)
+ 	return ab.encode()
+ }
+ 
+@@ -480,7 +479,7 @@ func (b *aggrChunkBuilder) addHistogram(t int64, a sampleAggregator) {
+ 	}
+ 	b.appendFloatHistogram(AggrCounter, t, aggr.counter)
+ 	b.appendFloatHistogram(AggrSum, t, aggr.sum)
+-	b.apps[AggrCount].Append(t, float64(aggr.count))
++	b.apps[AggrCount].Append(0, t, float64(aggr.count))
+ 
+ 	b.added++
+ }
+@@ -490,7 +489,7 @@ func (b *aggrChunkBuilder) addHistogram(t int64, a sampleAggregator) {
+ func (b *aggrChunkBuilder) appendFloatHistogram(t AggrType, ts int64, fh *histogram.FloatHistogram) {
+ 	app := b.apps[t].(*chunkenc.FloatHistogramAppender)
+ 
+-	ch, _, cApp, err := b.apps[t].AppendFloatHistogram(app, ts, fh, false)
++	ch, _, cApp, err := b.apps[t].AppendFloatHistogram(app, 0, ts, fh, false)
+ 	if err != nil {
+ 		panic("unexpected error: " + err.Error())
+ 	}
+@@ -613,11 +612,11 @@ func (b *aggrChunkBuilder) add(t int64, a sampleAggregator) {
+ 	}
+ 
+ 	aggr := mustGetFloatAggregator(a)
+-	b.apps[AggrSum].Append(t, aggr.sum)
+-	b.apps[AggrMin].Append(t, aggr.min)
+-	b.apps[AggrMax].Append(t, aggr.max)
+-	b.apps[AggrCount].Append(t, float64(aggr.count))
+-	b.apps[AggrCounter].Append(t, aggr.counter)
++	b.apps[AggrSum].Append(0, t, aggr.sum)
++	b.apps[AggrMin].Append(0, t, aggr.min)
++	b.apps[AggrMax].Append(0, t, aggr.max)
++	b.apps[AggrCount].Append(0, t, float64(aggr.count))
++	b.apps[AggrCounter].Append(0, t, aggr.counter)
+ 
+ 	b.added++
+ }
+@@ -813,7 +812,7 @@ func genericAggregate(
+ 		if t > maxt {
+ 			maxt = t
+ 		}
+-		ab.apps[at].Append(t, f(a))
++		ab.apps[at].Append(0, t, f(a))
+ 	})
+ 
+ 	return mint, maxt, nil
+@@ -857,7 +856,7 @@ func isHistogramAggrChunk(c *AggrChunk) bool {
+ 	if err != nil {
+ 		return false
+ 	}
+-	return cntr.Encoding() == chunkenc.EncHistogram || cntr.Encoding() == chunkenc.EncFloatHistogram
++	return isHistogramEncoding(cntr.Encoding())
+ }
+ 
+ // downsampleAggr downsamples a sequence of aggregation chunks to the given resolution.
+@@ -941,11 +940,11 @@ func downsampleAggrLoop(
+ 
+ func expandChunkIterator(it chunkenc.Iterator, encoding chunkenc.Encoding, samples *[]sample) error {
+ 	switch encoding {
+-	case chunkenc.EncXOR:
++	case chunkenc.EncXOR, chunkenc.EncXOR2:
+ 		return expandXorChunkIterator(it, samples)
+-	case chunkenc.EncFloatHistogram:
++	case chunkenc.EncFloatHistogram, chunkenc.EncFloatHistogramST:
+ 		return expandFloatHistogramChunkIterator(it, samples)
+-	case chunkenc.EncHistogram:
++	case chunkenc.EncHistogram, chunkenc.EncHistogramST:
+ 		return expandHistogramChunkIterator(it, samples)
+ 	default:
+ 		return errors.Errorf("unexpected chunk encoding %d %s", encoding, encoding)
+@@ -1083,7 +1082,7 @@ func downsampleFloatAggrBatch(chks []*AggrChunk, buf *[]sample, resolution int64
+ 	ab.apps[AggrCounter], _ = ab.chunks[AggrCounter].Appender()
+ 
+ 	// Retain first raw value; see ApplyCounterResetsSeriesIterator.
+-	ab.apps[AggrCounter].Append((*buf)[0].t, (*buf)[0].v)
++	ab.apps[AggrCounter].Append(0, (*buf)[0].t, (*buf)[0].v)
+ 
+ 	lastT := downsampleBatch(*buf, resolution, &floatAggregator{}, func(t int64, a sampleAggregator) {
+ 		if t < mint {
+@@ -1092,11 +1091,11 @@ func downsampleFloatAggrBatch(chks []*AggrChunk, buf *[]sample, resolution int64
+ 		if t > maxt {
+ 			maxt = t
+ 		}
+-		ab.apps[AggrCounter].Append(t, mustGetFloatAggregator(a).counter)
++		ab.apps[AggrCounter].Append(0, t, mustGetFloatAggregator(a).counter)
+ 	})
+ 
+ 	// Retain last raw value; see ApplyCounterResetsSeriesIterator.
+-	ab.apps[AggrCounter].Append(lastT, it.lastV)
++	ab.apps[AggrCounter].Append(0, lastT, it.lastV)
+ 
+ 	ab.mint = mint
+ 	ab.maxt = maxt
+@@ -1208,6 +1207,10 @@ func (it *ApplyCounterResetsSeriesIterator) AtT() int64 {
+ 	return it.lastT
+ }
+ 
++func (it *ApplyCounterResetsSeriesIterator) AtST() int64 {
++	return 0
++}
++
+ func (it *ApplyCounterResetsSeriesIterator) Seek(x int64) chunkenc.ValueType {
+ 	// Don't use underlying Seek, but iterate over next to not miss counter resets.
+ 	for {
+@@ -1306,6 +1309,10 @@ func (it *AverageChunkIterator) AtT() int64 {
+ 	return it.t
+ }
+ 
++func (it *AverageChunkIterator) AtST() int64 {
++	return 0
++}
++
+ func (it *AverageChunkIterator) Err() error {
+ 	if it.cntIt.Err() != nil {
+ 		return it.cntIt.Err()
+diff --git a/pkg/compact/downsample/downsample_test.go b/pkg/compact/downsample/downsample_test.go
+index 638f508..0c6d922 100644
+--- a/pkg/compact/downsample/downsample_test.go
++++ b/pkg/compact/downsample/downsample_test.go
+@@ -1195,20 +1195,81 @@ func TestDownsampleCounterBoundaryReset(t *testing.T) {
+ }
+ 
+ func TestExpandChunkIterator(t *testing.T) {
+-	// Validate that expanding the chunk iterator filters out-of-order samples
+-	// and staleness markers.
+-	// Same timestamps are okay since we use them for counter markers.
+-	var res []sample
+-	testutil.Ok(t,
+-		expandChunkIterator(
+-			newSampleIterator([]sample{
+-				{t: 100, v: 1}, {t: 200, v: 2}, {t: 200, v: 3}, {t: 201, v: 4}, {t: 200, v: 5},
+-				{t: 300, v: 6}, {t: 400, v: math.Float64frombits(value.StaleNaN)}, {t: 500, v: 5},
+-			}), chunkenc.EncXOR, &res,
+-		),
+-	)
++	// Validate that expanding XOR and XOR2 chunk iterators filters out-of-order samples
++	// and staleness markers. Same timestamps are okay since we use them for counter markers.
++	for _, encoding := range []chunkenc.Encoding{chunkenc.EncXOR, chunkenc.EncXOR2} {
++		t.Run(encoding.String(), func(t *testing.T) {
++			var res []sample
++			testutil.Ok(t,
++				expandChunkIterator(
++					newSampleIterator([]sample{
++						{t: 100, v: 1}, {t: 200, v: 2}, {t: 200, v: 3}, {t: 201, v: 4}, {t: 200, v: 5},
++						{t: 300, v: 6}, {t: 400, v: math.Float64frombits(value.StaleNaN)}, {t: 500, v: 5},
++					}), encoding, &res,
++				),
++			)
++
++			testutil.Equals(t, []sample{{t: 100, v: 1}, {t: 200, v: 2}, {t: 200, v: 3}, {t: 201, v: 4}, {t: 300, v: 6}, {t: 500, v: 5}}, res)
++		})
++	}
++
++	t.Run("real XOR2 chunk", func(t *testing.T) {
++		chk := chunkenc.NewXOR2Chunk()
++		app, err := chk.Appender()
++		testutil.Ok(t, err)
++		app.Append(50, 100, 1)
++		app.Append(50, 200, 2)
++
++		var res []sample
++		testutil.Ok(t, expandChunkIterator(chk.Iterator(nil), chk.Encoding(), &res))
++		testutil.Equals(t, []sample{{t: 100, v: 1}, {t: 200, v: 2}}, res)
++	})
++
++	t.Run("real HistogramST chunk", func(t *testing.T) {
++		chk := chunkenc.NewHistogramSTChunk()
++		app, err := chk.Appender()
++		testutil.Ok(t, err)
++		h := &histogram.Histogram{
++			Schema:        0,
++			Count:         5,
++			Sum:           10,
++			ZeroCount:     2,
++			ZeroThreshold: 0.001,
++		}
++		_, _, _, err = app.AppendHistogram(nil, 50, 100, h, false)
++		testutil.Ok(t, err)
++
++		var res []sample
++		testutil.Ok(t, expandChunkIterator(chk.Iterator(nil), chk.Encoding(), &res))
++		testutil.Equals(t, 1, len(res))
++		testutil.Equals(t, int64(100), res[0].t)
++		testutil.Equals(t, 10.0, res[0].fh.Sum)
++		testutil.Assert(t, !cutNewChunk(chunkenc.EncHistogramST, chunkenc.EncHistogram))
++		testutil.Assert(t, cutNewChunk(chunkenc.EncHistogramST, chunkenc.EncXOR2))
++	})
++
++	t.Run("real FloatHistogramST chunk", func(t *testing.T) {
++		chk := chunkenc.NewFloatHistogramSTChunk()
++		app, err := chk.Appender()
++		testutil.Ok(t, err)
++		fh := &histogram.FloatHistogram{
++			Schema:        0,
++			Count:         5,
++			Sum:           10,
++			ZeroCount:     2,
++			ZeroThreshold: 0.001,
++		}
++		_, _, _, err = app.AppendFloatHistogram(nil, 50, 100, fh, false)
++		testutil.Ok(t, err)
+ 
+-	testutil.Equals(t, []sample{{t: 100, v: 1}, {t: 200, v: 2}, {t: 200, v: 3}, {t: 201, v: 4}, {t: 300, v: 6}, {t: 500, v: 5}}, res)
++		var res []sample
++		testutil.Ok(t, expandChunkIterator(chk.Iterator(nil), chk.Encoding(), &res))
++		testutil.Equals(t, 1, len(res))
++		testutil.Equals(t, int64(100), res[0].t)
++		testutil.Equals(t, 10.0, res[0].fh.Sum)
++		testutil.Assert(t, !cutNewChunk(chunkenc.EncFloatHistogramST, chunkenc.EncFloatHistogram))
++		testutil.Assert(t, cutNewChunk(chunkenc.EncFloatHistogramST, chunkenc.EncXOR))
++	})
+ }
+ 
+ var (
+@@ -1622,7 +1683,7 @@ func TestDownsampleAggrAndNonEmptyXORChunks(t *testing.T) {
+ 	app, err := raw.Appender()
+ 	testutil.Ok(t, err)
+ 
+-	app.Append(1587690005794, 42.5)
++	app.Append(0, 1587690005794, 42.5)
+ 
+ 	ser.chunks = append(ser.chunks, encodeTestAggrSeries(aggr), chunks.Meta{
+ 		MinTime: math.MaxInt64,
+@@ -1717,14 +1778,14 @@ func chunksToSeriesIteratable(t *testing.T, inRaw [][]sample, inAggr []map[AggrT
+ 
+ 			for _, s := range samples {
+ 				if s.fh != nil {
+-					c, _, _, err := app.AppendFloatHistogram(app.(*chunkenc.FloatHistogramAppender), s.t, s.fh, false)
++					c, _, _, err := app.AppendFloatHistogram(app.(*chunkenc.FloatHistogramAppender), 0, s.t, s.fh, false)
+ 					require.NoError(t, err)
+ 					if c != nil {
+ 						chk = c
+ 					}
+ 					continue
+ 				}
+-				app.Append(s.t, s.v)
++				app.Append(0, s.t, s.v)
+ 			}
+ 			ser.chunks = append(ser.chunks, chunks.Meta{
+ 				MinTime: samples[0].t,
+@@ -1768,10 +1829,10 @@ func encodeTestAggrSeries(v map[AggrType][]sample) chunks.Meta {
+ 					b.maxt = s.t
+ 				}
+ 				if at == AggrCount {
+-					b.apps[at].Append(s.t, s.v)
++					b.apps[at].Append(0, s.t, s.v)
+ 				} else {
+ 					app := b.apps[at].(*chunkenc.FloatHistogramAppender)
+-					_, _, _, err := app.AppendFloatHistogram(app, s.t, s.fh, false)
++					_, _, _, err := app.AppendFloatHistogram(app, 0, s.t, s.fh, false)
+ 					if err != nil {
+ 						panic(err)
+ 					}
+@@ -1790,7 +1851,7 @@ func encodeTestAggrSeries(v map[AggrType][]sample) chunks.Meta {
+ 				if s.t > b.maxt {
+ 					b.maxt = s.t
+ 				}
+-				b.apps[at].Append(s.t, s.v)
++				b.apps[at].Append(0, s.t, s.v)
+ 			}
+ 		}
+ 		return b.encode()
+@@ -2100,6 +2161,10 @@ func (s testSample) T() int64 {
+ 	return s.t
+ }
+ 
++func (s testSample) ST() int64 {
++	return 0
++}
++
+ func (s testSample) F() float64 {
+ 	return s.f
+ }
+@@ -2162,6 +2227,10 @@ func (it *sampleIterator) AtT() int64 {
+ 	return it.l[it.i].t
+ }
+ 
++func (it *sampleIterator) AtST() int64 {
++	return 0
++}
++
+ // memBlock is an in-memory block that implements a subset of the tsdb.BlockReader interface
+ // to allow tsdb.StreamedBlockWriter to persist the data as a block.
+ type memBlock struct {
+@@ -2716,7 +2785,7 @@ func chunksFromHistogramSamples(t *testing.T, samples []sample) []chunks.Meta {
+ 			chk, app = newHistogramChunk(t)
+ 			mint = s.t
+ 		}
+-		_, _, _, err := app.AppendFloatHistogram(app.(*chunkenc.FloatHistogramAppender), s.t, s.fh, false)
++		_, _, _, err := app.AppendFloatHistogram(app.(*chunkenc.FloatHistogramAppender), 0, s.t, s.fh, false)
+ 		if err != nil {
+ 			panic(err)
+ 		}
+diff --git a/pkg/compactv2/chunk_series_set.go b/pkg/compactv2/chunk_series_set.go
+index 1f70427..39bea93 100644
+--- a/pkg/compactv2/chunk_series_set.go
++++ b/pkg/compactv2/chunk_series_set.go
+@@ -98,6 +98,7 @@ func (e errChunkIterator) AtFloatHistogram(*histogram.FloatHistogram) (int64, *h
+ 	panic("not implemented")
+ }
+ func (e errChunkIterator) AtT() int64               { return 0 }
++func (e errChunkIterator) AtST() int64              { return 0 }
+ func (e errChunkIterator) Next() chunkenc.ValueType { return chunkenc.ValNone }
+ func (e errChunkIterator) Err() error               { return e.err }
+ 
+diff --git a/pkg/compactv2/compactor.go b/pkg/compactv2/compactor.go
+index c79601d..fb368d0 100644
+--- a/pkg/compactv2/compactor.go
++++ b/pkg/compactv2/compactor.go
+@@ -5,6 +5,7 @@ package compactv2
+ 
+ import (
+ 	"context"
++	stderrors "errors"
+ 	"fmt"
+ 	"io"
+ 	"strings"
+@@ -15,7 +16,6 @@ import (
+ 	"github.com/prometheus/prometheus/storage"
+ 	"github.com/prometheus/prometheus/tsdb"
+ 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+-	tsdb_errors "github.com/prometheus/prometheus/tsdb/errors"
+ 	"github.com/prometheus/prometheus/tsdb/index"
+ 
+ 	"github.com/thanos-io/thanos/pkg/block"
+@@ -84,11 +84,13 @@ func (w *Compactor) WriteSeries(ctx context.Context, readers []block.Reader, sWr
+ 		closers  []io.Closer
+ 	)
+ 	defer func() {
+-		errs := tsdb_errors.NewMulti(err)
+-		if cerr := tsdb_errors.CloseAll(closers); cerr != nil {
+-			errs.Add(errors.Wrap(cerr, "close"))
++		var closeErrs []error
++		for _, c := range closers {
++			closeErrs = append(closeErrs, c.Close())
++		}
++		if cerr := stderrors.Join(closeErrs...); cerr != nil {
++			err = stderrors.Join(err, errors.Wrap(cerr, "close"))
+ 		}
+-		err = errs.Err()
+ 	}()
+ 
+ 	for _, b := range readers {
+diff --git a/pkg/compactv2/compactor_test.go b/pkg/compactv2/compactor_test.go
+index 3d5ef57..881a6d3 100644
+--- a/pkg/compactv2/compactor_test.go
++++ b/pkg/compactv2/compactor_test.go
+@@ -754,7 +754,7 @@ func createBlockSeries(bDir string, inputSeries []seriesSamples) (err error) {
+ 				return err
+ 			}
+ 			for _, sa := range chk {
+-				a.Append(sa.t, sa.v)
++				a.Append(0, sa.t, sa.v)
+ 			}
+ 			chks = append(chks, chunks.Meta{Chunk: x, MinTime: chk[0].t, MaxTime: chk[len(chk)-1].t})
+ 		}
+diff --git a/pkg/compactv2/modifiers.go b/pkg/compactv2/modifiers.go
+index 67537a0..a61cd11 100644
+--- a/pkg/compactv2/modifiers.go
++++ b/pkg/compactv2/modifiers.go
+@@ -290,6 +290,10 @@ func (p *delSeriesIterator) AtT() int64 {
+ 	return t
+ }
+ 
++func (p *delSeriesIterator) AtST() int64 {
++	return p.curr.AtST()
++}
++
+ func (p *delSeriesIterator) Err() error {
+ 	if err := p.delGenericSeriesIterator.Err(); err != nil {
+ 		return err
+@@ -337,11 +341,11 @@ func (p *delChunkSeriesIterator) Next() bool {
+ 
+ 	t, v := p.currDelIter.At()
+ 	p.curr.MinTime = t
+-	app.Append(t, v)
++	app.Append(0, t, v)
+ 
+ 	for p.currDelIter.Next() != chunkenc.ValNone {
+ 		t, v = p.currDelIter.At()
+-		app.Append(t, v)
++		app.Append(0, t, v)
+ 	}
+ 	if err := p.currDelIter.Err(); err != nil {
+ 		p.err = errors.Wrap(err, "iterate chunk while re-encoding")
+@@ -373,9 +377,11 @@ func (d *RelabelModifier) Modify(_ index.StringIter, set storage.ChunkSeriesSet,
+ 		lbls := s.Labels()
+ 		chksIter := s.Iterator(nil)
+ 
+-		// The labels have to be copied because `relabel.Process` is now overwriting the original
+-		// labels to same memory. This happens since Prometheus v2.39.0.
+-		if processedLabels, _ := relabel.Process(lbls.Copy(), d.relabels...); processedLabels.IsEmpty() {
++		// Use a labels.Builder for relabel.ProcessBuilder.
++		lb := labels.NewBuilder(lbls.Copy())
++		keep := relabel.ProcessBuilder(lb, d.relabels...)
++		processedLabels := lb.Labels()
++		if !keep || processedLabels.IsEmpty() {
+ 			// Special case: Delete whole series if no labels are present.
+ 			var (
+ 				minT int64 = math.MaxInt64
+diff --git a/pkg/dedup/chunk_iter.go b/pkg/dedup/chunk_iter.go
+index 111dedd..9c61afc 100644
+--- a/pkg/dedup/chunk_iter.go
++++ b/pkg/dedup/chunk_iter.go
+@@ -172,11 +172,11 @@ func newOverlappingMerger() *overlappingMerger {
+ 
+ func (o *overlappingMerger) addChunk(chk chunks.Meta) {
+ 	switch chk.Chunk.Encoding() {
+-	case chunkenc.EncXOR:
++	case chunkenc.EncXOR, chunkenc.EncXOR2:
+ 		o.xorIterators = append(o.xorIterators, chk.Chunk.Iterator(nil))
+-	case chunkenc.EncFloatHistogram:
++	case chunkenc.EncFloatHistogram, chunkenc.EncFloatHistogramST:
+ 		o.floatHistIterators = append(o.floatHistIterators, chk.Chunk.Iterator(nil))
+-	case chunkenc.EncHistogram:
++	case chunkenc.EncHistogram, chunkenc.EncHistogramST:
+ 		o.histIterators = append(o.histIterators, chk.Chunk.Iterator(nil))
+ 	case downsample.ChunkEncAggr:
+ 		aggrChk := chk.Chunk.(*downsample.AggrChunk)
+@@ -203,7 +203,7 @@ func (o *overlappingMerger) empty() bool {
+ func (o *overlappingMerger) iterator(baseChk chunks.Meta) chunks.Iterator {
+ 	var it chunkenc.Iterator
+ 	switch baseChk.Chunk.Encoding() {
+-	case chunkenc.EncXOR:
++	case chunkenc.EncXOR, chunkenc.EncXOR2:
+ 		// If XOR encoding, we need to deduplicate the samples and re-encode them to chunks.
+ 		return storage.NewSeriesToChunkEncoder(&storage.SeriesEntry{
+ 			SampleIteratorFn: func(_ chunkenc.Iterator) chunkenc.Iterator {
+@@ -214,7 +214,7 @@ func (o *overlappingMerger) iterator(baseChk chunks.Meta) chunks.Iterator {
+ 				return it
+ 			}}).Iterator(nil)
+ 
+-	case chunkenc.EncHistogram:
++	case chunkenc.EncHistogram, chunkenc.EncHistogramST:
+ 		return storage.NewSeriesToChunkEncoder(&storage.SeriesEntry{
+ 			SampleIteratorFn: func(_ chunkenc.Iterator) chunkenc.Iterator {
+ 				it = baseChk.Chunk.Iterator(nil)
+@@ -225,7 +225,7 @@ func (o *overlappingMerger) iterator(baseChk chunks.Meta) chunks.Iterator {
+ 			},
+ 		}).Iterator(nil)
+ 
+-	case chunkenc.EncFloatHistogram:
++	case chunkenc.EncFloatHistogram, chunkenc.EncFloatHistogramST:
+ 		return storage.NewSeriesToChunkEncoder(&storage.SeriesEntry{
+ 			SampleIteratorFn: func(_ chunkenc.Iterator) chunkenc.Iterator {
+ 				it = baseChk.Chunk.Iterator(nil)
+@@ -345,7 +345,7 @@ func (a *aggrChunkIterator) toChunk(at downsample.AggrType, minTime, maxTime int
+ 	)
+ 	for it.Next() != chunkenc.ValNone {
+ 		lastT, lastV = it.At()
+-		appender.Append(lastT, lastV)
++		appender.Append(0, lastT, lastV)
+ 	}
+ 	if err := it.Err(); err != nil {
+ 		return nil, err
+@@ -358,7 +358,7 @@ func (a *aggrChunkIterator) toChunk(at downsample.AggrType, minTime, maxTime int
+ 
+ 	// Encode last sample for AggrCounter.
+ 	if at == downsample.AggrCounter {
+-		appender.Append(lastT, lastV)
++		appender.Append(0, lastT, lastV)
+ 	}
+ 
+ 	return &chunks.Meta{
+diff --git a/pkg/dedup/chunk_iter_test.go b/pkg/dedup/chunk_iter_test.go
+index 24c9e19..68609d7 100644
+--- a/pkg/dedup/chunk_iter_test.go
++++ b/pkg/dedup/chunk_iter_test.go
+@@ -145,6 +145,68 @@ func TestDedupChunkSeriesMerger(t *testing.T) {
+ 	}
+ }
+ 
++func TestDedupChunkSeriesMergerPreservesXOR2StartTimestamps(t *testing.T) {
++	lset := labels.FromStrings("bar", "baz")
++	for _, tc := range []struct {
++		name              string
++		base              []chunks.Sample
++		overlap           []chunks.Sample
++		expectedEncodings []chunkenc.Encoding
++		expectedTS        []int64
++		expectedVals      []float64
++		expectedST        []int64
++	}{
++		{
++			name: "XOR2 base overlapping XOR",
++			base: []chunks.Sample{
++				startTimestampSample{sample: sample{t: 1000, f: 1}, st: 100},
++				startTimestampSample{sample: sample{t: 7000, f: 7}, st: 200},
++			},
++			overlap:           []chunks.Sample{sample{t: 2000, f: 2}, sample{t: 3000, f: 3}},
++			expectedEncodings: []chunkenc.Encoding{chunkenc.EncXOR2},
++			expectedTS:        []int64{1000, 7000},
++			expectedVals:      []float64{1, 7},
++			expectedST:        []int64{100, 200},
++		},
++		{
++			name: "XOR base overlapping XOR2 with surviving sample",
++			base: []chunks.Sample{sample{t: 1000, f: 1}, sample{t: 7000, f: 7}},
++			overlap: []chunks.Sample{
++				startTimestampSample{sample: sample{t: 2000, f: 2}, st: 100},
++				startTimestampSample{sample: sample{t: 20000, f: 20}, st: 200},
++			},
++			expectedEncodings: []chunkenc.Encoding{chunkenc.EncXOR, chunkenc.EncXOR2},
++			expectedTS:        []int64{1000, 7000, 20000},
++			expectedVals:      []float64{1, 7, 20},
++			expectedST:        []int64{0, 0, 200},
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			merged := NewChunkSeriesMerger()(
++				storage.NewListChunkSeriesFromSamples(lset, tc.base),
++				storage.NewListChunkSeriesFromSamples(lset, tc.overlap),
++			)
++			metas, err := storage.ExpandChunks(merged.Iterator(nil))
++			testutil.Ok(t, err)
++			gotEncodings := make([]chunkenc.Encoding, 0, len(metas))
++			var samples []chunks.Sample
++			for _, m := range metas {
++				gotEncodings = append(gotEncodings, m.Chunk.Encoding())
++				chunkSamples, err := storage.ExpandSamples(m.Chunk.Iterator(nil), nil)
++				testutil.Ok(t, err)
++				samples = append(samples, chunkSamples...)
++			}
++			testutil.Equals(t, tc.expectedEncodings, gotEncodings)
++			testutil.Equals(t, len(tc.expectedST), len(samples))
++			for i, s := range samples {
++				testutil.Equals(t, tc.expectedTS[i], s.T())
++				testutil.Equals(t, tc.expectedVals[i], s.F())
++				testutil.Equals(t, tc.expectedST[i], s.ST())
++			}
++		})
++	}
++}
++
+ func TestDedupChunkSeriesMergerDownsampledChunks(t *testing.T) {
+ 	m := NewChunkSeriesMerger()
+ 
+@@ -324,6 +386,7 @@ func TestDedupChunkSeriesMergerDownsampledChunks(t *testing.T) {
+ 
+ type histoSample struct {
+ 	t  int64
++	st int64
+ 	f  float64
+ 	h  *histogram.Histogram
+ 	fh *histogram.FloatHistogram
+@@ -333,6 +396,10 @@ func (h histoSample) T() int64 {
+ 	return h.t
+ }
+ 
++func (h histoSample) ST() int64 {
++	return h.st
++}
++
+ func (h histoSample) F() float64 {
+ 	return h.f
+ }
+@@ -464,6 +531,115 @@ func TestDedupChunkSeriesMerger_Histogram(t *testing.T) {
+ 	}
+ }
+ 
++func TestDedupChunkSeriesMerger_HistogramST(t *testing.T) {
++	lset := labels.FromStrings("bar", "baz")
++	intHist := histogramSample
++	floatHist := histogramSample.ToFloat(nil)
++
++	for _, tc := range []struct {
++		name              string
++		base              []chunks.Sample
++		overlap           []chunks.Sample
++		expectedEncodings []chunkenc.Encoding
++		expectedTS        []int64
++		expectedST        []int64
++	}{
++		{
++			name: "overlapping HistogramST chunks",
++			base: []chunks.Sample{
++				histoSample{t: 0, st: 100, h: intHist},
++				histoSample{t: 30000, st: 100, h: intHist},
++			},
++			overlap: []chunks.Sample{
++				histoSample{t: 30000, st: 100, h: intHist},
++				histoSample{t: 100000, st: 200, h: intHist},
++			},
++			expectedEncodings: []chunkenc.Encoding{chunkenc.EncHistogramST},
++			expectedTS:        []int64{0, 30000, 100000},
++			expectedST:        []int64{100, 100, 200},
++		},
++		{
++			name: "HistogramST base overlapping non-ST Histogram",
++			base: []chunks.Sample{
++				histoSample{t: 0, st: 100, h: intHist},
++				histoSample{t: 30000, st: 100, h: intHist},
++			},
++			overlap: []chunks.Sample{
++				histoSample{t: 30000, h: intHist},
++				histoSample{t: 100000, h: intHist},
++			},
++			expectedEncodings: []chunkenc.Encoding{chunkenc.EncHistogramST, chunkenc.EncHistogram},
++			expectedTS:        []int64{0, 30000, 100000},
++			expectedST:        []int64{100, 100, 0},
++		},
++		{
++			name: "overlapping FloatHistogramST chunks",
++			base: []chunks.Sample{
++				histoSample{t: 0, st: 100, fh: floatHist},
++				histoSample{t: 30000, st: 100, fh: floatHist},
++			},
++			overlap: []chunks.Sample{
++				histoSample{t: 30000, st: 100, fh: floatHist},
++				histoSample{t: 100000, st: 200, fh: floatHist},
++			},
++			expectedEncodings: []chunkenc.Encoding{chunkenc.EncFloatHistogramST},
++			expectedTS:        []int64{0, 30000, 100000},
++			expectedST:        []int64{100, 100, 200},
++		},
++		{
++			name: "FloatHistogramST base overlapping non-ST FloatHistogram",
++			base: []chunks.Sample{
++				histoSample{t: 0, st: 100, fh: floatHist},
++				histoSample{t: 30000, st: 100, fh: floatHist},
++			},
++			overlap: []chunks.Sample{
++				histoSample{t: 30000, fh: floatHist},
++				histoSample{t: 100000, fh: floatHist},
++			},
++			expectedEncodings: []chunkenc.Encoding{chunkenc.EncFloatHistogramST, chunkenc.EncFloatHistogram},
++			expectedTS:        []int64{0, 30000, 100000},
++			expectedST:        []int64{100, 100, 0},
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++			merged := NewChunkSeriesMerger()(
++				storage.NewListChunkSeriesFromSamples(lset, tc.base),
++				storage.NewListChunkSeriesFromSamples(lset, tc.overlap),
++			)
++			metas, err := storage.ExpandChunks(merged.Iterator(nil))
++			testutil.Ok(t, err)
++			gotEncodings := make([]chunkenc.Encoding, 0, len(metas))
++			var samples []chunks.Sample
++			for _, m := range metas {
++				gotEncodings = append(gotEncodings, m.Chunk.Encoding())
++				chunkSamples, err := storage.ExpandSamples(m.Chunk.Iterator(nil), nil)
++				testutil.Ok(t, err)
++				samples = append(samples, chunkSamples...)
++			}
++			testutil.Equals(t, tc.expectedEncodings, gotEncodings)
++			testutil.Equals(t, len(tc.expectedTS), len(samples))
++			for i, s := range samples {
++				testutil.Equals(t, tc.expectedTS[i], s.T())
++				testutil.Equals(t, tc.expectedST[i], s.ST())
++			}
++		})
++	}
++}
++
++type startTimestampSample struct {
++	sample
++	st int64
++}
++
++func (s startTimestampSample) ST() int64 {
++	return s.st
++}
++
++func (s startTimestampSample) Copy() chunks.Sample {
++	return s
++}
++
+ func createSamplesWithStep(start, numOfSamples, step int) []chunks.Sample {
+ 	res := make([]chunks.Sample, numOfSamples)
+ 	cur := start
+diff --git a/pkg/dedup/iter.go b/pkg/dedup/iter.go
+index a8eddfd..a2d970b 100644
+--- a/pkg/dedup/iter.go
++++ b/pkg/dedup/iter.go
+@@ -439,6 +439,10 @@ func (it *dedupSeriesIterator) AtT() int64 {
+ 	return t
+ }
+ 
++func (it *dedupSeriesIterator) AtST() int64 {
++	return it.lastIter.AtST()
++}
++
+ func (it *dedupSeriesIterator) Err() error {
+ 	if it.a.Err() != nil {
+ 		return it.a.Err()
+@@ -483,6 +487,10 @@ func (it *boundedSeriesIterator) AtT() int64 {
+ 	return it.it.AtT()
+ }
+ 
++func (it *boundedSeriesIterator) AtST() int64 {
++	return it.it.AtST()
++}
++
+ func (it *boundedSeriesIterator) Next() chunkenc.ValueType {
+ 	valueType := it.it.Next()
+ 	if valueType == chunkenc.ValNone {
+diff --git a/pkg/dedup/iter_test.go b/pkg/dedup/iter_test.go
+index b7f33de..4208c3c 100644
+--- a/pkg/dedup/iter_test.go
++++ b/pkg/dedup/iter_test.go
+@@ -35,6 +35,10 @@ func (s sample) T() int64 {
+ 	return s.t
+ }
+ 
++func (s sample) ST() int64 {
++	return 0
++}
++
+ func (s sample) F() float64 {
+ 	return s.f
+ }
+@@ -123,6 +127,10 @@ func (s *mockedSeriesIterator) AtT() int64 {
+ 	return s.samples[s.cur].t
+ }
+ 
++func (s *mockedSeriesIterator) AtST() int64 {
++	return 0
++}
++
+ func (s *mockedSeriesIterator) Next() chunkenc.ValueType {
+ 	s.cur++
+ 	if s.cur < len(s.samples) {
+diff --git a/pkg/exemplars/proxy.go b/pkg/exemplars/proxy.go
+index 3b94a40..c727ebc 100644
+--- a/pkg/exemplars/proxy.go
++++ b/pkg/exemplars/proxy.go
+@@ -31,6 +31,17 @@ type Proxy struct {
+ 	logger         log.Logger
+ 	exemplars      func() []*exemplarspb.ExemplarStore
+ 	selectorLabels labels.Labels
++	parser         parser.Parser
++}
++
++// ProxyOption configures optional Proxy behavior.
++type ProxyOption func(*Proxy)
++
++// WithParser configures the PromQL parser used by Proxy.
++func WithParser(p parser.Parser) ProxyOption {
++	return func(proxy *Proxy) {
++		proxy.parser = p
++	}
+ }
+ 
+ // RegisterExemplarsServer register exemplars server.
+@@ -41,12 +52,16 @@ func RegisterExemplarsServer(exemplarsSrv exemplarspb.ExemplarsServer) func(*grp
+ }
+ 
+ // NewProxy return new exemplars.Proxy.
+-func NewProxy(logger log.Logger, exemplars func() []*exemplarspb.ExemplarStore, selectorLabels labels.Labels) *Proxy {
+-	return &Proxy{
++func NewProxy(logger log.Logger, exemplars func() []*exemplarspb.ExemplarStore, selectorLabels labels.Labels, opts ...ProxyOption) *Proxy {
++	p := &Proxy{
+ 		logger:         logger,
+ 		exemplars:      exemplars,
+ 		selectorLabels: selectorLabels,
+ 	}
++	for _, opt := range opts {
++		opt(p)
++	}
++	return p
+ }
+ 
+ type exemplarsStream struct {
+@@ -60,7 +75,7 @@ func (s *Proxy) Exemplars(req *exemplarspb.ExemplarsRequest, srv exemplarspb.Exe
+ 	span, ctx := tracing.StartSpan(srv.Context(), "proxy_exemplars")
+ 	defer span.Finish()
+ 
+-	expr, err := extpromql.ParseExpr(req.Query)
++	expr, err := extpromql.ParseExprWithParser(s.parser, req.Query)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/pkg/exemplars/proxy_test.go b/pkg/exemplars/proxy_test.go
+index 4e0e363..9e0a363 100644
+--- a/pkg/exemplars/proxy_test.go
++++ b/pkg/exemplars/proxy_test.go
+@@ -554,3 +554,23 @@ func TestProxyDataRace(t *testing.T) {
+ 	}
+ 	_ = p.Exemplars(req, s)
+ }
++
++func TestProxy_ExperimentalFunctions(t *testing.T) {
++	logger := log.NewNopLogger()
++	query := `double_exponential_smoothing(up{cluster="A"}[1h], 0.5, 0.5)`
++	req := &exemplarspb.ExemplarsRequest{
++		Query:                   query,
++		PartialResponseStrategy: storepb.PartialResponseStrategy_WARN,
++	}
++
++	defaultProxy := NewProxy(logger, func() []*exemplarspb.ExemplarStore { return nil }, labels.EmptyLabels())
++	testutil.NotOk(t, defaultProxy.Exemplars(req, &exemplarsServer{ctx: t.Context()}))
++
++	expProxy := NewProxy(
++		logger,
++		func() []*exemplarspb.ExemplarStore { return nil },
++		labels.EmptyLabels(),
++		WithParser(extpromql.NewParser(true, false)),
++	)
++	testutil.Ok(t, expProxy.Exemplars(req, &exemplarsServer{ctx: t.Context()}))
++}
+diff --git a/pkg/extpromql/parser.go b/pkg/extpromql/parser.go
+index 4f3fd95..a790bb9 100644
+--- a/pkg/extpromql/parser.go
++++ b/pkg/extpromql/parser.go
+@@ -15,14 +15,37 @@ import (
+ 	"github.com/thanos-io/promql-engine/execution/parse"
+ )
+ 
++// defaultParser is concurrency-safe because parser.NewParser clones opts.Functions
++// once and uses per-call pooled parser state.
++var defaultParser = NewParser(false, true)
++
++// NewParser returns a PromQL parser configured with optional experimental and extended functions.
++// When enableXFunctions is true, parser.Functions is cloned so package-level state is never mutated.
++func NewParser(enableExperimental, enableXFunctions bool) parser.Parser {
++	opts := parser.Options{
++		EnableExperimentalFunctions: enableExperimental,
++	}
++	if enableXFunctions {
++		allFuncs := make(map[string]*parser.Function, len(parse.XFunctions)+len(parser.Functions))
++		maps.Copy(allFuncs, parser.Functions)
++		maps.Copy(allFuncs, parse.XFunctions)
++		opts.Functions = allFuncs
++	}
++	return parser.NewParser(opts)
++}
++
+ // ParseExpr parses the input PromQL expression and returns the parsed representation.
+ func ParseExpr(input string) (parser.Expr, error) {
+-	allFuncs := make(map[string]*parser.Function, len(parse.XFunctions)+len(parser.Functions))
+-	maps.Copy(allFuncs, parser.Functions)
+-	maps.Copy(allFuncs, parse.XFunctions)
+-	p := parser.NewParser(input, parser.WithFunctions(allFuncs))
+-	defer p.Close()
+-	return p.ParseExpr()
++	return defaultParser.ParseExpr(input)
++}
++
++// ParseExprWithParser parses the input PromQL expression with the provided parser.
++// If p is nil, it falls back to ParseExpr.
++func ParseExprWithParser(p parser.Parser, input string) (parser.Expr, error) {
++	if p == nil {
++		return defaultParser.ParseExpr(input)
++	}
++	return p.ParseExpr(input)
+ }
+ 
+ // ParseMetricSelector parses the provided textual metric selector into a list of
+diff --git a/pkg/extpromql/parser_test.go b/pkg/extpromql/parser_test.go
+index 72ef7b2..889c957 100644
+--- a/pkg/extpromql/parser_test.go
++++ b/pkg/extpromql/parser_test.go
+@@ -48,7 +48,7 @@ func TestParseMetricSelector(t *testing.T) {
+ 	for _, tc := range testCases {
+ 		t.Run(tc.name, func(t *testing.T) {
+ 			//lint:ignore faillint Testing against prometheus parser.
+-			want, err := parser.ParseMetricSelector(tc.input)
++			want, err := parser.NewParser(parser.Options{}).ParseMetricSelector(tc.input)
+ 			if err != nil {
+ 				t.Fatalf("Prometheus ParseMetricSelector failed: %v", err)
+ 			}
+@@ -63,6 +63,58 @@ func TestParseMetricSelector(t *testing.T) {
+ 	}
+ }
+ 
++func TestNewParserAndNilFallback(t *testing.T) {
++	for _, tc := range []struct {
++		name               string
++		enableExperimental bool
++		enableXFunctions   bool
++		expr               string
++		wantErr            bool
++	}{
++		{
++			name:    "experimental disabled",
++			expr:    "double_exponential_smoothing(up[1h], 0.5, 0.5)",
++			wantErr: true,
++		},
++		{
++			name:               "experimental enabled",
++			enableExperimental: true,
++			expr:               "double_exponential_smoothing(up[1h], 0.5, 0.5)",
++		},
++		{
++			name:    "xfunctions disabled",
++			expr:    "xrate(http_requests_total[5m])",
++			wantErr: true,
++		},
++		{
++			name:             "xfunctions enabled",
++			enableXFunctions: true,
++			expr:             "xrate(http_requests_total[5m])",
++		},
++		{
++			name:               "both enabled",
++			enableExperimental: true,
++			enableXFunctions:   true,
++			expr:               "double_exponential_smoothing(xrate(http_requests_total[5m])[1h:1m], 0.5, 0.5)",
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			p := extpromql.NewParser(tc.enableExperimental, tc.enableXFunctions)
++			_, err := extpromql.ParseExprWithParser(p, tc.expr)
++			testutil.Equals(t, tc.wantErr, err != nil)
++		})
++	}
++
++	t.Run("nil parser falls back to ParseExpr with xfunctions", func(t *testing.T) {
++		_, err := extpromql.ParseExprWithParser(nil, "xrate(http_requests_total[5m])")
++		testutil.Ok(t, err)
++	})
++
++	// Ensure NewParser never mutates Prometheus's global parser.Functions map.
++	_, exists := parser.Functions["xrate"]
++	testutil.Assert(t, !exists, "global parser.Functions should not be mutated with xrate")
++}
++
+ func stringFmt(got []*labels.Matcher) string {
+ 	return fmt.Sprintf("%v", got)
+ }
+diff --git a/pkg/query/iter.go b/pkg/query/iter.go
+index e5276ec..3736ba0 100644
+--- a/pkg/query/iter.go
++++ b/pkg/query/iter.go
+@@ -210,6 +210,7 @@ func (errSeriesIterator) AtFloatHistogram(*histogram.FloatHistogram) (int64, *hi
+ 	return 0, nil
+ }
+ func (errSeriesIterator) AtT() int64    { return 0 }
++func (errSeriesIterator) AtST() int64   { return 0 }
+ func (it errSeriesIterator) Err() error { return it.err }
+ 
+ // chunkSeriesIterator implements a series iterator on top
+@@ -261,6 +262,10 @@ func (it *chunkSeriesIterator) AtT() int64 {
+ 	return it.cur.AtT()
+ }
+ 
++func (it *chunkSeriesIterator) AtST() int64 {
++	return it.cur.AtST()
++}
++
+ func (it *chunkSeriesIterator) Next() chunkenc.ValueType {
+ 	lastT := it.AtT()
+ 
+diff --git a/pkg/query/querier_test.go b/pkg/query/querier_test.go
+index db9b32a..42a5b42 100644
+--- a/pkg/query/querier_test.go
++++ b/pkg/query/querier_test.go
+@@ -128,7 +128,7 @@ func TestQuerier_DownsampledData(t *testing.T) {
+ 	qry, err := engine.NewRangeQuery(
+ 		context.Background(),
+ 		q,
+-		promql.NewPrometheusQueryOpts(false, 0),
++		promql.NewPrometheusQueryOpts(false, 0, nil),
+ 		"sum(a) by (zzz)",
+ 		st,
+ 		ed,
+@@ -411,7 +411,7 @@ func TestQuerier_Select_AfterPromQL(t *testing.T) {
+ 						t.Cleanup(func() {
+ 							testutil.Ok(t, mq.Close())
+ 						})
+-						q, err := e.NewRangeQuery(context.Background(), mq, promql.NewPrometheusQueryOpts(false, 0), tcase.equivalentQuery, timestamp.Time(tcase.hints.Start), timestamp.Time(tcase.hints.End), resolution)
++						q, err := e.NewRangeQuery(context.Background(), mq, promql.NewPrometheusQueryOpts(false, 0, nil), tcase.equivalentQuery, timestamp.Time(tcase.hints.Start), timestamp.Time(tcase.hints.End), resolution)
+ 						testutil.Ok(t, err)
+ 						t.Cleanup(q.Close)
+ 						res := q.Exec(context.Background())
+@@ -819,7 +819,7 @@ func TestQuerier_Select(t *testing.T) {
+ 					// Integration test: Make sure the PromQL would select exactly the same.
+ 					t.Run("through PromQL with 100s step", func(t *testing.T) {
+ 						catcher := &querierResponseCatcher{t: t, Querier: q}
+-						q, err := e.NewRangeQuery(context.Background(), &mockedQueryable{querier: catcher}, promql.NewPrometheusQueryOpts(false, 0), tcase.equivalentQuery, timestamp.Time(tcase.mint), timestamp.Time(tcase.maxt), 100*time.Second)
++						q, err := e.NewRangeQuery(context.Background(), &mockedQueryable{querier: catcher}, promql.NewPrometheusQueryOpts(false, 0, nil), tcase.equivalentQuery, timestamp.Time(tcase.mint), timestamp.Time(tcase.maxt), 100*time.Second)
+ 						testutil.Ok(t, err)
+ 						t.Cleanup(q.Close)
+ 
+@@ -1048,6 +1048,10 @@ func (s *mockedSeriesIterator) AtT() int64 {
+ 	return s.samples[s.cur].t
+ }
+ 
++func (s *mockedSeriesIterator) AtST() int64 {
++	return 0
++}
++
+ func (s *mockedSeriesIterator) Next() chunkenc.ValueType {
+ 	s.cur++
+ 	if s.cur < len(s.samples) {
+@@ -1092,7 +1096,7 @@ func TestQuerierWithDedupUnderstoodByPromQL_Rate(t *testing.T) {
+ 			MaxSamples: math.MaxInt64,
+ 		})
+ 		t.Run("Rate=5mStep=100s", func(t *testing.T) {
+-			q, err := e.NewRangeQuery(context.Background(), &mockedQueryable{querier: q}, promql.NewPrometheusQueryOpts(false, 0), `rate(gitlab_transaction_cache_read_hit_count_total[5m])`, timestamp.Time(realSeriesWithStaleMarkerMint).Add(5*time.Minute), timestamp.Time(realSeriesWithStaleMarkerMaxt), 100*time.Second)
++			q, err := e.NewRangeQuery(context.Background(), &mockedQueryable{querier: q}, promql.NewPrometheusQueryOpts(false, 0, nil), `rate(gitlab_transaction_cache_read_hit_count_total[5m])`, timestamp.Time(realSeriesWithStaleMarkerMint).Add(5*time.Minute), timestamp.Time(realSeriesWithStaleMarkerMaxt), 100*time.Second)
+ 			testutil.Ok(t, err)
+ 
+ 			r := q.Exec(context.Background())
+@@ -1121,7 +1125,7 @@ func TestQuerierWithDedupUnderstoodByPromQL_Rate(t *testing.T) {
+ 			}, vec)
+ 		})
+ 		t.Run("Rate=30mStep=500s", func(t *testing.T) {
+-			q, err := e.NewRangeQuery(context.Background(), &mockedQueryable{querier: q}, promql.NewPrometheusQueryOpts(false, 0), `rate(gitlab_transaction_cache_read_hit_count_total[30m])`, timestamp.Time(realSeriesWithStaleMarkerMint).Add(30*time.Minute), timestamp.Time(realSeriesWithStaleMarkerMaxt), 500*time.Second)
++			q, err := e.NewRangeQuery(context.Background(), &mockedQueryable{querier: q}, promql.NewPrometheusQueryOpts(false, 0, nil), `rate(gitlab_transaction_cache_read_hit_count_total[30m])`, timestamp.Time(realSeriesWithStaleMarkerMint).Add(30*time.Minute), timestamp.Time(realSeriesWithStaleMarkerMaxt), 500*time.Second)
+ 			testutil.Ok(t, err)
+ 
+ 			r := q.Exec(context.Background())
+@@ -1162,7 +1166,7 @@ func TestQuerierWithDedupUnderstoodByPromQL_Rate(t *testing.T) {
+ 			MaxSamples: math.MaxInt64,
+ 		})
+ 		t.Run("Rate=5mStep=100s", func(t *testing.T) {
+-			q, err := e.NewRangeQuery(context.Background(), &mockedQueryable{querier: q}, promql.NewPrometheusQueryOpts(false, 0), `rate(gitlab_transaction_cache_read_hit_count_total[5m])`, timestamp.Time(realSeriesWithStaleMarkerMint).Add(5*time.Minute), timestamp.Time(realSeriesWithStaleMarkerMaxt), 100*time.Second)
++			q, err := e.NewRangeQuery(context.Background(), &mockedQueryable{querier: q}, promql.NewPrometheusQueryOpts(false, 0, nil), `rate(gitlab_transaction_cache_read_hit_count_total[5m])`, timestamp.Time(realSeriesWithStaleMarkerMint).Add(5*time.Minute), timestamp.Time(realSeriesWithStaleMarkerMaxt), 100*time.Second)
+ 			testutil.Ok(t, err)
+ 
+ 			r := q.Exec(context.Background())
+@@ -1186,7 +1190,7 @@ func TestQuerierWithDedupUnderstoodByPromQL_Rate(t *testing.T) {
+ 			}, vec)
+ 		})
+ 		t.Run("Rate=30mStep=500s", func(t *testing.T) {
+-			q, err := e.NewRangeQuery(context.Background(), &mockedQueryable{querier: q}, promql.NewPrometheusQueryOpts(false, 0), `rate(gitlab_transaction_cache_read_hit_count_total[30m])`, timestamp.Time(realSeriesWithStaleMarkerMint).Add(30*time.Minute), timestamp.Time(realSeriesWithStaleMarkerMaxt), 500*time.Second)
++			q, err := e.NewRangeQuery(context.Background(), &mockedQueryable{querier: q}, promql.NewPrometheusQueryOpts(false, 0, nil), `rate(gitlab_transaction_cache_read_hit_count_total[30m])`, timestamp.Time(realSeriesWithStaleMarkerMint).Add(30*time.Minute), timestamp.Time(realSeriesWithStaleMarkerMaxt), 500*time.Second)
+ 			testutil.Ok(t, err)
+ 
+ 			r := q.Exec(context.Background())
+@@ -1261,7 +1265,7 @@ func storeSeriesResponse(t testing.TB, lset labels.Labels, smplChunks ...[]sampl
+ 		testutil.Ok(t, err)
+ 
+ 		for _, smpl := range smpls {
+-			a.Append(smpl.t, smpl.v)
++			a.Append(0, smpl.t, smpl.v)
+ 		}
+ 
+ 		ch := storepb.AggrChunk{
+diff --git a/pkg/query/query_test.go b/pkg/query/query_test.go
+index 53b3a44..d200c93 100644
+--- a/pkg/query/query_test.go
++++ b/pkg/query/query_test.go
+@@ -14,7 +14,6 @@ import (
+ 	"github.com/efficientgo/core/testutil"
+ 	"github.com/go-kit/log"
+ 	"github.com/prometheus/prometheus/model/labels"
+-	"github.com/prometheus/prometheus/promql/parser"
+ 	"github.com/prometheus/prometheus/storage"
+ 	"go.uber.org/atomic"
+ 
+@@ -68,9 +67,6 @@ func TestQuerier_Proxy(t *testing.T) {
+ 	cache, err := storecache.NewMatchersCache()
+ 	testutil.Ok(t, err)
+ 
+-	// to enable double_exponential_smoothing, refer to https://github.com/prometheus/prometheus/pull/14930
+-	parser.EnableExperimentalFunctions = true
+-
+ 	logger := log.NewLogfmtLogger(os.Stderr)
+ 	t.Run("proxy", func(t *testing.T) {
+ 		var sc safeClients
+diff --git a/pkg/query/remote_engine.go b/pkg/query/remote_engine.go
+index 1c75d7c..9889412 100644
+--- a/pkg/query/remote_engine.go
++++ b/pkg/query/remote_engine.go
+@@ -105,7 +105,12 @@ func NewRemoteEndpoints(logger log.Logger, getClients func() []Client, opts Opts
+ 	}
+ }
+ 
+-func (r remoteEndpoints) Engines() []api.RemoteEngine {
++func (r remoteEndpoints) Engines(mint, maxt int64) []api.RemoteEngine {
++	// TODO(Aleksandr Krivoshchekov):
++	//     Use mint and maxt to prune TSDBInfos.
++	//     It's safe to ignore these params for now, and return all available
++	//     engines.
++
+ 	clients := r.getClients()
+ 	engines := make([]api.RemoteEngine, len(clients))
+ 	for i := range clients {
+diff --git a/pkg/query/test_test.go b/pkg/query/test_test.go
+index e37ee29..4024d94 100644
+--- a/pkg/query/test_test.go
++++ b/pkg/query/test_test.go
+@@ -125,6 +125,7 @@ func (t *test) reset() {
+ 		MaxSamples:               10000,
+ 		Timeout:                  100 * time.Second,
+ 		NoStepSubqueryIntervalFn: func(int64) int64 { return durationMilliseconds(1 * time.Minute) },
++		Parser:                   parser.NewParser(parser.Options{EnableExperimentalFunctions: true}),
+ 	}
+ 	t.rootEngine = promql.NewEngine(opts)
+ 
+@@ -301,7 +302,7 @@ func ParseLoad(lines []string, i int) (int, *loadCmd, error) {
+ 			i--
+ 			break
+ 		}
+-		metric, vals, err := parser.ParseSeriesDesc(defLine)
++		metric, vals, err := parser.NewParser(parser.Options{EnableExperimentalFunctions: true}).ParseSeriesDesc(defLine)
+ 		if err != nil {
+ 			if perr, ok := err.(*parser.ParseErr); ok {
+ 				perr.LineOffset = i
+@@ -324,7 +325,7 @@ func ParseEval(lines []string, i int) (int, *evalCmd, error) {
+ 		at   = parts[2]
+ 		expr = parts[3]
+ 	)
+-	_, err := extpromql.ParseExpr(expr)
++	_, err := extpromql.ParseExprWithParser(parser.NewParser(parser.Options{EnableExperimentalFunctions: true}), expr)
+ 	if err != nil {
+ 		if perr, ok := err.(*parser.ParseErr); ok {
+ 			perr.LineOffset = i
+@@ -361,7 +362,7 @@ func ParseEval(lines []string, i int) (int, *evalCmd, error) {
+ 			cmd.expect(0, parser.SequenceValue{Value: f})
+ 			break
+ 		}
+-		metric, vals, err := parser.ParseSeriesDesc(defLine)
++		metric, vals, err := parser.NewParser(parser.Options{EnableExperimentalFunctions: true}).ParseSeriesDesc(defLine)
+ 		if err != nil {
+ 			if perr, ok := err.(*parser.ParseErr); ok {
+ 				perr.LineOffset = i
+@@ -561,7 +562,7 @@ func (ev *evalCmd) compareResult(result parser.Value) error {
+ }
+ 
+ func (ev *evalCmd) Eval(ctx context.Context, queryEngine *promql.Engine, queryable storage.Queryable) error {
+-	q, err := queryEngine.NewInstantQuery(ctx, queryable, promql.NewPrometheusQueryOpts(false, 0), ev.expr, ev.start)
++	q, err := queryEngine.NewInstantQuery(ctx, queryable, promql.NewPrometheusQueryOpts(false, 0, nil), ev.expr, ev.start)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -585,7 +586,7 @@ func (ev *evalCmd) Eval(ctx context.Context, queryEngine *promql.Engine, queryab
+ 
+ 	// Check query returns same result in range mode,
+ 	// by checking against the middle step.
+-	q, err = queryEngine.NewRangeQuery(ctx, queryable, promql.NewPrometheusQueryOpts(false, 0), ev.expr, ev.start.Add(-time.Minute), ev.start.Add(time.Minute), time.Minute)
++	q, err = queryEngine.NewRangeQuery(ctx, queryable, promql.NewPrometheusQueryOpts(false, 0, nil), ev.expr, ev.start.Add(-time.Minute), ev.start.Add(time.Minute), time.Minute)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/pkg/queryfrontend/queryinstant_codec.go b/pkg/queryfrontend/queryinstant_codec.go
+index c3ea7ee..1135bae 100644
+--- a/pkg/queryfrontend/queryinstant_codec.go
++++ b/pkg/queryfrontend/queryinstant_codec.go
+@@ -31,12 +31,14 @@ import (
+ // queryInstantCodec is used to encode/decode Thanos instant query requests and responses.
+ type queryInstantCodec struct {
+ 	partialResponse bool
++	parser          parser.Parser
+ }
+ 
+ // NewThanosQueryInstantCodec initializes a queryInstantCodec.
+-func NewThanosQueryInstantCodec(partialResponse bool) *queryInstantCodec {
++func NewThanosQueryInstantCodec(partialResponse bool, p parser.Parser) *queryInstantCodec {
+ 	return &queryInstantCodec{
+ 		partialResponse: partialResponse,
++		parser:          p,
+ 	}
+ }
+ 
+@@ -81,7 +83,7 @@ func (c queryInstantCodec) MergeResponse(req queryrange.Request, responses ...qu
+ 			},
+ 		}
+ 	default:
+-		v, err := vectorMerge(req, promResponses)
++		v, err := vectorMerge(c.parser, req, promResponses)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -289,10 +291,10 @@ func (c queryInstantCodec) DecodeResponse(ctx context.Context, r *http.Response,
+ 	return &resp, nil
+ }
+ 
+-func vectorMerge(req queryrange.Request, resps []*queryrange.PrometheusInstantQueryResponse) (*queryrange.Vector, error) {
++func vectorMerge(p parser.Parser, req queryrange.Request, resps []*queryrange.PrometheusInstantQueryResponse) (*queryrange.Vector, error) {
+ 	output := map[string]*queryrange.Sample{}
+ 	metrics := []string{} // Used to preserve the order for topk and bottomk.
+-	sortPlan, err := sortPlanForQuery(req.GetQuery())
++	sortPlan, err := sortPlanForQueryWithParser(p, req.GetQuery())
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -376,7 +378,11 @@ const (
+ )
+ 
+ func sortPlanForQuery(q string) (sortPlan, error) {
+-	expr, err := extpromql.ParseExpr(q)
++	return sortPlanForQueryWithParser(nil, q)
++}
++
++func sortPlanForQueryWithParser(p parser.Parser, q string) (sortPlan, error) {
++	expr, err := extpromql.ParseExprWithParser(p, q)
+ 	if err != nil {
+ 		return 0, err
+ 	}
+diff --git a/pkg/queryfrontend/queryinstant_codec_test.go b/pkg/queryfrontend/queryinstant_codec_test.go
+index 50d18bd..a6cb6bb 100644
+--- a/pkg/queryfrontend/queryinstant_codec_test.go
++++ b/pkg/queryfrontend/queryinstant_codec_test.go
+@@ -13,6 +13,7 @@ import (
+ 
+ 	"github.com/prometheus/common/model"
+ 	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/promql/parser"
+ 	"github.com/weaveworks/common/httpgrpc"
+ 
+ 	"github.com/efficientgo/core/testutil"
+@@ -182,7 +183,7 @@ func TestQueryInstantCodec_DecodeRequest(t *testing.T) {
+ 			r, err := http.NewRequest(http.MethodGet, tc.url, nil)
+ 			testutil.Ok(t, err)
+ 
+-			codec := NewThanosQueryInstantCodec(tc.partialResponse)
++			codec := NewThanosQueryInstantCodec(tc.partialResponse, parser.NewParser(parser.Options{}))
+ 			req, err := codec.DecodeRequest(context.Background(), r, nil)
+ 			if tc.expectedError != nil {
+ 				testutil.Equals(t, err, tc.expectedError)
+@@ -273,7 +274,7 @@ func TestQueryInstantCodec_EncodeRequest(t *testing.T) {
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
+ 			// Default partial response value doesn't matter when encoding requests.
+-			codec := NewThanosQueryInstantCodec(false)
++			codec := NewThanosQueryInstantCodec(false, parser.NewParser(parser.Options{}))
+ 			r, err := codec.EncodeRequest(context.TODO(), tc.req)
+ 			if tc.expectedError != nil {
+ 				testutil.Equals(t, err, tc.expectedError)
+@@ -286,7 +287,7 @@ func TestQueryInstantCodec_EncodeRequest(t *testing.T) {
+ }
+ 
+ func TestMergeResponse(t *testing.T) {
+-	codec := NewThanosQueryInstantCodec(false)
++	codec := NewThanosQueryInstantCodec(false, parser.NewParser(parser.Options{}))
+ 	defaultReq := &queryrange.PrometheusRequest{
+ 		Query: "sum(up)",
+ 	}
+@@ -964,7 +965,7 @@ func TestMergeResponse(t *testing.T) {
+ }
+ 
+ func TestDecodeResponse(t *testing.T) {
+-	codec := NewThanosQueryInstantCodec(false)
++	codec := NewThanosQueryInstantCodec(false, parser.NewParser(parser.Options{}))
+ 	headers := []*queryrange.PrometheusResponseHeader{
+ 		{Name: "Content-Type", Values: []string{"application/json"}},
+ 	}
+diff --git a/pkg/queryfrontend/roundtrip.go b/pkg/queryfrontend/roundtrip.go
+index 94ed4f7..176d252 100644
+--- a/pkg/queryfrontend/roundtrip.go
++++ b/pkg/queryfrontend/roundtrip.go
+@@ -17,6 +17,7 @@ import (
+ 	"github.com/pkg/errors"
+ 	"github.com/prometheus/client_golang/prometheus"
+ 	"github.com/prometheus/client_golang/prometheus/promauto"
++	"github.com/prometheus/prometheus/promql/parser"
+ 
+ 	"github.com/thanos-io/thanos/internal/cortex/querier/queryrange"
+ 	"github.com/thanos-io/thanos/internal/cortex/util/validation"
+@@ -34,7 +35,7 @@ const (
+ var labelValuesPattern = regexp.MustCompile("/api/v1/label/.+/values$")
+ 
+ // NewTripperware returns a Tripperware which sends requests to different sub tripperwares based on the query type.
+-func NewTripperware(config Config, reg prometheus.Registerer, logger log.Logger) (queryrange.Tripperware, error) {
++func NewTripperware(config Config, reg prometheus.Registerer, logger log.Logger, p parser.Parser) (queryrange.Tripperware, error) {
+ 	var (
+ 		queryRangeLimits, labelsLimits queryrange.Limits
+ 		err                            error
+@@ -55,7 +56,7 @@ func NewTripperware(config Config, reg prometheus.Registerer, logger log.Logger)
+ 
+ 	queryRangeCodec := NewThanosQueryRangeCodec(config.QueryRangeConfig.PartialResponseStrategy)
+ 	labelsCodec := NewThanosLabelsCodec(config.LabelsConfig.PartialResponseStrategy, config.DefaultTimeRange)
+-	queryInstantCodec := NewThanosQueryInstantCodec(config.QueryRangeConfig.PartialResponseStrategy)
++	queryInstantCodec := NewThanosQueryInstantCodec(config.QueryRangeConfig.PartialResponseStrategy, p)
+ 
+ 	queryRangeTripperware, err := newQueryRangeTripperware(
+ 		config.QueryRangeConfig,
+@@ -63,7 +64,7 @@ func NewTripperware(config Config, reg prometheus.Registerer, logger log.Logger)
+ 		queryRangeCodec,
+ 		config.NumShards,
+ 		config.CortexHandlerConfig.QueryStatsEnabled,
+-		prometheus.WrapRegistererWith(prometheus.Labels{"tripperware": "query_range"}, reg), logger, config.ForwardHeaders)
++		prometheus.WrapRegistererWith(prometheus.Labels{"tripperware": "query_range"}, reg), logger, config.ForwardHeaders, p)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -81,6 +82,7 @@ func NewTripperware(config Config, reg prometheus.Registerer, logger log.Logger)
+ 		config.ForwardHeaders,
+ 		config.CortexHandlerConfig.QueryStatsEnabled,
+ 		config.QueryInstantConfig,
++		p,
+ 	)
+ 	return func(next http.RoundTripper) http.RoundTripper {
+ 		tripper := newRoundTripper(
+@@ -169,6 +171,7 @@ func newQueryRangeTripperware(
+ 	reg prometheus.Registerer,
+ 	logger log.Logger,
+ 	forwardHeaders []string,
++	p parser.Parser,
+ ) (queryrange.Tripperware, error) {
+ 	queryRangeMiddleware := []queryrange.Middleware{queryrange.NewLimitsMiddleware(limits)}
+ 	m := queryrange.NewInstrumentMiddlewareMetrics(reg)
+@@ -201,12 +204,12 @@ func newQueryRangeTripperware(
+ 		queryRangeMiddleware = append(
+ 			queryRangeMiddleware,
+ 			queryrange.InstrumentMiddleware("split_by_interval", m),
+-			SplitByIntervalMiddleware(queryIntervalFn, limits, codec, reg),
++			SplitByIntervalMiddleware(queryIntervalFn, limits, codec, reg, p),
+ 		)
+ 	}
+ 
+ 	if numShards > 0 {
+-		analyzer := querysharding.NewQueryAnalyzer()
++		analyzer := querysharding.NewQueryAnalyzer(p)
+ 		queryRangeMiddleware = append(
+ 			queryRangeMiddleware,
+ 			PromQLShardingMiddleware(analyzer, numShards, limits, codec, reg),
+@@ -214,9 +217,11 @@ func newQueryRangeTripperware(
+ 	}
+ 
+ 	if config.ResultsCacheConfig != nil {
++		cacheCfg := *config.ResultsCacheConfig
++		cacheCfg.Parser = p
+ 		queryCacheMiddleware, _, err := queryrange.NewResultsCacheMiddleware(
+ 			logger,
+-			*config.ResultsCacheConfig,
++			cacheCfg,
+ 			newThanosCacheKeyGenerator(),
+ 			limits,
+ 			codec,
+@@ -295,7 +300,7 @@ func newLabelsTripperware(
+ 		labelsMiddleware = append(
+ 			labelsMiddleware,
+ 			queryrange.InstrumentMiddleware("split_interval", m),
+-			SplitByIntervalMiddleware(queryIntervalFn, limits, codec, reg),
++			SplitByIntervalMiddleware(queryIntervalFn, limits, codec, reg, nil),
+ 		)
+ 	}
+ 
+@@ -345,11 +350,12 @@ func newInstantQueryTripperware(
+ 	forwardHeaders []string,
+ 	forceStats bool,
+ 	instantQueryConfig QueryInstantConfig,
++	p parser.Parser,
+ ) queryrange.Tripperware {
+ 	var instantQueryMiddlewares []queryrange.Middleware
+ 	m := queryrange.NewInstrumentMiddlewareMetrics(reg)
+ 	if numShards > 0 {
+-		analyzer := querysharding.NewQueryAnalyzer()
++		analyzer := querysharding.NewQueryAnalyzer(p)
+ 		instantQueryMiddlewares = append(
+ 			instantQueryMiddlewares,
+ 			queryrange.InstrumentMiddleware("sharding", m),
+diff --git a/pkg/queryfrontend/roundtrip_test.go b/pkg/queryfrontend/roundtrip_test.go
+index cf575a2..292ca7e 100644
+--- a/pkg/queryfrontend/roundtrip_test.go
++++ b/pkg/queryfrontend/roundtrip_test.go
+@@ -198,7 +198,7 @@ func TestRoundTripRetryMiddleware(t *testing.T) {
+ 						Limits:                 defaultLimits,
+ 						SplitQueriesByInterval: day,
+ 					},
+-				}, nil, log.NewNopLogger(),
++				}, nil, log.NewNopLogger(), parser.NewParser(parser.Options{}),
+ 			)
+ 			testutil.Ok(t, err)
+ 
+@@ -371,7 +371,7 @@ func TestRoundTripSplitIntervalMiddleware(t *testing.T) {
+ 						Limits:                 defaultLimits,
+ 						SplitQueriesByInterval: tc.splitInterval,
+ 					},
+-				}, nil, log.NewNopLogger(),
++				}, nil, log.NewNopLogger(), parser.NewParser(parser.Options{}),
+ 			)
+ 			testutil.Ok(t, err)
+ 
+@@ -470,7 +470,7 @@ func TestRoundTripQueryRangeCacheMiddleware(t *testing.T) {
+ 				ResultsCacheConfig:     cacheConf,
+ 				SplitQueriesByInterval: day,
+ 			},
+-		}, nil, log.NewNopLogger(),
++		}, nil, log.NewNopLogger(), parser.NewParser(parser.Options{}),
+ 	)
+ 	testutil.Ok(t, err)
+ 
+@@ -574,7 +574,7 @@ func testRoundTripQueryCacheWithShardingMiddleware(t *testing.T) {
+ 				SplitQueriesByInterval: day,
+ 			},
+ 			CortexHandlerConfig: &transport.HandlerConfig{},
+-		}, nil, log.NewNopLogger(),
++		}, nil, log.NewNopLogger(), parser.NewParser(parser.Options{}),
+ 	)
+ 	testutil.Ok(t, err)
+ 
+@@ -711,7 +711,7 @@ func TestRoundTripLabelsCacheMiddleware(t *testing.T) {
+ 				SplitQueriesByInterval: day,
+ 			},
+ 			CortexHandlerConfig: &transport.HandlerConfig{},
+-		}, nil, log.NewNopLogger(),
++		}, nil, log.NewNopLogger(), parser.NewParser(parser.Options{}),
+ 	)
+ 	testutil.Ok(t, err)
+ 
+@@ -825,7 +825,7 @@ func TestRoundTripSeriesCacheMiddleware(t *testing.T) {
+ 				ResultsCacheConfig:     cacheConf,
+ 				SplitQueriesByInterval: day,
+ 			},
+-		}, nil, log.NewNopLogger(),
++		}, nil, log.NewNopLogger(), parser.NewParser(parser.Options{}),
+ 	)
+ 	testutil.Ok(t, err)
+ 
+diff --git a/pkg/queryfrontend/split_by_interval.go b/pkg/queryfrontend/split_by_interval.go
+index 9251dea..a6e46ff 100644
+--- a/pkg/queryfrontend/split_by_interval.go
++++ b/pkg/queryfrontend/split_by_interval.go
+@@ -13,19 +13,21 @@ import (
+ 
+ 	"github.com/prometheus/client_golang/prometheus"
+ 	"github.com/prometheus/client_golang/prometheus/promauto"
++	"github.com/prometheus/prometheus/promql/parser"
+ 	"github.com/weaveworks/common/httpgrpc"
+ 
+ 	"github.com/thanos-io/thanos/internal/cortex/querier/queryrange"
+ )
+ 
+ // SplitByIntervalMiddleware creates a new Middleware that splits requests by a given interval.
+-func SplitByIntervalMiddleware(interval queryrange.IntervalFn, limits queryrange.Limits, merger queryrange.Merger, registerer prometheus.Registerer) queryrange.Middleware {
++func SplitByIntervalMiddleware(interval queryrange.IntervalFn, limits queryrange.Limits, merger queryrange.Merger, registerer prometheus.Registerer, p parser.Parser) queryrange.Middleware {
+ 	return queryrange.MiddlewareFunc(func(next queryrange.Handler) queryrange.Handler {
+ 		return splitByInterval{
+ 			next:     next,
+ 			limits:   limits,
+ 			merger:   merger,
+ 			interval: interval,
++			parser:   p,
+ 			splitByCounter: promauto.With(registerer).NewCounter(prometheus.CounterOpts{
+ 				Namespace: "thanos",
+ 				Name:      "frontend_split_queries_total",
+@@ -40,6 +42,7 @@ type splitByInterval struct {
+ 	limits   queryrange.Limits
+ 	merger   queryrange.Merger
+ 	interval queryrange.IntervalFn
++	parser   parser.Parser
+ 
+ 	// Metrics.
+ 	splitByCounter prometheus.Counter
+@@ -48,7 +51,7 @@ type splitByInterval struct {
+ func (s splitByInterval) Do(ctx context.Context, r queryrange.Request) (queryrange.Response, error) {
+ 	// First we're going to build new requests, one for each day, taking care
+ 	// to line up the boundaries with step.
+-	reqs, err := splitQuery(r, s.interval(r))
++	reqs, err := splitQuery(r, s.interval(r), s.parser)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -71,14 +74,14 @@ func (s splitByInterval) Do(ctx context.Context, r queryrange.Request) (queryran
+ 	return response, nil
+ }
+ 
+-func splitQuery(r queryrange.Request, interval time.Duration) ([]queryrange.Request, error) {
++func splitQuery(r queryrange.Request, interval time.Duration, p parser.Parser) ([]queryrange.Request, error) {
+ 	var reqs []queryrange.Request
+ 
+ 	switch tr := r.(type) {
+ 	case *ThanosQueryRangeRequest:
+ 		// Replace @ modifier function to their respective constant values in the query.
+ 		// This way subqueries will be evaluated at the same time as the parent query.
+-		query, err := queryrange.EvaluateAtModifierFunction(r.GetQuery(), r.GetStart(), r.GetEnd())
++		query, err := queryrange.EvaluateAtModifierFunctionWithParser(p, r.GetQuery(), r.GetStart(), r.GetEnd())
+ 		if err != nil {
+ 			return nil, err
+ 		}
+diff --git a/pkg/queryfrontend/split_by_interval_test.go b/pkg/queryfrontend/split_by_interval_test.go
+index 11469f9..3acbb6f 100644
+--- a/pkg/queryfrontend/split_by_interval_test.go
++++ b/pkg/queryfrontend/split_by_interval_test.go
+@@ -252,7 +252,7 @@ func TestSplitQuery(t *testing.T) {
+ 		},
+ 	} {
+ 		t.Run(strconv.Itoa(i), func(t *testing.T) {
+-			queries, err := splitQuery(tc.input, tc.interval)
++			queries, err := splitQuery(tc.input, tc.interval, nil)
+ 			require.NoError(t, err)
+ 			require.Equal(t, tc.expected, queries)
+ 		})
+@@ -266,7 +266,7 @@ func TestSplitQuery_PromQLErrorReturnsJson(t *testing.T) {
+ 		Step:  15 * seconds,
+ 		Query: "foo{",
+ 	}
+-	queries, err := splitQuery(input, 1*time.Hour)
++	queries, err := splitQuery(input, 1*time.Hour, nil)
+ 	require.Error(t, err)
+ 	require.Nil(t, queries)
+ 
+@@ -283,7 +283,7 @@ func TestSplitQuery_PrometheusRequest(t *testing.T) {
+ 		Step:  15 * seconds,
+ 		Query: "foo",
+ 	}
+-	queries, err := splitQuery(input, 1*time.Hour)
++	queries, err := splitQuery(input, 1*time.Hour, nil)
+ 	require.Error(t, err)
+ 	require.Nil(t, queries)
+ 
+diff --git a/pkg/querysharding/analyzer.go b/pkg/querysharding/analyzer.go
+index c7a1561..9ea58c7 100644
+--- a/pkg/querysharding/analyzer.go
++++ b/pkg/querysharding/analyzer.go
+@@ -36,7 +36,9 @@ type Analyzer interface {
+ 
+ // QueryAnalyzer is an analyzer which determines
+ // whether a PromQL Query is shardable and using which labels.
+-type QueryAnalyzer struct{}
++type QueryAnalyzer struct {
++	parser parser.Parser
++}
+ 
+ type CachedQueryAnalyzer struct {
+ 	analyzer *QueryAnalyzer
+@@ -44,12 +46,12 @@ type CachedQueryAnalyzer struct {
+ }
+ 
+ // NewQueryAnalyzer creates a new QueryAnalyzer.
+-func NewQueryAnalyzer() *CachedQueryAnalyzer {
++func NewQueryAnalyzer(p parser.Parser) *CachedQueryAnalyzer {
+ 	// Ignore the error check since it throws error
+ 	// only if size is <= 0.
+ 	cache, _ := lru.New[string, cachedValue](256)
+ 	return &CachedQueryAnalyzer{
+-		analyzer: &QueryAnalyzer{},
++		analyzer: &QueryAnalyzer{parser: p},
+ 		cache:    cache,
+ 	}
+ }
+@@ -90,7 +92,7 @@ func (a *CachedQueryAnalyzer) Analyze(query string) (QueryAnalysis, error) {
+ //
+ // The le label is excluded from sharding.
+ func (a *QueryAnalyzer) Analyze(query string) (QueryAnalysis, error) {
+-	expr, err := extpromql.ParseExpr(query)
++	expr, err := extpromql.ParseExprWithParser(a.parser, query)
+ 	if err != nil {
+ 		return nonShardableQuery(), err
+ 	}
+diff --git a/pkg/querysharding/analyzer_test.go b/pkg/querysharding/analyzer_test.go
+index 2473f5b..95c730c 100644
+--- a/pkg/querysharding/analyzer_test.go
++++ b/pkg/querysharding/analyzer_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"testing"
+ 
+ 	"github.com/prometheus/common/model"
++	"github.com/prometheus/prometheus/promql/parser"
+ 	"github.com/stretchr/testify/require"
+ )
+ 
+@@ -285,7 +286,7 @@ http_requests_total`,
+ 
+ 	for _, test := range nonShardable {
+ 		t.Run(test.name, func(t *testing.T) {
+-			analyzer := NewQueryAnalyzer()
++			analyzer := NewQueryAnalyzer(parser.NewParser(parser.Options{}))
+ 			analysis, err := analyzer.Analyze(test.expression)
+ 			require.NoError(t, err)
+ 			require.False(t, analysis.IsShardable())
+@@ -294,7 +295,7 @@ http_requests_total`,
+ 
+ 	for _, test := range shardableByLabels {
+ 		t.Run(test.name, func(t *testing.T) {
+-			analyzer := NewQueryAnalyzer()
++			analyzer := NewQueryAnalyzer(parser.NewParser(parser.Options{}))
+ 			analysis, err := analyzer.Analyze(test.expression)
+ 			require.NoError(t, err)
+ 			require.True(t, analysis.IsShardable())
+@@ -308,7 +309,7 @@ http_requests_total`,
+ 
+ 	for _, test := range shardableWithoutLabels {
+ 		t.Run(test.name, func(t *testing.T) {
+-			analyzer := NewQueryAnalyzer()
++			analyzer := NewQueryAnalyzer(parser.NewParser(parser.Options{}))
+ 			analysis, err := analyzer.Analyze(test.expression)
+ 			require.NoError(t, err)
+ 			require.True(t, analysis.IsShardable())
+diff --git a/pkg/receive/expandedpostingscache/tsdb.go b/pkg/receive/expandedpostingscache/tsdb.go
+index b1085fb..09f420c 100644
+--- a/pkg/receive/expandedpostingscache/tsdb.go
++++ b/pkg/receive/expandedpostingscache/tsdb.go
+@@ -15,7 +15,6 @@ import (
+ 	"github.com/prometheus/prometheus/model/labels"
+ 	"github.com/prometheus/prometheus/storage"
+ 	prom_tsdb "github.com/prometheus/prometheus/tsdb"
+-	tsdb_errors "github.com/prometheus/prometheus/tsdb/errors"
+ 	"github.com/prometheus/prometheus/tsdb/index"
+ 	"github.com/prometheus/prometheus/tsdb/tombstones"
+ 	"github.com/prometheus/prometheus/util/annotations"
+@@ -82,13 +81,12 @@ func (q *blockBaseQuerier) Close() error {
+ 		return errors.New("block querier already closed")
+ 	}
+ 
+-	errs := tsdb_errors.NewMulti(
++	q.closed = true
++	return errors.Join(
+ 		q.index.Close(),
+ 		q.chunks.Close(),
+ 		q.tombstones.Close(),
+ 	)
+-	q.closed = true
+-	return errs.Err()
+ }
+ 
+ type cachedBlockChunkQuerier struct {
+diff --git a/pkg/receive/handler.go b/pkg/receive/handler.go
+index 1e60f2d..2d587b8 100644
+--- a/pkg/receive/handler.go
++++ b/pkg/receive/handler.go
+@@ -1159,13 +1159,13 @@ func (h *Handler) relabel(wreq *prompb.WriteRequest) {
+ 		return
+ 	}
+ 	timeSeries := make([]prompb.TimeSeries, 0, len(wreq.Timeseries))
++	lb := labels.NewBuilder(labels.EmptyLabels())
+ 	for _, ts := range wreq.Timeseries {
+-		var keep bool
+-		lbls, keep := relabel.Process(labelpb.ZLabelsToPromLabels(ts.Labels), h.options.RelabelConfigs...)
+-		if !keep {
++		lb.Reset(labelpb.ZLabelsToPromLabels(ts.Labels))
++		if !relabel.ProcessBuilder(lb, h.options.RelabelConfigs...) {
+ 			continue
+ 		}
+-		ts.Labels = labelpb.ZLabelsFromPromLabels(lbls)
++		ts.Labels = labelpb.ZLabelsFromPromLabels(lb.Labels())
+ 		timeSeries = append(timeSeries, ts)
+ 	}
+ 	wreq.Timeseries = timeSeries
+diff --git a/pkg/rules/manager.go b/pkg/rules/manager.go
+index 4326f9c..3cb123e 100644
+--- a/pkg/rules/manager.go
++++ b/pkg/rules/manager.go
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/prometheus/common/model"
+ 	"github.com/prometheus/prometheus/model/labels"
+ 	"github.com/prometheus/prometheus/model/rulefmt"
++	"github.com/prometheus/prometheus/promql/parser"
+ 	"github.com/prometheus/prometheus/rules"
+ 	"gopkg.in/yaml.v2"
+ 
+@@ -264,7 +265,7 @@ func (g configRuleAdapter) validate() (errs []error) {
+ 	set[g.group.Name] = struct{}{}
+ 
+ 	for i, r := range g.group.Rules {
+-		for _, node := range r.Validate(rulefmt.RuleNode{}, model.UTF8Validation) {
++		for _, node := range r.Validate(rulefmt.RuleNode{}, model.UTF8Validation, parser.NewParser(parser.Options{})) {
+ 			var ruleName string
+ 			if r.Alert != "" {
+ 				ruleName = r.Alert
+diff --git a/pkg/rules/manager_test.go b/pkg/rules/manager_test.go
+index 4808f92..17b6d84 100644
+--- a/pkg/rules/manager_test.go
++++ b/pkg/rules/manager_test.go
+@@ -17,10 +17,8 @@ import (
+ 	"github.com/go-kit/log"
+ 	"github.com/pkg/errors"
+ 	"github.com/prometheus/client_golang/prometheus"
+-	"github.com/prometheus/prometheus/model/exemplar"
+ 	"github.com/prometheus/prometheus/model/histogram"
+ 	"github.com/prometheus/prometheus/model/labels"
+-	"github.com/prometheus/prometheus/model/metadata"
+ 	"github.com/prometheus/prometheus/promql"
+ 	"github.com/prometheus/prometheus/rules"
+ 	"github.com/prometheus/prometheus/storage"
+@@ -36,46 +34,16 @@ import (
+ 
+ type nopAppendable struct{}
+ 
+-func (n nopAppendable) Appender(_ context.Context) storage.Appender { return nopAppender{} }
++func (n nopAppendable) AppenderV2(_ context.Context) storage.AppenderV2 { return nopAppender{} }
+ 
+ type nopAppender struct{}
+ 
+-func (n nopAppender) SetOptions(opts *storage.AppendOptions) {}
+-
+-func (n nopAppender) AppendHistogramCTZeroSample(ref storage.SeriesRef, l labels.Labels, t, ct int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (storage.SeriesRef, error) {
+-	return 0, nil
+-}
+-
+-func (n nopAppender) AppendHistogramSTZeroSample(ref storage.SeriesRef, l labels.Labels, t, st int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (storage.SeriesRef, error) {
++func (n nopAppender) Append(storage.SeriesRef, labels.Labels, int64, int64, float64, *histogram.Histogram, *histogram.FloatHistogram, storage.AOptions) (storage.SeriesRef, error) {
+ 	return 0, nil
+ }
+ 
+-func (n nopAppender) AppendSTZeroSample(ref storage.SeriesRef, l labels.Labels, t, st int64) (storage.SeriesRef, error) {
+-	return 0, nil
+-}
+-
+-func (n nopAppender) Append(storage.SeriesRef, labels.Labels, int64, float64) (storage.SeriesRef, error) {
+-	return 0, nil
+-}
+-
+-func (n nopAppender) AppendExemplar(storage.SeriesRef, labels.Labels, exemplar.Exemplar) (storage.SeriesRef, error) {
+-	return 0, nil
+-}
+-
+-func (n nopAppender) AppendHistogram(ref storage.SeriesRef, l labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (storage.SeriesRef, error) {
+-	return 0, nil
+-}
+-
+-func (n nopAppender) AppendCTZeroSample(ref storage.SeriesRef, l labels.Labels, t, ct int64) (storage.SeriesRef, error) {
+-	return 0, nil
+-}
+-
+-func (n nopAppender) Commit() error                                        { return nil }
+-func (n nopAppender) Rollback() error                                      { return nil }
+-func (n nopAppender) Appender(_ context.Context) (storage.Appender, error) { return n, nil }
+-func (n nopAppender) UpdateMetadata(storage.SeriesRef, labels.Labels, metadata.Metadata) (storage.SeriesRef, error) {
+-	return 0, nil
+-}
++func (n nopAppender) Commit() error   { return nil }
++func (n nopAppender) Rollback() error { return nil }
+ 
+ type nopQueryable struct{}
+ 
+@@ -106,10 +74,10 @@ groups:
+ 		nil,
+ 		dir,
+ 		rules.ManagerOptions{
+-			Logger:     logutil.GoKitLogToSlog(log.NewLogfmtLogger(os.Stderr)),
+-			Context:    context.Background(),
+-			Appendable: nopAppendable{},
+-			Queryable:  nopQueryable{},
++			Logger:       logutil.GoKitLogToSlog(log.NewLogfmtLogger(os.Stderr)),
++			Context:      context.Background(),
++			AppendableV2: nopAppendable{},
++			Queryable:    nopQueryable{},
+ 		},
+ 		func(partialResponseStrategy storepb.PartialResponseStrategy) rules.QueryFunc {
+ 			return func(ctx context.Context, q string, t time.Time) (vectors promql.Vector, e error) {
+diff --git a/pkg/store/prometheus.go b/pkg/store/prometheus.go
+index 7e56885..5691b99 100644
+--- a/pkg/store/prometheus.go
++++ b/pkg/store/prometheus.go
+@@ -534,7 +534,7 @@ func (p *PrometheusStore) encodeChunk(ss []prompb.Sample) (storepb.Chunk_Encodin
+ 		return 0, nil, err
+ 	}
+ 	for _, s := range ss {
+-		a.Append(s.Timestamp, s.Value)
++		a.Append(0, s.Timestamp, s.Value)
+ 	}
+ 	return storepb.Chunk_XOR, c.Bytes(), nil
+ }
+diff --git a/pkg/store/proxy_test.go b/pkg/store/proxy_test.go
+index ea2ebbb..4721276 100644
+--- a/pkg/store/proxy_test.go
++++ b/pkg/store/proxy_test.go
+@@ -2096,7 +2096,7 @@ func storeSeriesResponse(t testing.TB, lset labels.Labels, smplChunks ...[]sampl
+ 		testutil.Ok(t, err)
+ 
+ 		for _, smpl := range smpls {
+-			a.Append(smpl.t, smpl.v)
++			a.Append(0, smpl.t, smpl.v)
+ 		}
+ 
+ 		ch := storepb.AggrChunk{
+diff --git a/pkg/store/storepb/custom_test.go b/pkg/store/storepb/custom_test.go
+index 26d98d5..bc94bc0 100644
+--- a/pkg/store/storepb/custom_test.go
++++ b/pkg/store/storepb/custom_test.go
+@@ -41,7 +41,7 @@ func newSeries(tb testing.TB, lset labels.Labels, smplChunks [][]sample) Series
+ 		testutil.Ok(tb, err)
+ 
+ 		for _, smpl := range smpls {
+-			a.Append(smpl.t, smpl.v)
++			a.Append(0, smpl.t, smpl.v)
+ 		}
+ 
+ 		ch := AggrChunk{
+diff --git a/pkg/store/tsdb_selector.go b/pkg/store/tsdb_selector.go
+index 761aa46..9f6e9ac 100644
+--- a/pkg/store/tsdb_selector.go
++++ b/pkg/store/tsdb_selector.go
+@@ -45,8 +45,10 @@ func (sr *TSDBSelector) MatchLabelSets(labelSets ...labels.Labels) (bool, []labe
+ 
+ func (sr *TSDBSelector) runRelabelRules(labelSets []labels.Labels) []labels.Labels {
+ 	result := make([]labels.Labels, 0)
++	lb := labels.NewBuilder(labels.EmptyLabels())
+ 	for _, labelSet := range labelSets {
+-		if _, keep := relabel.Process(labelSet, sr.relabelConfig...); !keep {
++		lb.Reset(labelSet)
++		if keep := relabel.ProcessBuilder(lb, sr.relabelConfig...); !keep {
+ 			continue
+ 		}
+ 
+diff --git a/pkg/tenancy/tenancy.go b/pkg/tenancy/tenancy.go
+index 8ebf255..d71fded 100644
+--- a/pkg/tenancy/tenancy.go
++++ b/pkg/tenancy/tenancy.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/pkg/errors"
+ 	"github.com/prometheus-community/prom-label-proxy/injectproxy"
+ 	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/promql/parser"
+ 	"google.golang.org/grpc/metadata"
+ 
+ 	"github.com/thanos-io/thanos/pkg/extpromql"
+@@ -140,7 +141,7 @@ func GetTenantFromGRPCMetadata(ctx context.Context) (string, bool) {
+ 	return md.Get(DefaultTenantHeader)[0], true
+ }
+ 
+-func EnforceQueryTenancy(tenantLabel string, tenant string, query string) (string, error) {
++func EnforceQueryTenancy(tenantLabel string, tenant string, query string, p parser.Parser) (string, error) {
+ 	labelMatcher := &labels.Matcher{
+ 		Name:  tenantLabel,
+ 		Type:  labels.MatchEqual,
+@@ -149,7 +150,7 @@ func EnforceQueryTenancy(tenantLabel string, tenant string, query string) (strin
+ 
+ 	e := injectproxy.NewPromQLEnforcer(false, labelMatcher)
+ 
+-	expr, err := extpromql.ParseExpr(query)
++	expr, err := extpromql.ParseExprWithParser(p, query)
+ 	if err != nil {
+ 		return "", errors.Wrap(err, "error parsing query string, when enforcing tenenacy")
+ 	}
+@@ -201,7 +202,7 @@ func getLabelMatchers(formMatchers []string, tenant string, enforceTenancy bool,
+ // This function will:
+ // - Get tenant from HTTP header and add it to context.
+ // - if tenancy is enforced, add a tenant matcher to the promQL expression.
+-func RewritePromQL(ctx context.Context, r *http.Request, tenantHeader string, defaultTenantID string, certTenantField string, enforceTenancy bool, tenantLabel string, queryStr string) (string, string, context.Context, error) {
++func RewritePromQL(ctx context.Context, r *http.Request, tenantHeader string, defaultTenantID string, certTenantField string, enforceTenancy bool, tenantLabel string, queryStr string, p parser.Parser) (string, string, context.Context, error) {
+ 	tenant, err := GetTenantFromHTTP(r, tenantHeader, defaultTenantID, certTenantField)
+ 	if err != nil {
+ 		return "", "", ctx, err
+@@ -209,7 +210,7 @@ func RewritePromQL(ctx context.Context, r *http.Request, tenantHeader string, de
+ 	ctx = context.WithValue(ctx, TenantKey, tenant)
+ 
+ 	if enforceTenancy {
+-		queryStr, err = EnforceQueryTenancy(tenantLabel, tenant, queryStr)
++		queryStr, err = EnforceQueryTenancy(tenantLabel, tenant, queryStr, p)
+ 		return queryStr, tenant, ctx, err
+ 	}
+ 	return queryStr, tenant, ctx, nil
+diff --git a/pkg/tenancy/tenancy_test.go b/pkg/tenancy/tenancy_test.go
+index 75e85af..ca8be05 100644
+--- a/pkg/tenancy/tenancy_test.go
++++ b/pkg/tenancy/tenancy_test.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/pkg/errors"
+ 	"github.com/prometheus/prometheus/model/labels"
+ 	"github.com/thanos-io/thanos/pkg/component"
++	"github.com/thanos-io/thanos/pkg/extpromql"
+ 	"github.com/thanos-io/thanos/pkg/store"
+ 	"github.com/thanos-io/thanos/pkg/store/storepb"
+ 	"github.com/thanos-io/thanos/pkg/tenancy"
+@@ -210,11 +211,19 @@ func TestEnforceQueryTenancy(t *testing.T) {
+ 			query:         `sum by (job) (xrate(test_metric{job="test_job"}[5m]))`,
+ 			expectedQuery: `sum by (job) (xrate(test_metric{job="test_job",tenant_id="test-tenant"}[5m]))`,
+ 		},
++		{
++			name:          "with experimental functions",
++			tenantLabel:   "tenant_id",
++			tenant:        "test-tenant",
++			query:         `double_exponential_smoothing(test_metric{job="test_job"}[1h], 0.5, 0.5)`,
++			expectedQuery: `double_exponential_smoothing(test_metric{job="test_job",tenant_id="test-tenant"}[1h], 0.5, 0.5)`,
++		},
+ 	}
+ 
++	p := extpromql.NewParser(true, true)
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+-			resultQuery, err := tenancy.EnforceQueryTenancy(tt.tenantLabel, tt.tenant, tt.query)
++			resultQuery, err := tenancy.EnforceQueryTenancy(tt.tenantLabel, tt.tenant, tt.query, p)
+ 			testutil.Ok(t, err)
+ 
+ 			testutil.Equals(t, tt.expectedQuery, resultQuery)
+diff --git a/pkg/testutil/testiters/iterators.go b/pkg/testutil/testiters/iterators.go
+index 314bcd0..539aae9 100644
+--- a/pkg/testutil/testiters/iterators.go
++++ b/pkg/testutil/testiters/iterators.go
+@@ -61,3 +61,7 @@ func (it *HistogramIterator) AtFloatHistogram(*histogram.FloatHistogram) (int64,
+ func (it *HistogramIterator) AtT() int64 {
+ 	return it.l[it.i].T
+ }
++
++func (it *HistogramIterator) AtST() int64 {
++	return 0
++}
+diff --git a/test/e2e/metadata_api_test.go b/test/e2e/metadata_api_test.go
+index e98a633..bc3d2bf 100644
+--- a/test/e2e/metadata_api_test.go
++++ b/test/e2e/metadata_api_test.go
+@@ -4,9 +4,10 @@
+ package e2e_test
+ 
+ import (
++	"cmp"
+ 	"context"
+ 	"fmt"
+-	"sort"
++	"slices"
+ 	"testing"
+ 	"time"
+ 
+@@ -70,6 +71,13 @@ func TestMetadataAPI_Fanout(t *testing.T) {
+ 	var thanosMeta map[string][]metadatapb.Meta
+ 	// Retry until length of metadata response is the same as Prometheus.
+ 	testutil.Ok(t, runutil.Retry(5*time.Second, ctx.Done(), func() error {
++		promMeta, err = promclient.NewDefaultClient().MetricMetadataInGRPC(ctx, urlParse(t, "http://"+prom1.Endpoint("http")), "", -1)
++		if err != nil {
++			return err
++		}
++		if len(promMeta) == 0 {
++			return fmt.Errorf("empty metadata response from Prometheus")
++		}
+ 		thanosMeta, err = promclient.NewDefaultClient().MetricMetadataInGRPC(ctx, urlParse(t, "http://"+q.Endpoint("http")), "", -1)
+ 		if err != nil {
+ 			return err
+@@ -117,12 +125,15 @@ func metadataEqual(t *testing.T, meta1, meta2 map[string][]metadatapb.Meta) {
+ 		meta2MetricMeta, ok := meta2[metric]
+ 		testutil.Assert(t, ok)
+ 
+-		sort.Slice(meta1MetricMeta, func(i, j int) bool {
+-			return meta1MetricMeta[i].Help < meta1MetricMeta[j].Help
+-		})
+-		sort.Slice(meta2MetricMeta, func(i, j int) bool {
+-			return meta2MetricMeta[i].Help < meta2MetricMeta[j].Help
+-		})
++		compareMeta := func(a, b metadatapb.Meta) int {
++			return cmp.Or(
++				cmp.Compare(a.Help, b.Help),
++				cmp.Compare(a.Type, b.Type),
++				cmp.Compare(a.Unit, b.Unit),
++			)
++		}
++		slices.SortFunc(meta1MetricMeta, compareMeta)
++		slices.SortFunc(meta2MetricMeta, compareMeta)
+ 		testutil.Equals(t, meta1MetricMeta, meta2MetricMeta)
+ 	}
+ }
+diff --git a/test/e2e/receive_test.go b/test/e2e/receive_test.go
+index f4cbd66..882d457 100644
+--- a/test/e2e/receive_test.go
++++ b/test/e2e/receive_test.go
+@@ -792,8 +792,10 @@ test_metric{a="2", b="2"} 1`)
+ 			WithIngestionEnabled().
+ 			WithRelabelConfigs([]*relabel.Config{
+ 				{
+-					Action: relabel.LabelDrop,
+-					Regex:  relabel.MustNewRegexp("prometheus"),
++					Action:      relabel.LabelDrop,
++					Regex:       relabel.MustNewRegexp("prometheus"),
++					Separator:   relabel.DefaultRelabelConfig.Separator,
++					Replacement: relabel.DefaultRelabelConfig.Replacement,
+ 				},
+ 			}).Init()
+ 
+@@ -1357,6 +1359,8 @@ func TestReceiveWithRelabelConfigSmoke(t *testing.T) {
+ 				Regex:        relabel.MustNewRegexp("(.+)"),
+ 				TargetLabel:  "dst_label",
+ 				Action:       relabel.Replace,
++				Separator:    relabel.DefaultRelabelConfig.Separator,
++				Replacement:  relabel.DefaultRelabelConfig.Replacement,
+ 			},
+ 		}).Init()
+ 
+diff --git a/test/e2e/store_gateway_test.go b/test/e2e/store_gateway_test.go
+index 517df21..65c9561 100644
+--- a/test/e2e/store_gateway_test.go
++++ b/test/e2e/store_gateway_test.go
+@@ -87,6 +87,8 @@ metafile_content_ttl: 0s`, memcached.InternalEndpoint("memcached"))
+ 			Action:       relabel.Drop,
+ 			Regex:        relabel.MustNewRegexp("value2"),
+ 			SourceLabels: model.LabelNames{"ext1"},
++			Separator:    relabel.DefaultRelabelConfig.Separator,
++			Replacement:  relabel.DefaultRelabelConfig.Replacement,
+ 		},
+ 	)
+ 	testutil.Ok(t, e2e.StartAndWaitReady(s1))
+@@ -423,6 +425,8 @@ func TestStoreGatewayNoCacheFile(t *testing.T) {
+ 			Action:       relabel.Drop,
+ 			Regex:        relabel.MustNewRegexp("value2"),
+ 			SourceLabels: model.LabelNames{"ext1"},
++			Separator:    relabel.DefaultRelabelConfig.Separator,
++			Replacement:  relabel.DefaultRelabelConfig.Replacement,
+ 		},
+ 	)
+ 	testutil.Ok(t, e2e.StartAndWaitReady(s1))
