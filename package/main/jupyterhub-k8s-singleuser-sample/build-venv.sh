@@ -18,9 +18,22 @@ mkdir -p "${TARGET_DIR}/usr/lib"
 cd "${SAMPLE_DIR}"
 VENV_PY="${VENV}/bin/$(basename "${PYTHON_BIN}")"
 "${PYTHON_BIN}" -m venv --without-pip "${VENV}"
-"${PYTHON_BIN}" -m pip --python "${VENV_PY}" install --upgrade pip setuptools wheel
+# Hash-locked bootstrap and shipped distributions (pip, setuptools, wheel, packaging, msgpack). msgpack 1.2.4 satisfies
+# the image's msgpack>=1.2.3 (CVE-2026-114613); setuptools 84.2.1 satisfies setuptools>=84.1.0 (GHSA-xmj3-9gf7-h52w,
+# CVE-2026-59890). --require-hashes verifies each downloaded artifact against the lock.
+"${PYTHON_BIN}" -m pip --python "${VENV_PY}" install --no-cache-dir --require-hashes \
+  -r "${SOURCE_DIR}/patch/venv-bootstrap-requirements.txt"
+
 "${PYTHON_BIN}" -m pip --python "${VENV_PY}" install --no-cache-dir \
   -r requirements.txt
+
+"${VENV_PY}" - <<'PY'
+from importlib.metadata import version
+expected = {"pip": "26.3.1", "setuptools": "84.2.1", "wheel": "0.48.0", "packaging": "26.4", "msgpack": "1.2.4"}
+for name, pinned in expected.items():
+    installed = version(name)
+    assert installed == pinned, f"{name}: installed {installed}, locked {pinned}"
+PY
 
 # Keep the SPDX entries in both distro definitions in sync with the installed Yarn bundle.
 "${VENV_PY}" - <<'PY'
@@ -48,8 +61,6 @@ for name, version, license_id in (
         raise SystemExit(f"{name}: Yarn bundle records {sorted(entries)}, expected {(version, license_id)}; update its SPDX entry")
 PY
 
-"${PYTHON_BIN}" -m pip --python "${VENV_PY}" uninstall -y pip setuptools wheel
-
 find "${VENV}" \( -type d \( -name test -o -name tests -o -name __pycache__ \) -prune -exec rm -rf {} + \)
 find "${VENV}" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
 
@@ -75,6 +86,35 @@ test "${moment_dirs}" -gt 0
 UNDERSCORE_TARBALL="${SOURCE_DIR}/underscore-1.13.8.tgz"
 test -f "${UNDERSCORE_TARBALL}"
 
+# nbclassic 1.3.3 also inlines underscore-min.js 1.13.7 verbatim into four main.min.js bundles (edit, notebook,
+# terminal, tree). Swap that exact block for 1.13.8 before the component swap below replaces the old copy, and
+# fail if any 1.13.7 copy survives.
+"${PYTHON_BIN}" -I - "${VENV}" "${UNDERSCORE_TARBALL}" <<'PY'
+import pathlib, sys, tarfile, tempfile
+venv, tarball = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+tmp = pathlib.Path(tempfile.mkdtemp())
+with tarfile.open(tarball) as tf:
+    tf.extractall(tmp, filter="data")
+new_min = (tmp / "package" / "underscore-min.js").read_bytes()
+components = sorted(p for p in venv.rglob("components/underscore") if p.is_dir())
+assert components, "no components/underscore directory found"
+patched = 0
+for comp in components:
+    old_min = (comp / "underscore-min.js").read_bytes()
+    assert b"Underscore.js 1.13.7" in old_min, comp
+    for bundle in sorted(comp.parent.parent.glob("*/js/main.min.js")):
+        text = bundle.read_bytes()
+        if old_min not in text:
+            assert b"Underscore.js 1.13.7" not in text, bundle
+            continue
+        assert text.count(old_min) == 1, bundle
+        bundle.write_bytes(text.replace(old_min, new_min))
+        bundle.with_name("main.min.js.map").unlink(missing_ok=True)
+        patched += 1
+        print("patched", bundle)
+assert patched == 4, f"expected 4 underscore bundles to patch, got {patched}"
+PY
+
 underscore_dirs=0
 while IFS= read -r -d '' UNDERSCORE_COMPONENT; do
   underscore_dirs=$((underscore_dirs + 1))
@@ -88,6 +128,13 @@ while IFS= read -r -d '' UNDERSCORE_COMPONENT; do
   grep -q '"version": "1.13.8"' "${UNDERSCORE_COMPONENT}/package.json"
 done < <(find "${VENV}" -path '*/components/underscore' -type d -print0)
 test "${underscore_dirs}" -gt 0
+
+"${PYTHON_BIN}" -I - "${VENV}" <<'PY'
+import pathlib, sys
+venv = pathlib.Path(sys.argv[1])
+left = [str(p) for p in venv.rglob("*") if p.is_file() and b"Underscore.js 1.13.7" in p.read_bytes()]
+assert not left, left
+PY
 
 # nbclassic vendors react 16.0.0 and react-dom 16.0.1 (CVE-2018-6341, fixed in 16.4.2); replace both with the matched 16.14.0 release tarballs.
 REACT_TARBALL="${SOURCE_DIR}/react-16.14.0.tgz"
