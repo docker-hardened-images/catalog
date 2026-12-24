@@ -180,3 +180,18 @@ for f in "${VENV}/bin"/*; do
     "#!${TARGET_DIR}"*) sed -i "1s|#!${TARGET_DIR}|#!|" "$f" ;;
   esac
 done
+
+# activate, activate.csh and activate.fish export VIRTUAL_ENV and prepend $VIRTUAL_ENV/bin to PATH using the build-time
+# path under TARGET_DIR. Point them at the installed path, and fail if the build-time path survives.
+INSTALLED_VENV="${VENV#"${TARGET_DIR}"}"
+activate_count=0
+for f in "${VENV}"/bin/[Aa]ctivate*; do
+  [ -f "$f" ] || continue
+  activate_count=$((activate_count + 1))
+  sed -i "s|${VENV}|${INSTALLED_VENV}|g" "$f"
+  if grep -q -F "${VENV}" "$f"; then
+    echo "build-time venv path survives in $f" >&2
+    exit 1
+  fi
+done
+test "${activate_count}" -gt 0
