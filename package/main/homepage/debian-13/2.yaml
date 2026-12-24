@@ -4,9 +4,9 @@ image: dhi.io/pkg-homepage
 variant: runtime
 tags:
   - 2.11.0
-  - 2.11.0-r0
+  - 2.11.0-r1
   - 2.11.0-debian13
-  - 2.11.0-r0-debian13
+  - 2.11.0-r1-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -15,10 +15,11 @@ dates:
 vars:
   COMMIT_SHA: 97a69822f95b7ca62e8f1b1e6f551875b92433c0
   DHI_TEST_DEB_EXPECTED_FILES: /usr/lib/homepage/server.js
+  NEXT_SEMVER_VERSION: 7.8.6
   NODEJS_VERSION: 24.24.0-1
   PACKAGE_NAME: homepage-2
-  PACKAGE_REL: "0"
-  REL: "0"
+  PACKAGE_REL: "1"
+  REL: "1"
   SEMVER_MAJOR_MINOR_VERSION: "2.11"
   SEMVER_MAJOR_VERSION: "2"
   SEMVER_VERSION: 2.11.0
@@ -49,6 +50,7 @@ contents:
           - findutils
           - git
           - grep
+          - gzip
           - libc6
           - libstdc++6
           - mawk
@@ -56,6 +58,7 @@ contents:
           - node-corepack
           - npm
           - sed
+          - tar
           - yarn-classic
         files:
           - url: git+https://github.com/gethomepage/homepage.git#v2.11.0
@@ -68,6 +71,18 @@ contents:
                 - name: homepage
                   purl: pkg:dhi/homepage@2.11.0
                   license: GPL-3.0
+            uid: 0
+            gid: 0
+          - url: https://registry.npmjs.org/semver/-/semver-7.8.6.tgz
+            checksum: sha256:c6584c324e8b1e5d0403c6c16ee2b25dd61567c13f0449a58820350c21cd71bf
+            path: ${source.dir}/next-semver.tgz
+            spdx:
+              name: next-vendored-semver
+              version: 7.8.6
+              packages:
+                - name: semver
+                  purl: pkg:npm/semver@7.8.6
+                  license: ISC
             uid: 0
             gid: 0
       pipeline:
@@ -107,15 +122,32 @@ contents:
           runs: |
             set -eux -o pipefail
 
-            pnpm install --prefer-offline \
-              && NEXT_TELEMETRY_DISABLED=1 \
-                NEXT_PUBLIC_BUILDTIME=$(date -u -d @${SOURCE_DATE_EPOCH} +'%FT%TZ') \
-                NEXT_PUBLIC_VERSION=2.11.0 \
-                NEXT_PUBLIC_REVISION=97a69822f95b7ca62e8f1b1e6f551875b92433c0 \
-                pnpm run build
+            pnpm install --prefer-offline
+
+            next_semver=$(dirname "$(node -p "require.resolve('next/dist/compiled/semver')")")
+            printf '%s  %s\n' 06aae39c6ddd702bd80a5e1e6bdaf954f515fe00e29293fd4484970a5c839423 "$next_semver/index.js" | sha256sum --check
+            rm -r "$next_semver"
+            mkdir "$next_semver"
+            tar -xzf "${source.dir}/next-semver.tgz" -C "$next_semver" --strip-components=1
+
+            NEXT_TELEMETRY_DISABLED=1 \
+              NEXT_PUBLIC_BUILDTIME=$(date -u -d @${SOURCE_DATE_EPOCH} +'%FT%TZ') \
+              NEXT_PUBLIC_VERSION=2.11.0 \
+              NEXT_PUBLIC_REVISION=97a69822f95b7ca62e8f1b1e6f551875b92433c0 \
+              pnpm run build
 
             mkdir -p "${target.dir}/usr/lib/homepage"
             cp -a ./.next/standalone/. "${target.dir}/usr/lib/homepage/"
+            staged_semver=$(find "${target.dir}/usr/lib/homepage/node_modules" -type d -path '*/next/dist/compiled/semver')
+            test -d "$staged_semver"
+            install -m 0644 "$next_semver/LICENSE" "$staged_semver/LICENSE"
+            node -e '
+              const assert = require("node:assert/strict");
+              const [dir, version] = process.argv.slice(1);
+              assert.equal(require(dir + "/package.json").version, version);
+              assert.ok(require(dir).satisfies("1.2.3", "^1.0.0"));
+              console.log("Next.js standalone includes semver " + version);
+            ' "$staged_semver" "7.8.6"
             mkdir -p "${target.dir}/usr/lib/homepage/.next/static"
             cp -a ./.next/static/. "${target.dir}/usr/lib/homepage/.next/static/"
             mkdir -p "${target.dir}/usr/lib/homepage/public"
@@ -140,7 +172,7 @@ contents:
               - deb
             license: GPL-3.0
             name: homepage-2
-            rel: 0
+            rel: 1
             url: https://github.com/gethomepage/homepage
             version: 2.11.0
         - name: publish legacy package name
@@ -157,7 +189,7 @@ contents:
               - deb
             license: GPL-3.0
             name: homepage
-            rel: 0
+            rel: 1
             url: https://github.com/gethomepage/homepage
             version: 2.11.0
       paths:
