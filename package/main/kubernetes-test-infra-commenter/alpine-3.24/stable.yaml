@@ -1,0 +1,448 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-kubernetes-test-infra-commenter
+variant: runtime
+tags:
+  - 2026.10.24-alpine3.24
+  - 2026.10.24-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: ae3a7551e2edd87d4c60e906a04ce6ab5dc15227
+  COMMIT_SHA_12: ae3a7551e2ed
+  GIT_TAG: v20261024-ae3a7551e2
+  GO_PSEUDO_TIME: "20261024120005"
+  GO_PSEUDO_VERSION: v0.0.0-20261024120005-ae3a7551e2ed
+  GO_TOOLCHAIN_VERSION: 1.27.5
+  GOLANG_VERSION: 1.27.5-r3
+  PACKAGE_NAME: kubernetes-test-infra-commenter
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "2026.10"
+  SEMVER_MAJOR_VERSION: "2026"
+  SEMVER_VERSION: 2026.10.24
+  VERSION: 2026.10.24
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: kubernetes-test-infra-commenter
+      work-dir: /go/src/k8s.io/test-infra
+      environment:
+        CGO_ENABLED: "0"
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - file
+          - findutils
+          - mawk
+          - sed
+          - golang-1.27=1.27.5-r3
+          - golang-1.27-oci-config=1.27.5-r3
+        files:
+          - url: git+https://github.com/kubernetes/test-infra.git#ae3a7551e2edd87d4c60e906a04ce6ab5dc15227
+            checksum: ae3a7551e2edd87d4c60e906a04ce6ab5dc15227
+            path: /go/src/k8s.io/test-infra
+            spdx:
+              name: kubernetes-test-infra-commenter
+              version: v0.0.0-20261024120005-ae3a7551e2ed
+              packages:
+                - name: commenter
+                  purl: pkg:golang/k8s.io/test-infra@v0.0.0-20261024120005-ae3a7551e2ed
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: ${source.dir}/go-LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: ${source.dir}/go-PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/sys@v0.50.0
+              - golang.org/x/text@v0.44.0
+              - golang.org/x/crypto@v0.59.0
+              - golang.org/x/net@v0.62.0
+              - github.com/go-jose/go-jose/v4@v4.1.6
+              - go.opentelemetry.io/otel/trace@v1.47.0
+              - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel@v1.47.0
+              - google.golang.org/grpc@v1.83.2
+              - github.com/google/cel-go@v0.30.0
+              - github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream@v1.7.8
+              - github.com/aws/aws-sdk-go-v2/service/s3@v1.97.3
+            downgrade: true
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+              export GODEBUG=fips140=on
+            fi
+
+            go test -count=1 ./robots/commenter/...
+        - name: stamp module version
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/k8s.io/test-infra
+            if grep -qE '^[[:space:]]*(replace|exclude|godebug)([[:space:]]|\()' "$src/go.mod"; then
+              echo "$src/go.mod has replace, exclude or godebug directives, which the wrapper module drops" >&2
+              exit 1
+            fi
+            go_line=$(awk '$1=="go"{print $2; exit}' "$src/go.mod")
+            test -n "$go_line"
+            mkdir -p /go/src/dhi-commenter-build
+            cd /go/src/dhi-commenter-build
+            go mod init dhi.build.commenter
+            go mod edit -go="$go_line"
+            go mod edit -require=k8s.io/test-infra@v0.0.0-20261024120005-ae3a7551e2ed
+            go mod edit -replace=k8s.io/test-infra="$src"
+            cp "$src/go.sum" go.sum
+        - name: build
+          uses: go/build@v1
+          work-dir: /go/src/dhi-commenter-build
+          with:
+            extra-env: GOPROXY=off GOSUMDB=off GOFLAGS=-mod=mod
+            fips: false
+            ldflags:
+              - -s
+              - -w
+              - -X=sigs.k8s.io/prow/pkg/version.Name=commenter
+              - -X=sigs.k8s.io/prow/pkg/version.Version=v20261024-ae3a7551e2
+            output: ${target.dir}/usr/bin/commenter
+            packages: k8s.io/test-infra/robots/commenter
+        - name: build dev
+          uses: go/build@v1
+          work-dir: /go/src/dhi-commenter-build
+          with:
+            extra-env: GOPROXY=off GOSUMDB=off GOFLAGS=-mod=mod
+            fips: false
+            ldflags:
+              - -X=sigs.k8s.io/prow/pkg/version.Name=commenter
+              - -X=sigs.k8s.io/prow/pkg/version.Version=v20261024-ae3a7551e2
+            output: ${target.dir}/usr/bin/commenter-dev
+            packages: k8s.io/test-infra/robots/commenter
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/k8s.io/test-infra
+            runtime=${target.dir}/usr/bin/commenter
+            devbin=${target.dir}/usr/bin/commenter-dev
+            test -x "$runtime"
+            test -x "$devbin"
+
+            for bin in "$runtime" "$devbin"; do
+              go version -m "$bin" > /tmp/buildinfo.txt
+              cat /tmp/buildinfo.txt
+              grep -qxF "$(printf '%s: go%s' "$bin" '1.27.5')" /tmp/buildinfo.txt
+              grep -qE '^[[:space:]]+build[[:space:]]+CGO_ENABLED=0$' /tmp/buildinfo.txt
+              if grep -qE 'vcs\.|\+dirty' /tmp/buildinfo.txt; then
+                echo "$bin: VCS stamping leaked into build info" >&2
+                exit 1
+              fi
+              grep -qxF "$(printf '\tmod\tk8s.io/test-infra\t%s' "v0.0.0-20261024120005-ae3a7551e2ed")" /tmp/buildinfo.txt
+              grep -qxF "$(printf '\t=>\t%s\t(devel)\t' "$src")" /tmp/buildinfo.txt
+              if awk '$1=="dep" && $2=="k8s.io/test-infra"' /tmp/buildinfo.txt | grep -q .; then
+                echo "$bin: k8s.io/test-infra must be the main module, not a dep" >&2
+                exit 1
+              fi
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=v1\.0\.0(-[0-9a-f]+)?$' /tmp/buildinfo.txt
+                grep -qE '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)' /tmp/buildinfo.txt
+              elif grep -q fips140 /tmp/buildinfo.txt; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+              grep -aqF "v20261024-ae3a7551e2" "$bin"
+              grep -aqF commenter "$bin"
+            done
+
+            go version -m "$runtime" | grep -qxF "$(printf '\tbuild\t-trimpath=true')"
+            if go version -m "$devbin" | grep -F -- '-trimpath'; then
+              echo "$devbin: dev binary must keep paths" >&2
+              exit 1
+            fi
+            file "$runtime" | grep -qF ', stripped'
+            file "$devbin" | grep -qF ', not stripped'
+
+            for bin in "$runtime" "$devbin"; do
+              go version -m "$bin" | sed -n 's/^[[:space:]]*build[[:space:]]*-ldflags="\(.*\)"$/\1/p' | tr ' ' '\n' | LC_ALL=C sort > /tmp/ldflags
+              grep -qxF -- "-X=sigs.k8s.io/prow/pkg/version.Name=commenter" /tmp/ldflags
+              grep -qxF -- "-X=sigs.k8s.io/prow/pkg/version.Version=v20261024-ae3a7551e2" /tmp/ldflags
+              if [ "$bin" = "$runtime" ]; then
+                grep -qxF -- -s /tmp/ldflags
+                grep -qxF -- -w /tmp/ldflags
+              elif grep -qxE -- '-s|-w' /tmp/ldflags; then
+                echo "$bin: dev binary must keep symbols" >&2
+                exit 1
+              fi
+            done
+
+            go version -m "$runtime" | awk '$1=="dep" {print $2, $3}' | LC_ALL=C sort > /tmp/runtime-deps
+            go version -m "$devbin" | awk '$1=="dep" {print $2, $3}' | LC_ALL=C sort > /tmp/dev-deps
+            test -s /tmp/runtime-deps
+            cmp /tmp/runtime-deps /tmp/dev-deps
+            test "$(go version -m "$runtime" | grep -E '^[[:space:]]+build[[:space:]]+GOFIPS140=' || true)" = \
+              "$(go version -m "$devbin" | grep -E '^[[:space:]]+build[[:space:]]+GOFIPS140=' || true)"
+
+            yq -r '.. | select(tag == "!!map" and .uses == "go/bump@v3") | .with.deps[]' "$DHI_DEFINITION_PATH" | sort -u > /tmp/pins
+            test -s /tmp/pins
+            while IFS=@ read -r mod want; do
+              got=$(awk -v m="$mod" '$1==m {print $2}' /tmp/runtime-deps)
+              if [ -z "$got" ]; then
+                echo "pinned module $mod is not linked into the binary" >&2
+                exit 1
+              fi
+              if [ "$(printf '%s\n%s\n' "$want" "$got" | sort -V | head -1)" != "$want" ]; then
+                echo "pinned module $mod resolved to $got, below $want" >&2
+                exit 1
+              fi
+            done < /tmp/pins
+        - name: third-party notices
+          runs: |
+            set -eux -o pipefail
+
+            wrap=/go/src/dhi-commenter-build
+            runtime=${target.dir}/usr/bin/commenter
+            lic=${target.dir}/usr/share/licenses/kubernetes-test-infra-commenter
+            owned=k8s.io/test-infra
+            toolchain=1.27.5
+            goroot=$(go env GOROOT)
+            fipsroot="$(go env GOMODCACHE)/golang.org/fips140@"
+            tab=$(printf '\t')
+            tmp=$(mktemp -d)
+
+            unset GOFIPS140 GOEXPERIMENT GOAMD64 GOARM64
+            tags=
+            go version -m "$runtime" > "$tmp/info"
+            while IFS="$tab" read -r kind setting _; do
+              [ "$kind" = build ] || continue
+              key=${setting%%=*}
+              val=${setting#*=}
+              case "$key" in
+                GOOS | GOARCH | GOAMD64 | GOARM64 | CGO_ENABLED | GOEXPERIMENT | GOFIPS140) export "$key=$val" ;;
+                -tags) tags=$val ;;
+                -buildmode | -compiler | -trimpath | -ldflags | DefaultGODEBUG) ;;
+                *)
+                  echo "build setting $setting may change package selection and is not replayed" >&2
+                  exit 1
+                  ;;
+              esac
+            done < "$tmp/info"
+            if [ "false" = "true" ]; then
+              test -n "${GOFIPS140:-}"
+            else
+              test -z "${GOFIPS140:-}"
+            fi
+
+            cd "$wrap"
+            export GOFLAGS=-mod=mod GOPROXY=off GOSUMDB=off
+            go list -tags "$tags" -deps \
+              -f '{{if .Standard}}std {{.Dir}}{{else if not .Module}}nomodule {{.ImportPath}}{{else if eq .Module.Path "'"$owned"'"}}owned {{.Module.Path}} {{.Module.Version}}{{else}}mod {{.Module.Path}} {{.Module.Version}} {{.Module.Dir}} {{.Dir}}{{end}}' \
+              "$owned/robots/commenter" | LC_ALL=C sort -u > "$tmp/linked"
+            test -s "$tmp/linked"
+            if grep -q '^nomodule ' "$tmp/linked"; then
+              echo "packages outside any module are linked" >&2
+              exit 1
+            fi
+            grep -qxF "owned $owned v0.0.0-20261024120005-ae3a7551e2ed" "$tmp/linked"
+            grep -v '^owned ' "$tmp/linked" > "$tmp/linked.tp"
+
+            awk '$1=="dep" && $2!="'"$owned"'" {print $2, $3}' "$tmp/info" | LC_ALL=C sort -u > "$tmp/bin-mods"
+            awk '$1=="mod" {print $2, $3}' "$tmp/linked.tp" | LC_ALL=C sort -u > "$tmp/linked-mods"
+            test -s "$tmp/bin-mods"
+            if ! cmp -s "$tmp/bin-mods" "$tmp/linked-mods"; then
+              echo "linked module set differs from the binary's build info" >&2
+              diff "$tmp/bin-mods" "$tmp/linked-mods" >&2 || true
+              exit 1
+            fi
+
+            awk '$1=="mod" {print $4}' "$tmp/linked.tp" | LC_ALL=C sort -u | while read -r moddir; do
+              test -d "$moddir"
+              if ! find "$moddir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \) ! -name '*.go' | grep -q .; then
+                echo "module directory $moddir has no root license file" >&2
+                exit 1
+              fi
+            done
+
+            : > "$tmp/dirs"
+            fips_seen=
+            while read -r kind a b c d; do
+              if [ "$kind" = "std" ]; then
+                pkgdir="$a"
+                case "$pkgdir" in
+                  "$goroot/src" | "$goroot/src"/*)
+                    root="$goroot/src"
+                    tag="go@$toolchain/src"
+                    ikind=std name=go version=$toolchain
+                    ;;
+                  "$fipsroot"*)
+                    snap=${pkgdir#"$fipsroot"}
+                    snap=${snap%%/*}
+                    if [ -z "${GOFIPS140:-}" ] || [ "$snap" != "$GOFIPS140" ]; then
+                      echo "FIPS snapshot $snap linked, but the binary records GOFIPS140=${GOFIPS140:-}" >&2
+                      exit 1
+                    fi
+                    root="$fipsroot$snap"
+                    tag="go@$toolchain/fips140@$snap"
+                    ikind=fips140 name=golang.org/fips140 version=$snap
+                    fips_seen=$tag
+                    ;;
+                  *)
+                    echo "standard package directory $pkgdir is under neither GOROOT/src nor a FIPS snapshot" >&2
+                    exit 1
+                    ;;
+                esac
+              else
+                root="$c"
+                pkgdir="$d"
+                tag="$a@$b"
+                ikind=mod name=$a version=$b
+              fi
+              case "$pkgdir" in
+                "$root" | "$root"/*) ;;
+                *)
+                  echo "package directory $pkgdir is not under $root" >&2
+                  exit 1
+                  ;;
+              esac
+              dir="$pkgdir"
+              while :; do
+                printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$root" "$dir" "$tag" "$ikind" "$name" "$version" >> "$tmp/dirs"
+                if [ "$dir" = "$root" ]; then break; fi
+                dir=$(dirname "$dir")
+              done
+            done < "$tmp/linked.tp"
+            LC_ALL=C sort -u "$tmp/dirs" -o "$tmp/dirs"
+            if [ -n "${GOFIPS140:-}" ] && [ -z "$fips_seen" ]; then
+              echo "GOFIPS140=$GOFIPS140 but no package from its snapshot is linked" >&2
+              exit 1
+            fi
+
+            : > "$tmp/files"
+            while IFS="$tab" read -r root dir tag ikind name version; do
+              find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) ! -name '*.go' \
+                | while read -r f; do printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$root" "$f" "$tag" "$ikind" "$name" "$version"; done >> "$tmp/files"
+            done < "$tmp/dirs"
+            LC_ALL=C sort -u "$tmp/files" -o "$tmp/files"
+            test -s "$tmp/files"
+
+            rm -rf "$lic/third-party"
+            inv="$lic/third-party/INVENTORY.tsv"
+            install -d "$lic/third-party"
+            printf 'kind\tmodule\tversion\tfile\tsha256\n' > "$tmp/inventory"
+            while IFS="$tab" read -r root f tag ikind name version; do
+              rel="$tag/${f#"$root"/}"
+              install -D -m 0644 "$f" "$lic/third-party/$rel"
+              printf '%s\t%s\t%s\t%s\t%s\n' "$ikind" "$name" "$version" "$rel" "$(sha256sum "$f" | cut -d' ' -f1)" >> "$tmp/inventory"
+            done < "$tmp/files"
+
+            for f in LICENSE PATENTS; do
+              install -D -m 0644 "${source.dir}/go-$f" "$lic/third-party/go@$toolchain/$f"
+              printf 'go\tgo\t%s\t%s\t%s\n' "$toolchain" "go@$toolchain/$f" "$(sha256sum "${source.dir}/go-$f" | cut -d' ' -f1)" >> "$tmp/inventory"
+            done
+            install -m 0644 "$tmp/inventory" "$inv"
+
+            test -s "$lic/third-party/go@$toolchain/LICENSE"
+            if [ -n "$fips_seen" ]; then
+              test -s "$lic/third-party/$fips_seen/LICENSE"
+            elif find "$lic/third-party" -name 'fips140@*' | grep -q .; then
+              echo "non-FIPS notice tree carries a FIPS snapshot" >&2
+              exit 1
+            fi
+            awk -F'\t' 'NR>1 && $1=="mod" {print $2, $3}' "$inv" | LC_ALL=C sort -u | cmp - "$tmp/bin-mods"
+
+            rm -rf "$tmp"
+        - name: stage sbom and license
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/k8s.io/test-infra
+            test -s /opt/docker/sbom/kubernetes-test-infra-commenter/.spdx.kubernetes-test-infra-commenter.json
+            grep -qF '"pkg:golang/k8s.io/test-infra@v0.0.0-20261024120005-ae3a7551e2ed"' /opt/docker/sbom/kubernetes-test-infra-commenter/.spdx.kubernetes-test-infra-commenter.json
+            grep -q 'Apache License' "$src/LICENSE"
+            grep -q 'Version 2.0' "$src/LICENSE"
+
+            lic=usr/share/licenses/kubernetes-test-infra-commenter
+            install -D -m 0644 "$src/LICENSE" "${target.dir}/$lic/LICENSE"
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/kubernetes-test-infra-commenter "${target.dir}/opt/docker/sbom/"
+
+            install -d "${target.dir}/dev/usr/share/licenses" "${target.dir}/dev/opt/docker/sbom"
+            cp -a "${target.dir}/$lic" "${target.dir}/dev/usr/share/licenses/"
+            cp -a /opt/docker/sbom/kubernetes-test-infra-commenter "${target.dir}/dev/opt/docker/sbom/"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!kubernetes-test-infra-commenter-dev'
+                - '!kubernetes-test-infra-commenter-fips'
+                - '!kubernetes-test-infra-commenter-fips-dev'
+            conflicts:
+              - kubernetes-test-infra-commenter-dev
+              - kubernetes-test-infra-commenter-fips
+              - kubernetes-test-infra-commenter-fips-dev
+            depends:
+              - ca-certificates-bundle
+            description: Kubernetes test-infra commenter, which searches GitHub issues and pull requests and comments on the matches
+            files:
+              - usr/bin/commenter
+              - usr/share/licenses/kubernetes-test-infra-commenter
+              - opt/docker/sbom/kubernetes-test-infra-commenter
+            license: Apache-2.0
+            name: kubernetes-test-infra-commenter
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!kubernetes-test-infra-commenter'
+                    - '!kubernetes-test-infra-commenter-fips'
+                    - '!kubernetes-test-infra-commenter-fips-dev'
+                conflicts:
+                  - kubernetes-test-infra-commenter
+                  - kubernetes-test-infra-commenter-fips
+                  - kubernetes-test-infra-commenter-fips-dev
+                depends:
+                  - ca-certificates-bundle
+                files:
+                  - path: usr/bin/commenter
+                    source: usr/bin/commenter-dev
+                  - path: usr/share/licenses/kubernetes-test-infra-commenter
+                    source: dev/usr/share/licenses/kubernetes-test-infra-commenter
+                  - path: opt/docker/sbom/kubernetes-test-infra-commenter
+                    source: dev/opt/docker/sbom/kubernetes-test-infra-commenter
+                name: kubernetes-test-infra-commenter-dev
+            url: https://github.com/kubernetes/test-infra/tree/master/robots/commenter
+            version: 2026.10.24
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
