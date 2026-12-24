@@ -111,10 +111,10 @@ The upstream image declares a `HEALTHCHECK` that runs `curl -f http://localhost:
 health check, but the Compose example runs the same check inside the container. A healthy PHP-FPM instance returns
 `pong`.
 
-On the `7.0` line starting with 7.0.33 and the `7.4` line starting with 7.4.17, `/ping` on the web listeners is
-loopback-only. For Kubernetes HTTP probes, use the dedicated health listener on port 8081 on these releases. For earlier
-releases on these lines, use port 8080. `/ping` answers only after the entrypoint connects to the database and starts
-nginx, so give the container a startup probe:
+Starting with 7.0.33, 7.4.17, and 8.0.1 on their respective lines, `/ping` on the web listeners is loopback-only. For
+Kubernetes HTTP probes, use the dedicated health listener on port 8081 on these releases. Use port 8080 for earlier
+releases. `/ping` answers only after the entrypoint connects to the database and starts nginx, so give the container a
+startup probe:
 
 ```yaml
 containers:
@@ -160,6 +160,11 @@ variables keep their upstream names, but some of the files are at different path
 | PHP-FPM `zabbix` pool | `/etc/php85/php-fpm.d/zabbix.conf` | `/etc/php/8.5/fpm/pool.d/zabbix.conf` | `/etc/php-8.5/php-fpm.d/zabbix.conf` | `PHP_ZBX_CONFIG_FILE` |
 
 The 6.0 tags use PHP 8.3, so their PHP-FPM paths contain `8.3` instead of `8.5`.
+
+Starting with 8.0.1, the entrypoint writes inline secrets such as `ZBX_SSO_SP_KEY` to `/run/zabbix/secrets_internal`. If
+you mount over `/run`, also provide a writable, private directory at `/run/zabbix/secrets_internal`. For example, with
+the default runtime user in Docker, add `--tmpfs /run/zabbix/secrets_internal:uid=1997,gid=1995,mode=0700`. If you
+override the container user, use that user's UID and GID instead.
 
 On the Alpine tags, `/etc/nginx/http.d` is a symlink to `/etc/nginx/conf.d`, so a virtual host file you mount into the
 upstream Alpine path still loads.
