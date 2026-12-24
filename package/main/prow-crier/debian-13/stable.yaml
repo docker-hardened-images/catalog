@@ -1,0 +1,257 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-prow-crier
+variant: runtime
+tags:
+  - 51.0.1
+  - 51.0.1-r0
+  - 51.0.1-debian13
+  - 51.0.1-r0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  CARGO_VERSION: 1.100.1-0
+  CFFI_CHECKSUM: sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be
+  CFFI_VERSION: 2.1.1
+  CRYPTOGRAPHY_CHECKSUM: sha256:1f763c5bcb70bd3edcf94ba085ea576de3e1f8ca77703b7c06838a67762d7483
+  PACKAGE_NAME: prow-crier-cloudsdk-crypto
+  PYCPARSER_CHECKSUM: sha256:f03387877eab82ce01bbdfd0ba7252ee55a90b1c708d5129e2ce915475cf1db6
+  PYCPARSER_VERSION: "3.12"
+  PYOPENSSL_CHECKSUM: sha256:390635a570ced549027a8cad18315b2a08c6c6fa06a71d6ad0cd3bb40bb1fcaa
+  PYOPENSSL_VERSION: 26.5.1
+  PYTHON_MINOR: "3.13"
+  PYTHON_VERSION: 3.13.18-10
+  REL: "0"
+  RUSTC_VERSION: 1.100.1-0
+  SEMVER_MAJOR_MINOR_VERSION: "51.0"
+  SEMVER_MAJOR_VERSION: "51"
+  SEMVER_VERSION: 51.0.1
+  SITE_DIR: /usr/lib/python3.13/site-packages
+  UV_VERSION: 0.13.13-0
+  VERSION: 51.0.1
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+  builds:
+    - name: prow-crier-cloudsdk-crypto
+      work-dir: ${source.dir}
+      caches:
+        - path: /root/.cargo
+      contents:
+        packages:
+          - bash
+          - build-essential
+          - ca-certificates
+          - coreutils
+          - findutils
+          - grep
+          - gzip
+          - libffi-dev
+          - libssl-dev
+          - mawk
+          - pkg-config
+          - sed
+          - tar
+          - libcurl4t64
+          - libsqlite3-0
+          - libssh2-1t64
+          - libstdc++6
+          - libzstd1
+          - zlib1g
+          - cargo=1.100.1-0
+          - rustc=1.100.1-0
+          - uv=0.13.13-0
+          - libpython-3.13-minimal=3.13.18-10
+          - libpython-3.13-stdlib=3.13.18-10
+          - libpython-3.13=3.13.18-10
+          - libpython-3.13-dev=3.13.18-10
+          - python-3.13-minimal=3.13.18-10
+          - python-3.13=3.13.18-10
+          - python-3.13-dev=3.13.18-10
+        files:
+          - url: https://files.pythonhosted.org/packages/source/c/cryptography/cryptography-51.0.1.tar.gz
+            checksum: sha256:1f763c5bcb70bd3edcf94ba085ea576de3e1f8ca77703b7c06838a67762d7483
+            path: ${source.dir}/sdists/cryptography.tar.gz
+            uid: 0
+            gid: 0
+          - url: https://files.pythonhosted.org/packages/source/p/pyopenssl/pyopenssl-26.5.1.tar.gz
+            checksum: sha256:390635a570ced549027a8cad18315b2a08c6c6fa06a71d6ad0cd3bb40bb1fcaa
+            path: ${source.dir}/sdists/pyopenssl.tar.gz
+            uid: 0
+            gid: 0
+          - url: https://files.pythonhosted.org/packages/source/c/cffi/cffi-2.1.1.tar.gz
+            checksum: sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be
+            path: ${source.dir}/sdists/cffi.tar.gz
+            uid: 0
+            gid: 0
+          - url: https://files.pythonhosted.org/packages/source/p/pycparser/pycparser-3.12.tar.gz
+            checksum: sha256:f03387877eab82ce01bbdfd0ba7252ee55a90b1c708d5129e2ce915475cf1db6
+            path: ${source.dir}/sdists/pycparser.tar.gz
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: build and install the signer libraries
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            py=/usr/bin/python3.13
+            site="${target.dir}/usr/lib/python3.13/site-packages"
+            work=$(mktemp -d)
+
+            export UV_NO_CACHE=1 UV_PYTHON_DOWNLOADS=never
+            uv venv --python "$py" "$work/venv"
+            vpy="$work/venv/bin/python"
+            export PATH="$work/venv/bin:$PATH"
+            uv pip install --python "$vpy" --no-deps --require-hashes --only-binary :all: -r "${source.dir}/build-requirements.txt"
+
+            for s in pycparser cffi cryptography pyopenssl; do
+              uv build --wheel --no-build-isolation --python "$vpy" --out-dir "$work/wheels" "${source.dir}/sdists/$s.tar.gz"
+              case "$s" in
+                pycparser | cffi) uv pip install --python "$vpy" --no-deps --no-index "$work"/wheels/"$s"-*.whl ;;
+              esac
+            done
+
+            ls "$work/wheels"
+            test "$(find "$work/wheels" -name '*.whl' | wc -l)" -eq 4
+            uv pip install --python "$py" --no-index --target "$site" "$work"/wheels/*.whl
+
+            rm -f "$site/.lock" "$site/bin/cffi-gen-src"
+            rmdir "$site/bin"
+            sed -i '\#^bin/cffi-gen-src,#d' "$site"/cffi-*.dist-info/RECORD
+            find "$site" -mindepth 1 -maxdepth 1 -printf '%f\n' > "$work/top.txt"
+            test "$(wc -l < "$work/top.txt")" -eq 9
+            while read -r name; do
+              case "$name" in
+                OpenSSL | cffi | cryptography | pycparser | _cffi_backend.cpython-313-*.so) ;;
+                cffi-*.dist-info | cryptography-*.dist-info | pycparser-*.dist-info | pyopenssl-*.dist-info) ;;
+                *)
+                  echo "unexpected $site/$name" >&2
+                  exit 1
+                  ;;
+              esac
+            done < "$work/top.txt"
+
+            bundled=$(find "$site" -type f \( -path '*.libs/*' -o -name 'libssl*' -o -name 'libcrypto*' -o -name 'libffi*' \))
+            test -z "$bundled"
+            readelf -d "$site"/cryptography/hazmat/bindings/_rust.abi3.so | grep -F '[libssl.so.3]'
+            readelf -d "$site"/cryptography/hazmat/bindings/_rust.abi3.so | grep -F '[libcrypto.so.3]'
+            readelf -d "$site"/_cffi_backend.cpython-*.so | grep -F '[libffi.so.8]'
+
+            PYTHONPATH="$site" "$py" - << 'PY'
+            import importlib.metadata as md
+            want = {"cryptography": "51.0.1", "pyOpenSSL": "26.5.1",
+                    "cffi": "2.1.1", "pycparser": "3.12"}
+            for name, version in want.items():
+                assert md.version(name) == version, (name, md.version(name), version)
+            from cryptography.hazmat.backends.openssl import backend
+            import OpenSSL.crypto
+            print(backend.openssl_version_text(), OpenSSL.__version__)
+            PY
+
+            "$py" -m compileall -q --invalidation-mode unchecked-hash -s "${target.dir}" "$site"
+
+            src="$work/cryptography"
+            mkdir -p "$src"
+            tar -xzf "${source.dir}/sdists/cryptography.tar.gz" --strip-components=1 -C "$src"
+            host=$(rustc -vV | sed -n 's/^host: //p')
+            lock="${source.dir}/rust-crates/cryptography/Cargo.lock"
+            lic="${target.dir}/usr/share/licenses/prow-crier-cloudsdk-crypto"
+            "$py" -I - "$src" "$lock" "$host" "$lic/crates" << 'PY'
+            import json, pathlib, shutil, subprocess, sys, tomllib
+            src, out, target, licdir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], pathlib.Path(sys.argv[4])
+            manifest = src / tomllib.loads((src / "pyproject.toml").read_text())["tool"]["maturin"]["manifest-path"]
+            def cargo(*args):
+                return subprocess.run(["cargo", *args, "--manifest-path", str(manifest)], check=True, capture_output=True, text=True).stdout
+            tree = cargo("tree", "--locked", "--target", target, "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}")
+            linked = {tuple(line.split()[:2]) for line in tree.splitlines() if line.strip() and " (/" not in line}
+            meta = json.loads(cargo("metadata", "--locked", "--format-version", "1", "--filter-platform", target))
+            byid = {(p["name"], "v" + p["version"]): p for p in meta["packages"] if p.get("source")}
+            lock = tomllib.loads((src / "Cargo.lock").read_text())
+            pkgs = [p for p in lock["package"] if "source" in p and (p["name"], "v" + p["version"]) in linked]
+            if not pkgs or len(pkgs) != len(linked):
+                sys.exit(f"cargo tree lists {sorted(linked)}, Cargo.lock has {len(pkgs)} of them")
+            text = f"version = {lock.get('version', 3)}\n"
+            index = []
+            for p in pkgs:
+                text += f'\n[[package]]\nname = "{p["name"]}"\nversion = "{p["version"]}"\nsource = "{p["source"]}"\n'
+                text += f'checksum = "{p["checksum"]}"\n' if "checksum" in p else ""
+                m = byid[(p["name"], "v" + p["version"])]
+                root = pathlib.Path(m["manifest_path"]).parent
+                files = sorted(f for f in root.iterdir() if f.is_file() and f.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE")))
+                dest = licdir / f'{p["name"]}-{p["version"]}'
+                dest.mkdir(parents=True)
+                for f in files:
+                    shutil.copyfile(f, dest / f.name)
+                index.append(f'{p["name"]} {p["version"]} {m.get("license") or "-"} {len(files)}')
+                if not files and not m.get("license"):
+                    sys.exit(f'{p["name"]} {p["version"]} has neither a licence file nor a licence expression')
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text)
+            (licdir / "CRATES").write_text("# crate version licence-expression licence-files\n" + "\n".join(index) + "\n")
+            print("\n".join(index))
+            PY
+
+            for d in cryptography pyopenssl cffi pycparser; do
+              compgen -G "$site/$d-*.dist-info/licenses/*" > /dev/null || compgen -G "$site/$d-*.dist-info/LICENSE*" > /dev/null \
+                || {
+                  ls -R "$site"/*.dist-info >&2
+                  echo "no licence file in the $d dist-info" >&2
+                  exit 1
+                }
+            done
+            find "$lic" -type f -exec chmod 0644 {} +
+            rm -rf "$work"
+        - name: rust crates in the cryptography extension sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: rust-cargo-lock-cataloger
+            prefix: prow-crier-cloudsdk-crypto-rust-crates
+            source: ${source.dir}/rust-crates
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/prow-crier-cloudsdk-crypto-rust-crates "${target.dir}/opt/docker/sbom/"
+        - uses: dhi/build-pkg:0
+          with:
+            deb:
+              depends:
+                - libssl3t64
+                - libgcc-s1
+                - libffi8
+                - libc6
+            depends:
+              - python-3.13
+            description: cryptography, pyOpenSSL and cffi for the Cloud SDK in the Prow crier FIPS images, built against the system OpenSSL
+            files:
+              - usr/lib/python3.13/site-packages
+              - usr/share/licenses/prow-crier-cloudsdk-crypto
+              - opt/docker/sbom/prow-crier-cloudsdk-crypto-rust-crates
+            formats:
+              - deb
+            license: (Apache-2.0 OR BSD-3-Clause) AND Apache-2.0 AND MIT-0 AND BSD-3-Clause AND MIT
+            name: prow-crier-cloudsdk-crypto
+            rel: 0
+            url: https://github.com/pyca/cryptography
+            version: 51.0.1
+      paths:
+        - type: file
+          path: ${source.dir}/build-requirements.txt
+          uid: 0
+          gid: 0
+          source: package/main/prow-crier/debian-13/build-requirements.txt
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/

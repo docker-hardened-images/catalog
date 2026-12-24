@@ -1,0 +1,436 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-prow-crier
+variant: runtime
+tags:
+  - 2026.12.23-alpine3.24
+  - 2026.12.23-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 6bd4a074dfe4dedbd4d4e2339abb69ef08e1d730
+  GOLANG_UPSTREAM_VERSION: 1.27.5
+  GOLANG_VERSION: 1.27.5-r3
+  KUBELOGIN_COMMIT_SHA: f341e3167eb2c077fd95f73b3c454236262299ce
+  KUBELOGIN_VERSION: 0.2.22
+  PACKAGE_NAME: prow-crier
+  PROW_GO_VERSION: 0.0.0-20261223174812-6bd4a074dfe4
+  PROW_VERSION: v20261223-6bd4a074d
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "2026.12"
+  SEMVER_MAJOR_VERSION: "2026"
+  SEMVER_VERSION: 2026.12.23
+  VERSION: 2026.12.23
+  X_NET_VERSION: v0.64.0
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: prow-crier
+      work-dir: /go/src/sigs.k8s.io/prow
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - ca-certificates-bundle
+          - golang-1.27=1.27.5-r3
+          - golang-1.27-oci-config=1.27.5-r3
+        files:
+          - url: git+https://github.com/kubernetes-sigs/prow.git#6bd4a074dfe4dedbd4d4e2339abb69ef08e1d730
+            checksum: 6bd4a074dfe4dedbd4d4e2339abb69ef08e1d730
+            path: /go/src/sigs.k8s.io/prow
+            spdx:
+              name: prow
+              version: 2026.12.23
+              packages:
+                - name: prow
+                  purl: pkg:golang/sigs.k8s.io/prow@0.0.0-20261223174812-6bd4a074dfe4
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: git+https://github.com/Azure/kubelogin.git#v0.2.22
+            checksum: f341e3167eb2c077fd95f73b3c454236262299ce
+            path: /go/src/github.com/Azure/kubelogin
+            spdx:
+              name: kubelogin
+              version: 0.2.22
+              packages:
+                - name: kubelogin
+                  purl: pkg:golang/github.com/Azure/kubelogin@0.2.22
+                  license: MIT
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update prow go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            pin-only: true
+        - name: update kubelogin go dependencies
+          uses: go/bump@v3
+          work-dir: /go/src/github.com/Azure/kubelogin
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            pin-only: true
+        - name: fetch prow modules
+          uses: go/hermetic@v1
+        - name: test crier
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go test ./cmd/crier/... ./pkg/crier/...
+        - name: build crier
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -s
+              - -w
+              - -X=sigs.k8s.io/prow/pkg/version.Version=v20261223-6bd4a074d
+              - -X=sigs.k8s.io/prow/pkg/version.Name=crier
+            output: ${target.dir}/usr/bin/crier
+            packages: ./cmd/crier
+        - name: build crier dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -X=sigs.k8s.io/prow/pkg/version.Version=v20261223-6bd4a074d
+              - -X=sigs.k8s.io/prow/pkg/version.Name=crier
+            output: ${target.dir}/usr/bin/crier-dev
+            packages: ./cmd/crier
+            strip: false
+        - name: stage crier licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/sigs.k8s.io/prow
+            bin=${target.dir}/usr/bin/crier
+            lic=${target.dir}/usr/share/licenses/prow-crier
+
+            test -s "$src/LICENSE"
+            grep -q 'Apache License' "$src/LICENSE"
+            test "$(go env GOVERSION)" = "go1.27.5"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+
+            go version -m "$bin" | awk '$1=="dep"{print $2, $3}' | sort -u > /tmp/crier-bin-mods.txt
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' ./cmd/crier \
+              | awk 'NF' | sort -u > /tmp/crier-mod-dirs.txt
+            awk '{print $1, $2}' /tmp/crier-mod-dirs.txt | sort -u > /tmp/crier-list-mods.txt
+            test -s /tmp/crier-bin-mods.txt
+            diff /tmp/crier-bin-mods.txt /tmp/crier-list-mods.txt
+
+            mkdir -p "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 /go/src/go-license/LICENSE "$lic/third_party/go/LICENSE"
+
+            while read -r path version dir; do
+              test -n "$dir"
+              test -d "$dir"
+              find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) \
+                ! -name '*.go' > /tmp/found.txt
+              if [ ! -s /tmp/found.txt ]; then
+                echo "no license files for $path $version" >&2
+                exit 1
+              fi
+              mkdir -p "$lic/third_party/$path"
+              while read -r f; do
+                install -m 0644 "$f" "$lic/third_party/$path/"
+              done < /tmp/found.txt
+            done < /tmp/crier-mod-dirs.txt
+
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}} {{$.Dir}}{{end}}{{end}}' ./cmd/crier \
+              | awk 'NF' | sort -u > /tmp/crier-pkg-dirs.txt
+            : > /tmp/crier-narrower.txt
+            while read -r path mdir pdir; do
+              d=$pdir
+              while [ "$d" != "$mdir" ]; do
+                case "$d" in
+                  "$mdir"/*) ;;
+                  *) echo "$pdir is not below $mdir" >&2; exit 1 ;;
+                esac
+                rel=$(printf '%s\n' "$d" | awk -v m="$mdir/" '{print substr($0, length(m) + 1)}')
+                find "$d" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) \
+                  ! -name '*.go' > /tmp/found.txt
+                while read -r f; do
+                  mkdir -p "$lic/third_party/$path/$rel"
+                  install -m 0644 "$f" "$lic/third_party/$path/$rel/"
+                  echo "$path/$rel/$(basename "$f")" >> /tmp/crier-narrower.txt
+                done < /tmp/found.txt
+                d=$(dirname "$d")
+              done
+            done < /tmp/crier-pkg-dirs.txt
+            sort -u /tmp/crier-narrower.txt
+
+            test "$(find "$lic/third_party" -mindepth 1 -type f | wc -l)" -gt "$(wc -l < /tmp/crier-list-mods.txt)"
+            cp -a "$lic" "${target.dir}/usr/share/licenses/prow-crier-dev"
+        - name: fetch kubelogin modules
+          uses: go/hermetic@v1
+          work-dir: /go/src/github.com/Azure/kubelogin
+        - name: test kubelogin
+          work-dir: /go/src/github.com/Azure/kubelogin
+          runs: |
+            set -eux -o pipefail
+
+            go list ./... > /tmp/kubelogin-all-pkgs.txt
+            grep -v -x -e github.com/Azure/kubelogin/pkg/internal/pop -e github.com/Azure/kubelogin/pkg/internal/pop/cache \
+              /tmp/kubelogin-all-pkgs.txt > /tmp/kubelogin-test-pkgs.txt
+            test "$(wc -l < /tmp/kubelogin-all-pkgs.txt)" -eq "$(($(wc -l < /tmp/kubelogin-test-pkgs.txt) + 2))"
+            CGO_ENABLED=0 go test $(cat /tmp/kubelogin-test-pkgs.txt)
+            CGO_ENABLED=0 go vet ./pkg/internal/pop ./pkg/internal/pop/cache
+        - name: build kubelogin
+          uses: go/build@v1
+          work-dir: /go/src/github.com/Azure/kubelogin
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -X=main.gitTag=v0.2.22
+            output: ${target.dir}/usr/bin/kubelogin
+            packages: .
+        - name: stage kubelogin licenses
+          work-dir: /go/src/github.com/Azure/kubelogin
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/Azure/kubelogin
+            bin=${target.dir}/usr/bin/kubelogin
+            lic=${target.dir}/usr/share/licenses/prow-crier-kubelogin
+
+            test -s "$src/LICENSE"
+            grep -q 'MIT License' "$src/LICENSE"
+            test "$(go env GOVERSION)" = "go1.27.5"
+
+            go version -m "$bin" | awk '$1=="dep"{print $2, $3}' | sort -u > /tmp/kubelogin-bin-mods.txt
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' . \
+              | awk 'NF' | sort -u > /tmp/kubelogin-mod-dirs.txt
+            awk '{print $1, $2}' /tmp/kubelogin-mod-dirs.txt | sort -u > /tmp/kubelogin-list-mods.txt
+            test -s /tmp/kubelogin-bin-mods.txt
+            diff /tmp/kubelogin-bin-mods.txt /tmp/kubelogin-list-mods.txt
+
+            mkdir -p "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 /go/src/go-license/LICENSE "$lic/third_party/go/LICENSE"
+
+            while read -r path version dir; do
+              test -n "$dir"
+              test -d "$dir"
+              find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) \
+                ! -name '*.go' > /tmp/found.txt
+              if [ ! -s /tmp/found.txt ]; then
+                echo "no license files for $path $version" >&2
+                exit 1
+              fi
+              mkdir -p "$lic/third_party/$path"
+              while read -r f; do
+                install -m 0644 "$f" "$lic/third_party/$path/"
+              done < /tmp/found.txt
+            done < /tmp/kubelogin-mod-dirs.txt
+
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}} {{$.Dir}}{{end}}{{end}}' . \
+              | awk 'NF' | sort -u > /tmp/kubelogin-pkg-dirs.txt
+            : > /tmp/kubelogin-narrower.txt
+            while read -r path mdir pdir; do
+              d=$pdir
+              while [ "$d" != "$mdir" ]; do
+                case "$d" in
+                  "$mdir"/*) ;;
+                  *) echo "$pdir is not below $mdir" >&2; exit 1 ;;
+                esac
+                rel=$(printf '%s\n' "$d" | awk -v m="$mdir/" '{print substr($0, length(m) + 1)}')
+                find "$d" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) \
+                  ! -name '*.go' > /tmp/found.txt
+                while read -r f; do
+                  mkdir -p "$lic/third_party/$path/$rel"
+                  install -m 0644 "$f" "$lic/third_party/$path/$rel/"
+                  echo "$path/$rel/$(basename "$f")" >> /tmp/kubelogin-narrower.txt
+                done < /tmp/found.txt
+                d=$(dirname "$d")
+              done
+            done < /tmp/kubelogin-pkg-dirs.txt
+            sort -u /tmp/kubelogin-narrower.txt
+
+            test "$(find "$lic/third_party" -mindepth 1 -type f | wc -l)" -gt "$(wc -l < /tmp/kubelogin-list-mods.txt)"
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            for pkg in golang-1.27 golang-1.27-oci-config; do
+              version=$(awk -v pkg="$pkg" '/^P:/{name=substr($0,3)} /^V:/ && name==pkg{print substr($0,3)}' /lib/apk/db/installed)
+              test "$version" = '1.27.5-r3'
+              printf '%s=%s\n' "$pkg" "$version"
+            done
+
+            bindir=${target.dir}/usr/bin
+            for b in crier crier-dev kubelogin; do
+              test -x "$bindir/$b"
+              go version -m "$bindir/$b" > "/tmp/$b.info"
+              awk -v want='go1.27.5' 'NR==1 {print; exit ($NF != want)}' "/tmp/$b.info"
+              awk -v want='v0.64.0' '$1=="dep" && $2=="golang.org/x/net" && $3==want {print; found=1} END {exit !found}' "/tmp/$b.info"
+            done
+
+            for b in crier crier-dev; do
+              awk -v bin="$b" '
+                cloud && $1 == "=>" { replaced = 1 }
+                { cloud = ($1 == "dep" && $2 == "gocloud.dev") }
+                cloud {
+                  print
+                  version = $3
+                  sub(/\+incompatible$/, "", version)
+                  if (version !~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$/) next
+                  split(substr(version, 2), parts, /[.-]/)
+                  fixed = (parts[1] > 0 || parts[2] > 50 ||
+                           (parts[2] == 50 && (parts[3] > 0 || version !~ /-/)))
+                }
+                END {
+                  if (!fixed || replaced) {
+                    print bin ": expected unreplaced gocloud.dev >= v0.50.0" > "/dev/stderr"
+                    exit 1
+                  }
+                }
+              ' "/tmp/$b.info"
+            done
+
+            grep -qF -- '-trimpath=true' /tmp/crier.info
+            grep -qF -- '-trimpath=true' /tmp/kubelogin.info
+            grep -qaF -- 'v20261223-6bd4a074d' "$bindir/crier"
+            "$bindir/kubelogin" --version | grep -F -- 'v0.2.22'
+
+            if grep -qF -- '-trimpath=true' /tmp/crier-dev.info; then
+              echo "crier-dev must not be built with -trimpath" >&2
+              exit 1
+            fi
+            devld=$(awk '$1=="build" && $2 ~ /^-ldflags=/' /tmp/crier-dev.info)
+            echo "$devld" | grep -qF -- '-X=sigs.k8s.io/prow/pkg/version.Version=v20261223-6bd4a074d'
+            echo "$devld" | grep -qF -- '-X=sigs.k8s.io/prow/pkg/version.Name=crier'
+            if echo "$devld" | tr ' "' '\n\n' | grep -qxE -- '-s|-w|-ldflags=-s|-ldflags=-w'; then
+              echo "crier-dev must not be stripped" >&2
+              exit 1
+            fi
+
+            awk '$1=="dep"{print $2, $3}' /tmp/crier.info > /tmp/crier-deps.txt
+            awk '$1=="dep"{print $2, $3}' /tmp/crier-dev.info > /tmp/crier-dev-deps.txt
+            diff /tmp/crier-deps.txt /tmp/crier-dev-deps.txt
+
+            for b in crier crier-dev kubelogin; do
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=v1\.0\.0' "/tmp/$b.info"
+                grep -qE '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=.*fips140=on' "/tmp/$b.info"
+                grep -qF -- '-tags=fips140v1.0' "/tmp/$b.info"
+              elif grep -qE 'GOFIPS140|fips140=on|fips140v1' "/tmp/$b.info"; then
+                echo "$b must not be a FIPS build" >&2
+                exit 1
+              fi
+            done
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            grep -qF '"pkg:golang/sigs.k8s.io/prow@0.0.0-20261223174812-6bd4a074dfe4"' /opt/docker/sbom/prow/.spdx.prow.json
+            grep -qF '"pkg:golang/github.com/Azure/kubelogin@0.2.22"' /opt/docker/sbom/kubelogin/.spdx.kubelogin.json
+            for d in sbom sbom-dev; do
+              mkdir -p "${target.dir}/opt/docker/$d/crier"
+              cp -a /opt/docker/sbom/prow/. "${target.dir}/opt/docker/$d/crier/"
+            done
+            mkdir -p "${target.dir}/opt/docker/sbom/kubelogin"
+            cp -a /opt/docker/sbom/kubelogin/. "${target.dir}/opt/docker/sbom/kubelogin/"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!prow-crier-dev'
+                - '!prow-crier-fips'
+                - '!prow-crier-fips-dev'
+            commit: 6bd4a074dfe4dedbd4d4e2339abb69ef08e1d730
+            conflicts:
+              - prow-crier-dev
+              - prow-crier-fips
+              - prow-crier-fips-dev
+            description: Prow crier, the controller that reports ProwJob state changes to GitHub, Gerrit, Slack, Pub/Sub and blob storage
+            files:
+              - usr/bin/crier
+              - usr/share/licenses/prow-crier
+              - opt/docker/sbom/crier
+            formats:
+              - apk
+              - deb
+            license: Apache-2.0
+            name: prow-crier
+            rel: 0
+            replaces:
+              - prow-crier-dev
+              - prow-crier-fips
+              - prow-crier-fips-dev
+            subpackages:
+              - apk:
+                  depends:
+                    - '!prow-crier'
+                    - '!prow-crier-fips'
+                    - '!prow-crier-fips-dev'
+                conflicts:
+                  - prow-crier
+                  - prow-crier-fips
+                  - prow-crier-fips-dev
+                depends: []
+                description: Prow crier, unstripped build with symbols and DWARF
+                files:
+                  - path: usr/bin/crier
+                    source: usr/bin/crier-dev
+                  - path: usr/share/licenses/prow-crier-dev
+                  - path: opt/docker/sbom/crier
+                    source: opt/docker/sbom-dev/crier
+                name: prow-crier-dev
+                replaces:
+                  - prow-crier
+                  - prow-crier-fips
+                  - prow-crier-fips-dev
+            url: https://github.com/kubernetes-sigs/prow
+            version: 2026.12.23
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!prow-crier-kubelogin-fips'
+            commit: f341e3167eb2c077fd95f73b3c454236262299ce
+            conflicts:
+              - prow-crier-kubelogin-fips
+            description: Azure kubelogin, the client-go credential plugin for AKS build clusters used by Prow crier
+            files:
+              - usr/bin/kubelogin
+              - usr/share/licenses/prow-crier-kubelogin
+              - opt/docker/sbom/kubelogin
+            formats:
+              - apk
+              - deb
+            license: MIT
+            name: prow-crier-kubelogin
+            rel: 0
+            replaces:
+              - prow-crier-kubelogin-fips
+            url: https://github.com/Azure/kubelogin
+            version: 2026.12.23
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
