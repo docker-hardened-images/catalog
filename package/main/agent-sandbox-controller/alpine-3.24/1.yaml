@@ -1,0 +1,300 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-agent-sandbox-controller
+variant: runtime
+tags:
+  - 1.0.15-alpine3.24
+  - 1.0.15-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: ad761ce1c5272ec8c3f5074fce2d3374b9ef6dc3
+  GO_RELEASE: 1.27.5
+  GOLANG_VERSION: 1.27.5-r3
+  PACKAGE_NAME: agent-sandbox-controller-1
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "1.0"
+  SEMVER_MAJOR_VERSION: "1"
+  SEMVER_VERSION: 1.0.15
+  SHORT_COMMIT_SHA: ad761ce
+  VERSION: 1.0.15
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: agent-sandbox-controller-1
+      work-dir: /go/src/sigs.k8s.io/agent-sandbox
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - mawk
+          - golang-1.27=1.27.5-r3
+          - golang-1.27-oci-config=1.27.5-r3
+        files:
+          - url: git+https://github.com/kubernetes-sigs/agent-sandbox.git#v1.0.15
+            checksum: ad761ce1c5272ec8c3f5074fce2d3374b9ef6dc3
+            path: /go/src/sigs.k8s.io/agent-sandbox
+            spdx:
+              name: agent-sandbox-controller
+              version: 1.0.15
+              packages:
+                - name: agent-sandbox-controller
+                  purl: pkg:golang/sigs.k8s.io/agent-sandbox@1.0.15
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+              export GODEBUG=fips140=on
+            fi
+
+            go test -count=1 -skip '^TestPrometheusImportsStayInMetricsPackage$' \
+              ./internal/... ./controllers/... ./extensions/... ./cmd/agent-sandbox-controller/...
+        - name: build
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s
+              - -w
+              - -X sigs.k8s.io/agent-sandbox/internal/version.gitVersion=v1.0.15
+              - -X sigs.k8s.io/agent-sandbox/internal/version.gitSHA=ad761ce
+              - -X sigs.k8s.io/agent-sandbox/internal/version.buildDate=$(date -ud @${SOURCE_DATE_EPOCH} +'%Y-%m-%dT%H:%M:%SZ')
+            output: ${target.dir}/usr/bin/agent-sandbox-controller
+            packages: ./cmd/agent-sandbox-controller
+        - name: build dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X sigs.k8s.io/agent-sandbox/internal/version.gitVersion=v1.0.15
+              - -X sigs.k8s.io/agent-sandbox/internal/version.gitSHA=ad761ce
+              - -X sigs.k8s.io/agent-sandbox/internal/version.buildDate=$(date -ud @${SOURCE_DATE_EPOCH} +'%Y-%m-%dT%H:%M:%SZ')
+            output: ${target.dir}/usr/bin/agent-sandbox-controller-dev
+            packages: ./cmd/agent-sandbox-controller
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/agent-sandbox-controller
+            devbin=${target.dir}/usr/bin/agent-sandbox-controller-dev
+            test -x "$runtime"
+            test -x "$devbin"
+
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+
+            for f in /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt; do
+              grep -F -- 'CGO_ENABLED=0' "$f"
+              grep -E -- '^[[:space:]]+path[[:space:]]+sigs.k8s.io/agent-sandbox/cmd/agent-sandbox-controller$' "$f"
+            done
+            grep -F -- '-trimpath=true' /tmp/runtime-buildinfo.txt
+
+            if go tool nm "$runtime" > /dev/null 2>&1; then
+              echo "the runtime binary must be stripped" >&2
+              exit 1
+            fi
+            go tool nm "$devbin" > /tmp/dev-nm.txt
+            grep -E -q '[[:space:]]T main[.]main$' /tmp/dev-nm.txt
+            sed -n 's/^[[:space:]]*build[[:space:]]*-ldflags=//p' /tmp/dev-buildinfo.txt | tr -d '"' | tr ' ' '\n' > /tmp/dev-ldflags.txt
+            grep -qxF -e '-X' /tmp/dev-ldflags.txt
+            if grep -xF -e '-s' -e '-w' /tmp/dev-ldflags.txt; then
+              echo "the -dev binary must not be stripped" >&2
+              exit 1
+            fi
+
+            for bin in "$runtime" "$devbin"; do
+              "$bin" -version > /tmp/version.txt
+              grep -F "agent-sandbox-controller, version v1.0.15 (revision: ad761ce)" /tmp/version.txt
+              grep -E 'build date:[[:space:]]+[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' /tmp/version.txt
+            done
+
+            awk '$1=="dep"{print $2, $3}' /tmp/runtime-buildinfo.txt | sort > /tmp/runtime-mods.txt
+            awk '$1=="dep"{print $2, $3}' /tmp/dev-buildinfo.txt | sort > /tmp/dev-mods.txt
+            test -s /tmp/runtime-mods.txt
+            diff /tmp/runtime-mods.txt /tmp/dev-mods.txt
+
+            if [ "false" = "true" ]; then
+              grep -F 'GOFIPS140' /tmp/runtime-buildinfo.txt
+              grep -F 'GOFIPS140' /tmp/dev-buildinfo.txt
+            elif grep -F 'GOFIPS140' /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt; then
+              echo "GOFIPS140 must only be set on the FIPS build" >&2
+              exit 1
+            fi
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/sigs.k8s.io/agent-sandbox
+            runtime=${target.dir}/usr/bin/agent-sandbox-controller
+            lic=${target.dir}/usr/share/licenses/agent-sandbox-controller
+            devlic=${target.dir}/usr/share/licenses/agent-sandbox-controller-dev
+
+            test -s "$src/LICENSE"
+            grep -q 'Apache License' "$src/LICENSE"
+
+            go version -m "$runtime" | awk '$1=="dep"{print $2, $3}' | sort -u > /tmp/bin-mods.txt
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' ./cmd/agent-sandbox-controller \
+              | awk 'NF' | sort -u > /tmp/dep-mods-dirs.txt
+            awk '{print $1, $2}' /tmp/dep-mods-dirs.txt | sort -u > /tmp/dep-mods.txt
+            test -s /tmp/bin-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+
+            test "$(go env GOVERSION)" = "go1.27.5"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+            grep -q 'Additional IP Rights Grant' /go/src/go-license/PATENTS
+
+            install -d "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 /go/src/go-license/LICENSE "$lic/third_party/go/LICENSE"
+            install -m 0644 /go/src/go-license/PATENTS "$lic/third_party/go/PATENTS"
+
+            while read -r path version dir; do
+              test -n "$dir"
+              test -d "$dir"
+              dest="$lic/third_party/$path"
+              install -d "$dest"
+              find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) ! -name '*.go' > /tmp/root-notices.txt
+              if [ ! -s /tmp/root-notices.txt ]; then
+                echo "no license files for $path $version" >&2
+                exit 1
+              fi
+              xargs -r -I{} install -m 0644 {} "$dest/" < /tmp/root-notices.txt
+            done < /tmp/dep-mods-dirs.txt
+
+            go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}|{{.Dir}}|{{$.Dir}}{{end}}{{end}}' ./cmd/agent-sandbox-controller \
+              | awk 'NF' | sort -u > /tmp/pkg-dirs.txt
+            test -s /tmp/pkg-dirs.txt
+            while IFS='|' read -r path moddir pkgdir; do
+              d=$pkgdir
+              while [ "$d" != "$moddir" ]; do
+                case "$d" in
+                  "$moddir"/*) ;;
+                  *)
+                    echo "$pkgdir is not below $moddir" >&2
+                    exit 1
+                    ;;
+                esac
+                rel=$(realpath --relative-to="$moddir" "$d")
+                find "$d" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) ! -name '*.go' > /tmp/nested-notices.txt
+                if [ -s /tmp/nested-notices.txt ]; then
+                  install -d "$lic/third_party/$path/$rel"
+                  xargs -r -I{} install -m 0644 {} "$lic/third_party/$path/$rel/" < /tmp/nested-notices.txt
+                fi
+                d=$(dirname "$d")
+              done
+            done < /tmp/pkg-dirs.txt
+
+            for nested in \
+              k8s.io/apimachinery/third_party/forked/golang/LICENSE \
+              k8s.io/apimachinery/third_party/forked/golang/PATENTS \
+              k8s.io/utils/third_party/forked/golang/LICENSE \
+              k8s.io/utils/third_party/forked/golang/PATENTS \
+              k8s.io/utils/third_party/forked/golang/btree/LICENSE \
+              k8s.io/utils/internal/third_party/forked/golang/LICENSE \
+              k8s.io/utils/internal/third_party/forked/golang/PATENTS \
+              k8s.io/kube-openapi/pkg/internal/third_party/go-json-experiment/json/LICENSE \
+              k8s.io/kube-openapi/pkg/validation/spec/LICENSE \
+              github.com/prometheus/client_golang/internal/github.com/golang/gddo/LICENSE; do
+              test -s "$lic/third_party/$nested"
+            done
+
+            test -s "$lic/LICENSE"
+            grep -q 'Apache License' "$lic/LICENSE"
+
+            install -d "$(dirname "$devlic")"
+            cp -a "$lic" "$devlic"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/agent-sandbox-controller/.spdx.agent-sandbox-controller.json
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/agent-sandbox-controller "${target.dir}/opt/docker/sbom/"
+            cp -a "${target.dir}/opt/docker/sbom/agent-sandbox-controller" "${target.dir}/opt/docker/sbom/agent-sandbox-controller-dev"
+            test -s "${target.dir}/opt/docker/sbom/agent-sandbox-controller/.spdx.agent-sandbox-controller.json"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!agent-sandbox-controller-1-dev'
+                - '!agent-sandbox-controller-1-fips'
+                - '!agent-sandbox-controller-1-fips-dev'
+            commit: ad761ce1c5272ec8c3f5074fce2d3374b9ef6dc3
+            deb:
+              conflicts:
+                - agent-sandbox-controller-1-dev
+                - agent-sandbox-controller-1-fips
+                - agent-sandbox-controller-1-fips-dev
+            description: Agent Sandbox controller, reconciles Sandbox resources into a Pod, headless Service and storage for isolated agent workloads
+            files:
+              - usr/bin/agent-sandbox-controller
+              - usr/share/licenses/agent-sandbox-controller
+              - opt/docker/sbom/agent-sandbox-controller
+            license: Apache-2.0
+            name: agent-sandbox-controller-1
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!agent-sandbox-controller-1'
+                    - '!agent-sandbox-controller-1-fips'
+                    - '!agent-sandbox-controller-1-fips-dev'
+                deb:
+                  conflicts:
+                    - agent-sandbox-controller-1
+                    - agent-sandbox-controller-1-fips
+                    - agent-sandbox-controller-1-fips-dev
+                description: Agent Sandbox controller debug build
+                files:
+                  - path: usr/bin/agent-sandbox-controller
+                    source: usr/bin/agent-sandbox-controller-dev
+                  - path: usr/share/licenses/agent-sandbox-controller
+                    source: usr/share/licenses/agent-sandbox-controller-dev
+                  - path: opt/docker/sbom/agent-sandbox-controller
+                    source: opt/docker/sbom/agent-sandbox-controller-dev
+                name: agent-sandbox-controller-1-dev
+            url: https://github.com/kubernetes-sigs/agent-sandbox
+            version: 1.0.15
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
