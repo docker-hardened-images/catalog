@@ -1,41 +1,43 @@
 ## How to use this image
 
-All examples in this guide use the public image. If you’ve mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
-
-For example:
-
-- Public image: `dhi.io/<repository>:<tag>`
-- Mirrored image: `<your-namespace>/dhi-<repository>:<tag>`
-
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+For non-FIPS variants, authenticate with `docker login dhi.io`. If you mirror the non-FIPS image to your Docker Hub
+namespace, replace `dhi.io/metrics-server` with `<your-namespace>/dhi-metrics-server`. For FIPS variants, follow the
+[FIPS access instructions](#use-the-debian-fips-variants) below instead.
 
 This image runs the `metrics-server` binary, a scalable, efficient source of container resource metrics for Kubernetes
 built-in autoscaling pipelines. It collects resource metrics from Kubelets and exposes them in Kubernetes apiserver
 through Metrics API for use by Horizontal Pod Autoscaler and Vertical Pod Autoscaler.
 
-For the following examples, replace `<tag>` with the image variant you want to run. To confirm the correct namespace and
-repository name of the mirrored repository, select **View in repository**.
+Run the following command to display version information for the Debian runtime image:
 
-Run the following command to display version information.
-
-```
-$ docker run --rm dhi.io/metrics-server:<tag> --version
+```bash
+docker run --rm dhi.io/metrics-server:0-debian13 --version
 ```
 
 ### Using Helm (Recommended)
 
-The easiest way to deploy Metrics Server is using the official Helm chart:
+The easiest way to deploy Metrics Server is using the official Helm chart. Create a
+[registry pull secret](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/) named
+`dhi-io-pull-secret` in `kube-system` with credentials for `dhi.io`. Logging in with Docker on your workstation does not
+give the cluster those credentials. If you use a mirrored repository instead, use a pull secret for that registry.
+
+The chart generates a serving certificate for the Metrics Server Service and configures the APIService to verify it
+against the chart-generated CA.
 
 ```bash
 # Add the metrics-server Helm repository
 helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
 helm repo update
 
-# Install metrics-server with the DHI image
+# Install metrics-server with the non-FIPS Debian runtime image
 helm install metrics-server metrics-server/metrics-server \
+  --version 3.14.0 \
   --set image.repository=dhi.io/metrics-server \
-  --set <tag> \
+  --set-string image.tag=0-debian13 \
+  --set-string 'imagePullSecrets[0].name=dhi-io-pull-secret' \
+  --set tls.type=helm \
+  --set apiService.insecureSkipTLSVerify=false \
+  --set securityContext.runAsUser=65532 \
   --namespace kube-system
 ```
 
@@ -57,6 +59,45 @@ kubectl top pods -A
 instructions, configuration options, and integration with Prometheus and other monitoring systems, refer to the official
 documentation at https://github.com/kubernetes-sigs/metrics-server
 
+### Use the Debian FIPS variants
+
+FIPS variants require a Docker Hardened Images Select or Enterprise subscription. They are not pulled from `dhi.io`:
+[mirror the repository](https://docs.docker.com/dhi/how-to/mirror/) to your entitled Docker Hub namespace first. Use
+**View in repository** to find the mirrored repository name, and sign in to Docker Hub with an account that can pull
+from it. Replace `your-namespace/dhi-metrics-server` with the actual mirrored repository.
+
+```bash
+docker login
+MIRROR_IMAGE=your-namespace/dhi-metrics-server
+docker run --rm "${MIRROR_IMAGE}:0.9.2-debian13-fips" --version
+docker run --rm "${MIRROR_IMAGE}:0.9.2-debian13-fips-dev" --version
+```
+
+To deploy the FIPS runtime image instead of the non-FIPS image, use the same Helm chart repository setup above. Create a
+[registry pull secret](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/) in
+`kube-system` with credentials that can pull from the mirror. Set `PULL_SECRET` to the name of that secret:
+
+```bash
+PULL_SECRET=dhi-pull-secret
+helm install metrics-server metrics-server/metrics-server \
+  --version 3.14.0 \
+  --set-string "image.repository=${MIRROR_IMAGE}" \
+  --set-string image.tag=0.9.2-debian13-fips \
+  --set-string "imagePullSecrets[0].name=${PULL_SECRET}" \
+  --set tls.type=helm \
+  --set apiService.insecureSkipTLSVerify=false \
+  --set securityContext.runAsUser=65532 \
+  --namespace kube-system
+```
+
+### TLS with FIPS variants
+
+Use FIPS-compatible certificates and TLS settings for the Kubernetes API server, the kubelets, clients of the Metrics
+Server API, and any HTTPS audit webhook configured with `--audit-webhook-config-file`. For example, use ECDSA P-256
+certificates and TLS 1.2 with ECDHE and AES-GCM, or TLS 1.3 with a supported NIST curve and AES-GCM. A peer that offers
+only ChaCha20-Poly1305 cannot negotiate with the Go FIPS TLS implementation. Keep certificate verification enabled and
+configure the appropriate CAs for your cluster.
+
 ## Image variants
 
 Docker Hardened Images come in different variants depending on their intended use. Image variants are identified by
@@ -76,9 +117,9 @@ their tag.
   - Include a shell and package manager
   - Are used to build or compile applications
 
-- FIPS variants include `fips` in the variant name and tag. These variants use cryptographic modules that have been
-  validated under FIPS 140, a U.S. government standard for secure cryptographic operations. For example, usage of MD5
-  fails in FIPS variants.
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
 
 To view the image variants and get more information about them, select the **Tags** tab for this repository, and then
 select a tag.
