@@ -1,0 +1,1645 @@
+Subject: Upgrade data-prepper to Spring Framework 7 and Jakarta annotations
+Origin: DHI-internal (data-prepper Spring 7 migration)
+CVE: CVE-2026-47889
+CVE: CVE-2026-59281
+CVE: CVE-2026-59282
+Base-Tree: git https://github.com/opensearch-project/data-prepper cbc9dc33faf466ff1609cadab6373a1bf191d4b9
+Verify: cmd `dhi def test package/main/data-prepper/debian-13/2.yaml` expect "PASS"
+Forwarded: not-needed (DHI Spring pin and API adaptation; applies after spring6-runtime.patch)
+Drop-When: never: re-check on each Spring bump; drop once upstream moves to Spring Framework 7
+
+Spring Framework 6.2.19 has no fixed release for CVE-2026-47889, CVE-2026-59281
+or CVE-2026-59282. Spring Framework 7.0.9 is the first fixed release. This patch
+moves the Spring version catalogs to 7.0.9 and makes the source changes that
+Spring 7 requires:
+
+- Spring 7 no longer honours javax.inject annotations. Every javax.inject import
+  is changed to jakarta.inject, and the build files depend on
+  jakarta.inject:jakarta.inject-api:2.0.1 instead of javax.inject:javax.inject:1.
+  Without this, @Inject constructors are ignored and the DimensionalTimeSliceCrawler
+  bean fails with "No default constructor found".
+- Spring 7 registers only the Jakarta lifecycle annotations. Migrate
+  @PostConstruct and @PreDestroy to jakarta.annotation so Spring starts Felix,
+  applies extensions, and invokes the shutdown hooks.
+- UriComponentsBuilder.fromHttpUrl was removed. Call sites use fromUriString.
+- HttpHeaders no longer implements Map. containsKey becomes containsHeader, and
+  Map views are taken with asMultiValueMap().
+- HttpClientErrorException.getRawStatusCode was removed. Use getStatusCode().value().
+
+Verified on the patched tree: full compileJava and compileTestJava pass on
+JDK 17, and the full test suite passes except three WireMock tests that also fail
+on the tree without this patch (no Jetty 11 on the test classpath).
+
+diff --git a/data-prepper-core/build.gradle b/data-prepper-core/build.gradle
+index 4e28c4d..9529f21 100644
+--- a/data-prepper-core/build.gradle
++++ b/data-prepper-core/build.gradle
+@@ -52,8 +52,8 @@ dependencies {
+     implementation platform('org.apache.logging.log4j:log4j-bom:2.26.0')
+     implementation 'org.apache.logging.log4j:log4j-core'
+     implementation 'org.apache.logging.log4j:log4j-slf4j2-impl'
+-    implementation 'javax.inject:javax.inject:1'
+-    implementation 'javax.annotation:javax.annotation-api:1.3.2'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
++    implementation 'jakarta.annotation:jakarta.annotation-api:3.0.0'
+     implementation(libs.spring.core) {
+         exclude group: 'commons-logging', module: 'commons-logging'
+     }
+diff --git a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/DataPrepper.java b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/DataPrepper.java
+index f48d8ff..dadadf9 100644
+--- a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/DataPrepper.java
++++ b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/DataPrepper.java
+@@ -24,8 +24,8 @@ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ import org.springframework.context.annotation.Lazy;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.LinkedList;
+ import java.util.List;
+ import java.util.Map;
+diff --git a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/acknowledgements/DefaultAcknowledgementSetManager.java b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/acknowledgements/DefaultAcknowledgementSetManager.java
+index ddce738..904fd97 100644
+--- a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/acknowledgements/DefaultAcknowledgementSetManager.java
++++ b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/acknowledgements/DefaultAcknowledgementSetManager.java
+@@ -15,8 +15,8 @@ import org.opensearch.dataprepper.model.acknowledgements.AcknowledgementSet;
+ import org.opensearch.dataprepper.model.acknowledgements.AcknowledgementSetManager;
+ 
+-import javax.annotation.PreDestroy;
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.annotation.PreDestroy;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.util.Objects;
+ import java.util.concurrent.ScheduledExecutorService;
+diff --git a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/peerforwarder/PeerForwarderAppConfig.java b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/peerforwarder/PeerForwarderAppConfig.java
+index e943b16..0f387f1 100644
+--- a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/peerforwarder/PeerForwarderAppConfig.java
++++ b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/peerforwarder/PeerForwarderAppConfig.java
+@@ -26,7 +26,7 @@ import org.springframework.context.annotation.Bean;
+ import org.springframework.context.annotation.Configuration;
+ import org.springframework.context.annotation.Primary;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ 
+ @Configuration
+diff --git a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/peerforwarder/server/PeerForwarderHttpServerProvider.java b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/peerforwarder/server/PeerForwarderHttpServerProvider.java
+index 834f1d5..ff5d181 100644
+--- a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/peerforwarder/server/PeerForwarderHttpServerProvider.java
++++ b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/peerforwarder/server/PeerForwarderHttpServerProvider.java
+@@ -21,7 +21,7 @@ import org.opensearch.dataprepper.plugins.certificate.model.Certificate;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Provider;
++import jakarta.inject.Provider;
+ import java.io.ByteArrayInputStream;
+ import java.nio.charset.StandardCharsets;
+ import java.time.Duration;
+diff --git a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/pipeline/server/DataPrepperServer.java b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/pipeline/server/DataPrepperServer.java
+index 71ebf78..2040a5d 100644
+--- a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/pipeline/server/DataPrepperServer.java
++++ b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/pipeline/server/DataPrepperServer.java
+@@ -20,8 +20,8 @@ import org.slf4j.LoggerFactory;
+ import org.springframework.beans.factory.annotation.Autowired;
+ 
+ import javax.annotation.Nullable;
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ 
+diff --git a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/pipeline/server/HttpServerProvider.java b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/pipeline/server/HttpServerProvider.java
+index 1891bbb..d182417 100644
+--- a/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/pipeline/server/HttpServerProvider.java
++++ b/data-prepper-core/src/main/java/org/opensearch/dataprepper/core/pipeline/server/HttpServerProvider.java
+@@ -17,8 +17,8 @@ import org.opensearch.dataprepper.core.parser.model.DataPrepperConfiguration;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import javax.net.ssl.SSLContext;
+ import javax.net.ssl.SSLParameters;
+ import java.io.IOException;
+diff --git a/data-prepper-event/build.gradle b/data-prepper-event/build.gradle
+index 5dc39d9..1bebee3 100644
+--- a/data-prepper-event/build.gradle
++++ b/data-prepper-event/build.gradle
+@@ -11,7 +11,7 @@ group = 'org.opensearch.dataprepper.core'
+ 
+ dependencies {
+     implementation project(':data-prepper-api')
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+     implementation 'javax.annotation:javax.annotation-api:1.3.2'
+     implementation(libs.spring.core) {
+         exclude group: 'commons-logging', module: 'commons-logging'
+diff --git a/data-prepper-event/src/main/java/org/opensearch/dataprepper/event/DefaultEventFactory.java b/data-prepper-event/src/main/java/org/opensearch/dataprepper/event/DefaultEventFactory.java
+index 9705d3a..1ea0afb 100644
+--- a/data-prepper-event/src/main/java/org/opensearch/dataprepper/event/DefaultEventFactory.java
++++ b/data-prepper-event/src/main/java/org/opensearch/dataprepper/event/DefaultEventFactory.java
+@@ -9,8 +9,8 @@ import org.opensearch.dataprepper.model.event.BaseEventBuilder;
+ import org.opensearch.dataprepper.model.event.Event;
+ import org.opensearch.dataprepper.model.event.EventFactory;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.Collection;
+ import java.util.Map;
+ import java.util.stream.Collectors;
+diff --git a/data-prepper-event/src/main/java/org/opensearch/dataprepper/event/EventFactoryApplicationConfiguration.java b/data-prepper-event/src/main/java/org/opensearch/dataprepper/event/EventFactoryApplicationConfiguration.java
+index c5a0401..8cf0ba2 100644
+--- a/data-prepper-event/src/main/java/org/opensearch/dataprepper/event/EventFactoryApplicationConfiguration.java
++++ b/data-prepper-event/src/main/java/org/opensearch/dataprepper/event/EventFactoryApplicationConfiguration.java
+@@ -11,7 +11,7 @@ import org.springframework.context.annotation.Bean;
+ import org.springframework.context.annotation.Configuration;
+ import org.springframework.context.annotation.Primary;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Configuration
+ class EventFactoryApplicationConfiguration {
+diff --git a/data-prepper-expression/build.gradle b/data-prepper-expression/build.gradle
+index 6cc1077..d4af998 100644
+--- a/data-prepper-expression/build.gradle
++++ b/data-prepper-expression/build.gradle
+@@ -21,7 +21,7 @@ dependencies {
+         exclude group: 'org.glassfish', module: 'javax.json'
+     }
+     implementation project(':data-prepper-api')
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+     implementation(libs.spring.core) {
+         exclude group: 'commons-logging', module: 'commons-logging'
+     }
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/AndOperator.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/AndOperator.java
+index 80f30aa..54a56fa 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/AndOperator.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/AndOperator.java
+@@ -8,7 +8,7 @@ package org.opensearch.dataprepper.expression;
+ import org.antlr.v4.runtime.RuleContext;
+ import org.opensearch.dataprepper.expression.antlr.DataPrepperExpressionParser;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ import static com.google.common.base.Preconditions.checkArgument;
+ 
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/CidrExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/CidrExpressionFunction.java
+index 1b56519..df0966e 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/CidrExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/CidrExpressionFunction.java
+@@ -14,7 +14,7 @@ import inet.ipaddr.IPAddressString;
+ import org.opensearch.dataprepper.model.event.Event;
+ import org.opensearch.dataprepper.model.event.EventKey;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.function.Function;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ContainsExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ContainsExpressionFunction.java
+index 0e9e938..b0d6519 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ContainsExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ContainsExpressionFunction.java
+@@ -12,7 +12,7 @@ package org.opensearch.dataprepper.expression;
+ import org.opensearch.dataprepper.model.event.Event;
+ import org.opensearch.dataprepper.model.event.EventKey;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.List;
+ import java.util.function.Function;
+ 
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ExpressionFunctionProvider.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ExpressionFunctionProvider.java
+index 45389e9..d938480 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ExpressionFunctionProvider.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ExpressionFunctionProvider.java
+@@ -6,8 +6,8 @@
+ package org.opensearch.dataprepper.expression;
+ 
+ import org.opensearch.dataprepper.model.event.Event;
+-import javax.inject.Named;
+-import javax.inject.Inject;
++import jakarta.inject.Named;
++import jakarta.inject.Inject;
+ import java.util.Map;
+ import java.util.List;
+ import java.util.stream.Collectors;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/FormatDateTimeExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/FormatDateTimeExpressionFunction.java
+index 03dc27a..3e1ac07 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/FormatDateTimeExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/FormatDateTimeExpressionFunction.java
+@@ -12,7 +12,7 @@ package org.opensearch.dataprepper.expression;
+ import org.opensearch.dataprepper.model.event.Event;
+ import org.opensearch.dataprepper.model.event.EventKey;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Instant;
+ import java.time.ZoneId;
+ import java.time.ZoneOffset;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GenerateUuidExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GenerateUuidExpressionFunction.java
+index 987baad..e834acf 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GenerateUuidExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GenerateUuidExpressionFunction.java
+@@ -11,7 +11,7 @@ package org.opensearch.dataprepper.expression;
+ 
+ import org.opensearch.dataprepper.model.event.Event;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.List;
+ import java.util.UUID;
+ import java.util.function.Function;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GenericExpressionEvaluator.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GenericExpressionEvaluator.java
+index 9f899c4..f68f21c 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GenericExpressionEvaluator.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GenericExpressionEvaluator.java
+@@ -9,8 +9,8 @@ import org.antlr.v4.runtime.tree.ParseTree;
+ import org.opensearch.dataprepper.model.event.Event;
+ import org.opensearch.dataprepper.model.event.JacksonEvent;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.ArrayList;
+ import java.util.List;
+ 
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GetEventTypeExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GetEventTypeExpressionFunction.java
+index 86dc6d1..9ef6632 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GetEventTypeExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GetEventTypeExpressionFunction.java
+@@ -6,7 +6,7 @@
+ package org.opensearch.dataprepper.expression;
+ 
+ import org.opensearch.dataprepper.model.event.Event;
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.function.Function;
+ import java.util.List;
+ 
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GetMetadataExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GetMetadataExpressionFunction.java
+index 2885761..042e630 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GetMetadataExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/GetMetadataExpressionFunction.java
+@@ -11,7 +11,7 @@ package org.opensearch.dataprepper.expression;
+ 
+ import org.opensearch.dataprepper.model.event.Event;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.List;
+ import java.util.function.Function;
+ 
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/HasTagsExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/HasTagsExpressionFunction.java
+index 53d0d9e..8241c21 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/HasTagsExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/HasTagsExpressionFunction.java
+@@ -11,7 +11,7 @@ package org.opensearch.dataprepper.expression;
+ 
+ import org.opensearch.dataprepper.model.event.Event;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.List;
+ import java.util.function.Function;
+ import java.util.stream.Collectors;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/JoinExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/JoinExpressionFunction.java
+index 4bb15e9..7e13600 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/JoinExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/JoinExpressionFunction.java
+@@ -12,7 +12,7 @@ package org.opensearch.dataprepper.expression;
+ import org.opensearch.dataprepper.model.event.Event;
+ import org.opensearch.dataprepper.model.event.EventKey;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/LengthExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/LengthExpressionFunction.java
+index 4265e34..54fccb8 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/LengthExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/LengthExpressionFunction.java
+@@ -12,7 +12,7 @@ package org.opensearch.dataprepper.expression;
+ import org.opensearch.dataprepper.model.event.Event;
+ import org.opensearch.dataprepper.model.event.EventKey;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.lang.reflect.Array;
+ import java.util.List;
+ import java.util.Map;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/LiteralTypeConversionsConfiguration.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/LiteralTypeConversionsConfiguration.java
+index c24d0db..1863d40 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/LiteralTypeConversionsConfiguration.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/LiteralTypeConversionsConfiguration.java
+@@ -7,7 +7,7 @@ package org.opensearch.dataprepper.expression;
+ 
+ import org.springframework.context.annotation.Bean;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.io.Serializable;
+ import java.math.BigDecimal;
+ import java.util.ArrayList;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/MultiThreadParser.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/MultiThreadParser.java
+index 816c846..bfc121e 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/MultiThreadParser.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/MultiThreadParser.java
+@@ -11,8 +11,8 @@ import org.springframework.context.ApplicationContext;
+ import org.springframework.context.annotation.Primary;
+ import org.springframework.context.annotation.Scope;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.Objects;
+ 
+ import static org.opensearch.dataprepper.expression.ParseTreeParser.SINGLE_THREAD_PARSER_NAME;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/NotOperator.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/NotOperator.java
+index d220de1..adf8009 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/NotOperator.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/NotOperator.java
+@@ -8,7 +8,7 @@ package org.opensearch.dataprepper.expression;
+ import org.antlr.v4.runtime.RuleContext;
+ import org.opensearch.dataprepper.expression.antlr.DataPrepperExpressionParser;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ import static com.google.common.base.Preconditions.checkArgument;
+ 
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/NowExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/NowExpressionFunction.java
+index 8e03130..78547c1 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/NowExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/NowExpressionFunction.java
+@@ -12,7 +12,7 @@ package org.opensearch.dataprepper.expression;
+ 
+ import org.opensearch.dataprepper.model.event.Event;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Instant;
+ import java.util.List;
+ import java.util.function.Function;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OperatorConfiguration.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OperatorConfiguration.java
+index f3128d9..fbf05af 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OperatorConfiguration.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OperatorConfiguration.java
+@@ -13,7 +13,7 @@ import org.opensearch.dataprepper.expression.antlr.DataPrepperExpressionParser;
+ import org.opensearch.dataprepper.model.event.DataType;
+ import org.springframework.context.annotation.Bean;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.HashMap;
+ import java.util.Map;
+ import java.util.Objects;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OperatorProvider.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OperatorProvider.java
+index 162ef98..16bcf26 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OperatorProvider.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OperatorProvider.java
+@@ -5,8 +5,8 @@
+ 
+ package org.opensearch.dataprepper.expression;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OrOperator.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OrOperator.java
+index 72d8f8a..1403104 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OrOperator.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/OrOperator.java
+@@ -8,7 +8,7 @@ package org.opensearch.dataprepper.expression;
+ import org.antlr.v4.runtime.RuleContext;
+ import org.opensearch.dataprepper.expression.antlr.DataPrepperExpressionParser;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ import static com.google.common.base.Preconditions.checkArgument;
+ 
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeCoercionService.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeCoercionService.java
+index 9eedc95..46548f9 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeCoercionService.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeCoercionService.java
+@@ -15,8 +15,8 @@ import org.opensearch.dataprepper.model.event.Event;
+ import org.opensearch.dataprepper.model.event.EventKey;
+ import org.opensearch.dataprepper.model.event.EventKeyFactory;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.io.Serializable;
+ import java.util.List;
+ import java.util.Map;
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeEvaluator.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeEvaluator.java
+index 39a1598..eca1d88 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeEvaluator.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeEvaluator.java
+@@ -11,8 +11,8 @@ import org.antlr.v4.runtime.tree.ParseTreeWalker;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ 
+ @Named
+ class ParseTreeEvaluator implements Evaluator<ParseTree, Event> {
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeEvaluatorConfiguration.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeEvaluatorConfiguration.java
+index e420903..d21ca25 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeEvaluatorConfiguration.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeEvaluatorConfiguration.java
+@@ -8,7 +8,7 @@ package org.opensearch.dataprepper.expression;
+ import org.antlr.v4.runtime.tree.ParseTreeWalker;
+ import org.springframework.context.annotation.Bean;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Named
+ class ParseTreeEvaluatorConfiguration {
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeParser.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeParser.java
+index a837e5f..aa26765 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeParser.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeParser.java
+@@ -16,8 +16,8 @@ import org.opensearch.dataprepper.expression.antlr.DataPrepperExpressionParser;
+ import org.springframework.beans.factory.config.ConfigurableBeanFactory;
+ import org.springframework.context.annotation.Scope;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.HashMap;
+ import java.util.Map;
+ 
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeParserConfiguration.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeParserConfiguration.java
+index 523f2d2..630623b 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeParserConfiguration.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ParseTreeParserConfiguration.java
+@@ -14,7 +14,7 @@ import org.springframework.beans.factory.config.ConfigurableBeanFactory;
+ import org.springframework.context.annotation.Bean;
+ import org.springframework.context.annotation.Scope;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Named
+ class ParseTreeParserConfiguration {
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/StartsWithExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/StartsWithExpressionFunction.java
+index 48cebc2..6bdf166 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/StartsWithExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/StartsWithExpressionFunction.java
+@@ -12,7 +12,7 @@ package org.opensearch.dataprepper.expression;
+ import org.opensearch.dataprepper.model.event.Event;
+ import org.opensearch.dataprepper.model.event.EventKey;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.List;
+ import java.util.function.Function;
+ 
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringAfterExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringAfterExpressionFunction.java
+index 9400335..5cf191a 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringAfterExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringAfterExpressionFunction.java
+@@ -9,7 +9,7 @@
+ 
+ package org.opensearch.dataprepper.expression;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Named
+ public class SubstringAfterExpressionFunction extends AbstractSubstringExpressionFunction {
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringAfterLastExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringAfterLastExpressionFunction.java
+index 9ddeefd..5fd6c9a 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringAfterLastExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringAfterLastExpressionFunction.java
+@@ -9,7 +9,7 @@
+ 
+ package org.opensearch.dataprepper.expression;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Named
+ public class SubstringAfterLastExpressionFunction extends AbstractSubstringExpressionFunction {
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringBeforeExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringBeforeExpressionFunction.java
+index c7c68d9..0da1739 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringBeforeExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringBeforeExpressionFunction.java
+@@ -9,7 +9,7 @@
+ 
+ package org.opensearch.dataprepper.expression;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Named
+ public class SubstringBeforeExpressionFunction extends AbstractSubstringExpressionFunction {
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringBeforeLastExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringBeforeLastExpressionFunction.java
+index 01ecf43..31dada8 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringBeforeLastExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/SubstringBeforeLastExpressionFunction.java
+@@ -9,7 +9,7 @@
+ 
+ package org.opensearch.dataprepper.expression;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Named
+ public class SubstringBeforeLastExpressionFunction extends AbstractSubstringExpressionFunction {
+diff --git a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ToJsonStringExpressionFunction.java b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ToJsonStringExpressionFunction.java
+index c6eb0c7..9af7078 100644
+--- a/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ToJsonStringExpressionFunction.java
++++ b/data-prepper-expression/src/main/java/org/opensearch/dataprepper/expression/ToJsonStringExpressionFunction.java
+@@ -11,7 +11,7 @@ package org.opensearch.dataprepper.expression;
+ 
+ import org.opensearch.dataprepper.model.event.Event;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.List;
+ import java.util.function.Function;
+ 
+diff --git a/data-prepper-pipeline-parser/build.gradle b/data-prepper-pipeline-parser/build.gradle
+index df850cb..566c923 100644
+--- a/data-prepper-pipeline-parser/build.gradle
++++ b/data-prepper-pipeline-parser/build.gradle
+@@ -19,7 +19,7 @@ dependencies {
+     implementation 'org.apache.commons:commons-text:1.13.0'
+     implementation 'org.projectlombok:lombok:1.18.22'
+     implementation 'com.jayway.jsonpath:json-path:2.6.0'
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+     implementation 'javax.annotation:javax.annotation-api:1.3.2'
+     implementation(libs.spring.core) {
+         exclude group: 'commons-logging', module: 'commons-logging'
+diff --git a/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/core/validation/LoggingPluginErrorsHandler.java b/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/core/validation/LoggingPluginErrorsHandler.java
+index c8e04b6..509ba9b 100644
+--- a/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/core/validation/LoggingPluginErrorsHandler.java
++++ b/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/core/validation/LoggingPluginErrorsHandler.java
+@@ -5,7 +5,7 @@ import org.opensearch.dataprepper.validation.PluginErrorsHandler;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.Collection;
+ import java.util.List;
+ import java.util.stream.Collectors;
+diff --git a/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/core/validation/PluginErrorCollector.java b/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/core/validation/PluginErrorCollector.java
+index 41b4f47..32357a1 100644
+--- a/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/core/validation/PluginErrorCollector.java
++++ b/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/core/validation/PluginErrorCollector.java
+@@ -3,7 +3,7 @@ package org.opensearch.dataprepper.core.validation;
+ import lombok.Getter;
+ import org.opensearch.dataprepper.validation.PluginError;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.ArrayList;
+ import java.util.List;
+ 
+diff --git a/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/pipeline/parser/DataPrepperDeserializationProblemHandler.java b/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/pipeline/parser/DataPrepperDeserializationProblemHandler.java
+index 29fbedb..c19a4a4 100644
+--- a/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/pipeline/parser/DataPrepperDeserializationProblemHandler.java
++++ b/data-prepper-pipeline-parser/src/main/java/org/opensearch/dataprepper/pipeline/parser/DataPrepperDeserializationProblemHandler.java
+@@ -14,8 +14,8 @@ import com.fasterxml.jackson.databind.deser.DeserializationProblemHandler;
+ import com.fasterxml.jackson.databind.deser.ValueInstantiator;
+ import com.fasterxml.jackson.databind.util.ClassUtil;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.io.IOException;
+ 
+ @Named
+diff --git a/data-prepper-plugin-framework/build.gradle b/data-prepper-plugin-framework/build.gradle
+index 894132b..a07b6a7 100644
+--- a/data-prepper-plugin-framework/build.gradle
++++ b/data-prepper-plugin-framework/build.gradle
+@@ -13,8 +13,8 @@ dependencies {
+     implementation project(':data-prepper-api')
+     implementation project(':data-prepper-pipeline-parser')
+     implementation libs.commons.lang3
+-    implementation 'javax.inject:javax.inject:1'
+-    implementation 'javax.annotation:javax.annotation-api:1.3.2'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
++    implementation 'jakarta.annotation:jakarta.annotation-api:3.0.0'
+     implementation 'org.hibernate.validator:hibernate-validator:8.0.1.Final'
+     implementation(libs.spring.core) {
+         exclude group: 'commons-logging', module: 'commons-logging'
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ApplicationContextToTypedSuppliers.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ApplicationContextToTypedSuppliers.java
+index f9e1abd..67df621 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ApplicationContextToTypedSuppliers.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ApplicationContextToTypedSuppliers.java
+@@ -11,8 +11,8 @@ import org.opensearch.dataprepper.model.event.EventFactory;
+ import org.opensearch.dataprepper.model.event.EventKeyFactory;
+ import org.springframework.beans.factory.annotation.Autowired;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.Map;
+ import java.util.Objects;
+ import java.util.function.Supplier;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ClasspathExtensionClassProvider.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ClasspathExtensionClassProvider.java
+index 2b83842..0da01e8 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ClasspathExtensionClassProvider.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ClasspathExtensionClassProvider.java
+@@ -12,8 +12,8 @@ import org.reflections.util.FilterBuilder;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.Collection;
+ import java.util.Set;
+ import java.util.stream.Collectors;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DataPrepperExtensionPoints.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DataPrepperExtensionPoints.java
+index b8222e9..42d9422 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DataPrepperExtensionPoints.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DataPrepperExtensionPoints.java
+@@ -10,8 +10,8 @@ import org.opensearch.dataprepper.model.plugin.ExtensionProvider;
+ import org.springframework.beans.factory.config.BeanDefinition;
+ import org.springframework.context.support.GenericApplicationContext;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.HashSet;
+ import java.util.Set;
+ import java.util.Objects;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DefaultPluginFactory.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DefaultPluginFactory.java
+index 21f621b..a019a1a 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DefaultPluginFactory.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DefaultPluginFactory.java
+@@ -20,8 +20,8 @@ import org.slf4j.LoggerFactory;
+ import org.springframework.beans.factory.BeanFactory;
+ import org.springframework.context.annotation.DependsOn;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.List;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DeprecatedPluginDetector.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DeprecatedPluginDetector.java
+index aab8a81..0c7a7c1 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DeprecatedPluginDetector.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/DeprecatedPluginDetector.java
+@@ -13,7 +13,7 @@ import org.opensearch.dataprepper.model.annotations.DataPrepperPlugin;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.function.Consumer;
+ 
+ @Named
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalConstraintMappingContributor.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalConstraintMappingContributor.java
+index 833d97c..6887ba4 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalConstraintMappingContributor.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalConstraintMappingContributor.java
+@@ -13,7 +13,7 @@ import org.hibernate.validator.HibernateValidatorConfiguration;
+ import org.hibernate.validator.cfg.ConstraintMapping;
+ import org.opensearch.dataprepper.model.annotations.Experimental;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Named
+ class ExperimentalConstraintMappingContributor implements ConstraintMappingContributor {
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalFeatureValidator.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalFeatureValidator.java
+index 3fc8aaa..27a3e66 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalFeatureValidator.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalFeatureValidator.java
+@@ -13,7 +13,7 @@ import jakarta.validation.ConstraintValidator;
+ import jakarta.validation.ConstraintValidatorContext;
+ import org.opensearch.dataprepper.model.annotations.Experimental;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Named
+ class ExperimentalFeatureValidator implements ConstraintValidator<Experimental, Object> {
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalPluginValidator.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalPluginValidator.java
+index 3644e56..2600c4f 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalPluginValidator.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExperimentalPluginValidator.java
+@@ -12,7 +12,7 @@ package org.opensearch.dataprepper.plugin;
+ import org.opensearch.dataprepper.model.annotations.Experimental;
+ import org.opensearch.dataprepper.model.plugin.NoPluginFoundException;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.Collections;
+ import java.util.Set;
+ import java.util.function.Consumer;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionLoader.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionLoader.java
+index ac15f73..f725fd1 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionLoader.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionLoader.java
+@@ -16,8 +16,8 @@ import org.opensearch.dataprepper.validation.PluginError;
+ import org.opensearch.dataprepper.core.validation.PluginErrorCollector;
+ import org.opensearch.dataprepper.validation.PluginErrorsHandler;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.Arrays;
+ import java.util.Comparator;
+ import java.util.List;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionPluginConfigurationConverter.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionPluginConfigurationConverter.java
+index ec8f918..697e234 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionPluginConfigurationConverter.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionPluginConfigurationConverter.java
+@@ -13,8 +13,8 @@ import jakarta.validation.ConstraintViolation;
+ import jakarta.validation.Validator;
+ import org.opensearch.dataprepper.model.plugin.InvalidPluginConfigurationException;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.Collections;
+ import java.util.Map;
+ import java.util.Objects;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionPluginConfigurationResolver.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionPluginConfigurationResolver.java
+index ba854d7..65b733a 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionPluginConfigurationResolver.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionPluginConfigurationResolver.java
+@@ -7,8 +7,8 @@ package org.opensearch.dataprepper.plugin;
+ 
+ import org.opensearch.dataprepper.model.configuration.PipelinesDataFlowModel;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.Collections;
+ import java.util.HashMap;
+ import java.util.Map;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionsApplier.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionsApplier.java
+index f1b471b..2331da3 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionsApplier.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ExtensionsApplier.java
+@@ -15,8 +15,8 @@ import org.slf4j.LoggerFactory;
+ 
+-import javax.annotation.PostConstruct;
+-import javax.annotation.PreDestroy;
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.annotation.PostConstruct;
++import jakarta.annotation.PreDestroy;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.Collections;
+ import java.util.List;
+ import java.util.stream.Collectors;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ObjectMapperConfiguration.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ObjectMapperConfiguration.java
+index 9615caa..9d5fdff 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ObjectMapperConfiguration.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ObjectMapperConfiguration.java
+@@ -19,7 +19,7 @@ import org.opensearch.dataprepper.pipeline.parser.EnumDeserializer;
+ import org.opensearch.dataprepper.pipeline.parser.EventKeyDeserializer;
+ import org.springframework.context.annotation.Bean;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.util.Set;
+ 
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginBeanFactoryProvider.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginBeanFactoryProvider.java
+index c544c99..1732b59 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginBeanFactoryProvider.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginBeanFactoryProvider.java
+@@ -13,8 +13,8 @@ import org.springframework.context.ApplicationContext;
+ import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+ import org.springframework.context.support.GenericApplicationContext;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.Arrays;
+ import java.util.Objects;
+ 
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationConverter.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationConverter.java
+index 974dad5..cd2d3db 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationConverter.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationConverter.java
+@@ -23,7 +23,7 @@ import org.opensearch.dataprepper.model.plugin.InvalidPluginConfigurationExcepti
+ import org.opensearch.dataprepper.model.plugin.PluginFactory;
+ import org.springframework.context.annotation.DependsOn;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.Collections;
+ import java.util.Map;
+ import java.util.Objects;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationErrorHandler.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationErrorHandler.java
+index 9ae5f25..388b481 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationErrorHandler.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationErrorHandler.java
+@@ -6,8 +6,8 @@ import org.apache.commons.text.similarity.LevenshteinDistance;
+ import org.opensearch.dataprepper.model.configuration.PluginSetting;
+ import org.opensearch.dataprepper.model.plugin.InvalidPluginConfigurationException;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.List;
+ import java.util.Optional;
+ import java.util.stream.Collectors;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationObservableFactory.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationObservableFactory.java
+index 62ee182..1e7b15f 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationObservableFactory.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationObservableFactory.java
+@@ -13,7 +13,7 @@ import org.opensearch.dataprepper.model.configuration.PluginSetting;
+ import org.opensearch.dataprepper.model.plugin.PluginConfigObservable;
+ import org.opensearch.dataprepper.model.plugin.PluginFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Named
+ public class PluginConfigurationObservableFactory {
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationObservableRegister.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationObservableRegister.java
+index 4293989..f7611b0 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationObservableRegister.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginConfigurationObservableRegister.java
+@@ -9,8 +9,8 @@ import org.opensearch.dataprepper.model.plugin.PluginConfigObservable;
+ import org.opensearch.dataprepper.model.plugin.PluginConfigPublisher;
+ import org.springframework.context.annotation.DependsOn;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.util.Arrays;
+ import java.util.Optional;
+ import java.util.Set;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginCreatorContext.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginCreatorContext.java
+index ed42f7f..8491fd8 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginCreatorContext.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginCreatorContext.java
+@@ -2,7 +2,7 @@ package org.opensearch.dataprepper.plugin;
+ 
+ import org.springframework.context.annotation.Bean;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ import java.util.Arrays;
+ import java.util.Comparator;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginProviderLoader.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginProviderLoader.java
+index 779ee13..f06801e 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginProviderLoader.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/PluginProviderLoader.java
+@@ -13,7 +13,7 @@ package org.opensearch.dataprepper.plugin;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.List;
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ValidatorConfiguration.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ValidatorConfiguration.java
+index 69aa2d4..8c40577 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ValidatorConfiguration.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/ValidatorConfiguration.java
+@@ -17,7 +17,7 @@ import org.hibernate.validator.internal.engine.constraintvalidation.ConstraintVa
+ import org.hibernate.validator.messageinterpolation.ParameterMessageInterpolator;
+ import org.springframework.context.annotation.Bean;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.Collection;
+ import java.util.List;
+ 
+diff --git a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/VariableExpander.java b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/VariableExpander.java
+index 01be0b9..e2f503d 100644
+--- a/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/VariableExpander.java
++++ b/data-prepper-plugin-framework/src/main/java/org/opensearch/dataprepper/plugin/VariableExpander.java
+@@ -11,8 +11,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
+ import org.opensearch.dataprepper.model.plugin.PluginConfigValueTranslator;
+ import org.opensearch.dataprepper.model.plugin.PluginConfigVariable;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.io.IOException;
+ import java.util.AbstractMap;
+ import java.util.Map;
+diff --git a/data-prepper-plugin-framework/src/test/java/org/opensearch/dataprepper/plugins/configtest/TestComponentWithConfigInject.java b/data-prepper-plugin-framework/src/test/java/org/opensearch/dataprepper/plugins/configtest/TestComponentWithConfigInject.java
+index 21d95b5..55bdeaa 100644
+--- a/data-prepper-plugin-framework/src/test/java/org/opensearch/dataprepper/plugins/configtest/TestComponentWithConfigInject.java
++++ b/data-prepper-plugin-framework/src/test/java/org/opensearch/dataprepper/plugins/configtest/TestComponentWithConfigInject.java
+@@ -3,7 +3,7 @@ package org.opensearch.dataprepper.plugins.configtest;
+ import org.opensearch.dataprepper.metrics.PluginMetrics;
+ import org.opensearch.dataprepper.plugin.TestPluginConfiguration;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Named
+ public class TestComponentWithConfigInject {
+diff --git a/data-prepper-plugin-framework/src/test/java/org/opensearch/dataprepper/plugins/test/TestComponent.java b/data-prepper-plugin-framework/src/test/java/org/opensearch/dataprepper/plugins/test/TestComponent.java
+index 1f7d215..550bd24 100644
+--- a/data-prepper-plugin-framework/src/test/java/org/opensearch/dataprepper/plugins/test/TestComponent.java
++++ b/data-prepper-plugin-framework/src/test/java/org/opensearch/dataprepper/plugins/test/TestComponent.java
+@@ -1,6 +1,6 @@
+ package org.opensearch.dataprepper.plugins.test;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ 
+ @Named
+ public class TestComponent {
+diff --git a/data-prepper-plugin-schema-cli/build.gradle b/data-prepper-plugin-schema-cli/build.gradle
+index d9069d9..4607b64 100644
+--- a/data-prepper-plugin-schema-cli/build.gradle
++++ b/data-prepper-plugin-schema-cli/build.gradle
+@@ -18,7 +18,7 @@ dependencies {
+     implementation 'com.github.victools:jsonschema-generator:4.35.0'
+     implementation 'com.github.victools:jsonschema-module-jackson:4.35.0'
+     implementation 'com.github.victools:jsonschema-module-jakarta-validation:4.35.0'
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+     implementation 'info.picocli:picocli:4.6.1'
+     implementation(libs.spring.core) {
+         exclude group: 'commons-logging', module: 'commons-logging'
+diff --git a/data-prepper-plugin-schema/build.gradle b/data-prepper-plugin-schema/build.gradle
+index 26cf2d5..6b2d93d 100644
+--- a/data-prepper-plugin-schema/build.gradle
++++ b/data-prepper-plugin-schema/build.gradle
+@@ -13,7 +13,7 @@ dependencies {
+     implementation 'com.github.victools:jsonschema-generator:4.35.0'
+     implementation 'com.github.victools:jsonschema-module-jackson:4.35.0'
+     implementation 'com.github.victools:jsonschema-module-jakarta-validation:4.35.0'
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+     implementation(libs.spring.core) {
+         exclude group: 'commons-logging', module: 'commons-logging'
+     }
+diff --git a/data-prepper-plugins/dynamodb-source-coordination-store/build.gradle b/data-prepper-plugins/dynamodb-source-coordination-store/build.gradle
+index c5f8b6d..698fcd6 100644
+--- a/data-prepper-plugins/dynamodb-source-coordination-store/build.gradle
++++ b/data-prepper-plugins/dynamodb-source-coordination-store/build.gradle
+@@ -15,7 +15,7 @@ dependencies {
+     implementation 'software.amazon.awssdk:dynamodb'
+     implementation 'software.amazon.awssdk:dynamodb-enhanced'
+     implementation 'software.amazon.awssdk:sts'
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+     testImplementation 'com.amazonaws:DynamoDBLocal:2.2.1'
+     testImplementation 'org.awaitility:awaitility:4.3.0'
+ }
+diff --git a/data-prepper-plugins/dynamodb-source-coordination-store/src/main/java/org/opensearch/dataprepper/plugins/sourcecoordinator/dynamodb/DynamoDbClientFactory.java b/data-prepper-plugins/dynamodb-source-coordination-store/src/main/java/org/opensearch/dataprepper/plugins/sourcecoordinator/dynamodb/DynamoDbClientFactory.java
+index 55f5806..39cee0a 100644
+--- a/data-prepper-plugins/dynamodb-source-coordination-store/src/main/java/org/opensearch/dataprepper/plugins/sourcecoordinator/dynamodb/DynamoDbClientFactory.java
++++ b/data-prepper-plugins/dynamodb-source-coordination-store/src/main/java/org/opensearch/dataprepper/plugins/sourcecoordinator/dynamodb/DynamoDbClientFactory.java
+@@ -18,7 +18,7 @@ import software.amazon.awssdk.services.sts.StsClient;
+ import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
+ import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.util.UUID;
+ 
+diff --git a/data-prepper-plugins/jdbc-source-coordination-store/build.gradle b/data-prepper-plugins/jdbc-source-coordination-store/build.gradle
+index f836bd1..791e0ed 100644
+--- a/data-prepper-plugins/jdbc-source-coordination-store/build.gradle
++++ b/data-prepper-plugins/jdbc-source-coordination-store/build.gradle
+@@ -11,7 +11,7 @@ dependencies {
+     implementation project(':data-prepper-api')
+     implementation 'com.zaxxer:HikariCP:5.1.0'
+     implementation 'com.fasterxml.jackson.core:jackson-databind'
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+     runtimeOnly 'org.postgresql:postgresql:42.7.7'
+     runtimeOnly 'com.mysql:mysql-connector-j:8.4.0'
+     testImplementation 'org.awaitility:awaitility:4.3.0'
+diff --git a/data-prepper-plugins/opensearch-pull-kafka/build.gradle b/data-prepper-plugins/opensearch-pull-kafka/build.gradle
+index 5d9be49..675743a 100644
+--- a/data-prepper-plugins/opensearch-pull-kafka/build.gradle
++++ b/data-prepper-plugins/opensearch-pull-kafka/build.gradle
+@@ -12,7 +12,7 @@ dependencies {
+     implementation project(':data-prepper-plugins:opensearch')
+     implementation 'org.apache.kafka:kafka-clients:3.9.1'
+     implementation 'com.fasterxml.jackson.core:jackson-databind'
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+     compileOnly 'org.projectlombok:lombok:1.18.46'
+     annotationProcessor 'org.projectlombok:lombok:1.18.46'
+     testImplementation project(':data-prepper-test:plugin-test-framework')
+diff --git a/data-prepper-plugins/opensearch-pull-kafka/src/main/java/org/opensearch/dataprepper/plugins/sink/opensearch/pull/kafka/TopicManager.java b/data-prepper-plugins/opensearch-pull-kafka/src/main/java/org/opensearch/dataprepper/plugins/sink/opensearch/pull/kafka/TopicManager.java
+index 8488378..fdfda5e 100644
+--- a/data-prepper-plugins/opensearch-pull-kafka/src/main/java/org/opensearch/dataprepper/plugins/sink/opensearch/pull/kafka/TopicManager.java
++++ b/data-prepper-plugins/opensearch-pull-kafka/src/main/java/org/opensearch/dataprepper/plugins/sink/opensearch/pull/kafka/TopicManager.java
+@@ -17,7 +17,7 @@ import org.apache.kafka.clients.admin.TopicDescription;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.util.Collections;
+ import java.util.Map;
+ import java.util.Properties;
+diff --git a/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/auth/AtlassianOauthConfig.java b/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/auth/AtlassianOauthConfig.java
+index 6652d7c..eabc5ca 100644
+--- a/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/auth/AtlassianOauthConfig.java
++++ b/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/main/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/auth/AtlassianOauthConfig.java
+@@ -97,7 +97,7 @@ public class AtlassianOauthConfig implements AtlassianAuthConfig {
+                     this.cloudId = (String) response.get("id");
+                     return this.cloudId;
+                 } catch (HttpClientErrorException e) {
+-                    if (e.getRawStatusCode() == HttpStatus.UNAUTHORIZED.value()) {
++                    if (e.getStatusCode().value() == HttpStatus.UNAUTHORIZED.value()) {
+                         renewCredentials();
+                     }
+                     log.error("Error occurred while accessing resources: ", e);
+diff --git a/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/test/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/AtlassianRestClientTest.java b/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/test/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/AtlassianRestClientTest.java
+index 67adb95..0b889bb 100644
+--- a/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/test/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/AtlassianRestClientTest.java
++++ b/data-prepper-plugins/saas-source-plugins/atlassian-commons/src/test/java/org/opensearch/dataprepper/plugins/source/atlassian/rest/AtlassianRestClientTest.java
+@@ -68,7 +68,7 @@ public class AtlassianRestClientTest {
+         AtlassianRestClient atlassianRestClient = new AtlassianRestClient(restTemplate, authConfig, pluginMetrics);
+         atlassianRestClient.setSleepTimeMultiplier(1);
+         when(restTemplate.getForEntity(any(URI.class), any(Class.class))).thenThrow(new HttpClientErrorException(statusCode));
+-        URI uri = UriComponentsBuilder.fromHttpUrl("https://example.com/rest/api/2/issue/key").buildAndExpand().toUri();
++        URI uri = UriComponentsBuilder.fromUriString("https://example.com/rest/api/2/issue/key").buildAndExpand().toUri();
+         assertThrows(expectedExceptionType, () -> atlassianRestClient.invokeRestApi(uri, Object.class));
+     }
+ 
+@@ -78,7 +78,7 @@ public class AtlassianRestClientTest {
+         AtlassianRestClient atlassianRestClient = new AtlassianRestClient(restTemplate, authConfig, pluginMetrics);
+         atlassianRestClient.setSleepTimeMultiplier(1);
+         when(restTemplate.getForEntity(any(URI.class), any(Class.class))).thenThrow(new HttpClientErrorException(HttpStatus.UNAUTHORIZED));
+-        URI uri = UriComponentsBuilder.fromHttpUrl("https://example.com/rest/api/2/issue/key").buildAndExpand().toUri();
++        URI uri = UriComponentsBuilder.fromUriString("https://example.com/rest/api/2/issue/key").buildAndExpand().toUri();
+         assertThrows(RuntimeException.class, () -> atlassianRestClient.invokeRestApi(uri, Object.class));
+         verify(authFailures, times(6)).increment();
+     }
+@@ -91,7 +91,7 @@ public class AtlassianRestClientTest {
+         String apiReponse = "{\"api-response\":\"ok\"}";
+         ResponseEntity responseEntity = new ResponseEntity(apiReponse, HttpStatus.OK);
+         when(restTemplate.getForEntity(any(URI.class), any(Class.class))).thenReturn(responseEntity);
+-        URI uri = UriComponentsBuilder.fromHttpUrl("https://example.com/rest/api/2/issue/key").buildAndExpand().toUri();
++        URI uri = UriComponentsBuilder.fromUriString("https://example.com/rest/api/2/issue/key").buildAndExpand().toUri();
+         assertEquals(apiReponse, atlassianRestClient.invokeRestApi(uri, String.class).getBody());
+     }
+ 
+diff --git a/data-prepper-plugins/saas-source-plugins/confluence-source/build.gradle b/data-prepper-plugins/saas-source-plugins/confluence-source/build.gradle
+index 7b21944..c0bc10a 100644
+--- a/data-prepper-plugins/saas-source-plugins/confluence-source/build.gradle
++++ b/data-prepper-plugins/saas-source-plugins/confluence-source/build.gradle
+@@ -24,7 +24,7 @@ dependencies {
+     implementation 'io.micrometer:micrometer-core'
+     implementation 'com.fasterxml.jackson.core:jackson-core'
+     implementation 'com.fasterxml.jackson.core:jackson-databind'
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+     implementation 'org.jsoup:jsoup:1.18.3'
+ 
+     implementation 'org.projectlombok:lombok:1.18.30'
+diff --git a/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceClient.java b/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceClient.java
+index 9c1e80a..67b3acd 100644
+--- a/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceClient.java
++++ b/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceClient.java
+@@ -30,7 +30,7 @@ import org.opensearch.dataprepper.plugins.source.source_crawler.model.ItemInfo;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.ArrayList;
+diff --git a/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceIterator.java b/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceIterator.java
+index 93ba62c..300d95a 100644
+--- a/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceIterator.java
++++ b/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceIterator.java
+@@ -18,7 +18,7 @@ import org.opensearch.dataprepper.plugins.source.source_crawler.model.ItemInfo;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Instant;
+ import java.util.ArrayList;
+ import java.util.Iterator;
+diff --git a/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceService.java b/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceService.java
+index de22be1..15b5de5 100644
+--- a/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceService.java
++++ b/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/ConfluenceService.java
+@@ -24,7 +24,7 @@ import org.opensearch.dataprepper.plugins.source.confluence.utils.ConfluenceCont
+ import org.opensearch.dataprepper.plugins.source.source_crawler.model.ItemInfo;
+ import org.springframework.util.CollectionUtils;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Instant;
+ import java.time.ZoneId;
+ import java.time.format.DateTimeFormatter;
+diff --git a/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/rest/ConfluenceRestClient.java b/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/rest/ConfluenceRestClient.java
+index 74b9c74..92e2cf4 100644
+--- a/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/rest/ConfluenceRestClient.java
++++ b/data-prepper-plugins/saas-source-plugins/confluence-source/src/main/java/org/opensearch/dataprepper/plugins/source/confluence/rest/ConfluenceRestClient.java
+@@ -23,8 +23,8 @@ import org.opensearch.dataprepper.plugins.source.confluence.models.ConfluenceSer
+ import org.springframework.web.client.RestTemplate;
+ import org.springframework.web.util.UriComponentsBuilder;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.net.MalformedURLException;
+ import java.net.URI;
+ import java.net.URISyntaxException;
+@@ -89,7 +89,7 @@ public class ConfluenceRestClient extends AtlassianRestClient {
+     }
+ 
+     public ConfluenceServerMetadata getConfluenceServerMetadata() {
+-        URI uri = UriComponentsBuilder.fromHttpUrl(authConfig.getUrl() + SYSTEM_INFO_API)
++        URI uri = UriComponentsBuilder.fromUriString(authConfig.getUrl() + SYSTEM_INFO_API)
+                 .buildAndExpand().toUri();
+         return invokeRestApi(uri, ConfluenceServerMetadata.class).getBody();
+     }
+@@ -116,7 +116,7 @@ public class ConfluenceRestClient extends AtlassianRestClient {
+                 throw new RuntimeException("Failed to construct pagination url.", e);
+             }
+         } else {
+-            uri = UriComponentsBuilder.fromHttpUrl(authConfig.getUrl() + REST_API_SEARCH)
++            uri = UriComponentsBuilder.fromUriString(authConfig.getUrl() + REST_API_SEARCH)
+                     .queryParam(LIMIT_PARAM, FIFTY)
+                     .queryParam(START_AT, startAt)
+                     .queryParam(CQL_FIELD, cql)
+@@ -145,7 +145,7 @@ public class ConfluenceRestClient extends AtlassianRestClient {
+     public String getContent(String contentId) {
+         contentRequestedCounter.increment();
+         String url = authConfig.getUrl() + REST_API_FETCH_CONTENT + "/" + contentId + REST_API_CONTENT_EXPAND_PARAM;
+-        URI uri = UriComponentsBuilder.fromHttpUrl(url).buildAndExpand().toUri();
++        URI uri = UriComponentsBuilder.fromUriString(url).buildAndExpand().toUri();
+         return contentFetchLatencyTimer.record(() -> {
+             try {
+                 String body = invokeRestApi(uri, String.class).getBody();
+diff --git a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/build.gradle b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/build.gradle
+index a6d6229..17ff22a 100644
+--- a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/build.gradle
++++ b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/build.gradle
+@@ -23,7 +23,7 @@ dependencies {
+     implementation 'io.micrometer:micrometer-core'
+     implementation 'com.fasterxml.jackson.core:jackson-core'
+     implementation 'com.fasterxml.jackson.core:jackson-databind'
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+     implementation 'com.fasterxml.jackson.datatype:jackson-datatype-jsr310'
+ 
+ 
+diff --git a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/CrowdStrikeClient.java b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/CrowdStrikeClient.java
+index 54d04c4..ddbc2ed 100644
+--- a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/CrowdStrikeClient.java
++++ b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/CrowdStrikeClient.java
+@@ -14,7 +14,7 @@ import org.opensearch.dataprepper.plugins.source.source_crawler.coordination.sta
+ import org.opensearch.dataprepper.plugins.source.source_crawler.model.ItemInfo;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Instant;
+ import java.util.Iterator;
+ import java.time.Duration;
+diff --git a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/CrowdStrikeService.java b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/CrowdStrikeService.java
+index 356d1ba..09f2ada 100644
+--- a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/CrowdStrikeService.java
++++ b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/CrowdStrikeService.java
+@@ -9,7 +9,7 @@ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ import org.springframework.http.ResponseEntity;
+ import org.springframework.web.util.UriComponentsBuilder;
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.net.URI;
+ import java.net.URLEncoder;
+ import java.nio.charset.StandardCharsets;
+@@ -60,7 +60,7 @@ public class CrowdStrikeService {
+             log.debug("Calling CrowdStrike API with URI: {}", uri);
+             ResponseEntity<CrowdStrikeIndicatorResult> responseEntity = crowdStrikeRestClient.invokeGetApi(uri, CrowdStrikeIndicatorResult.class);
+ 
+-            return new CrowdStrikeThreatIntelApiResponse(responseEntity.getBody(), responseEntity.getHeaders());
++            return new CrowdStrikeThreatIntelApiResponse(responseEntity.getBody(), responseEntity.getHeaders().asMultiValueMap());
+         });
+     }
+ 
+@@ -77,7 +77,7 @@ public class CrowdStrikeService {
+                 String encodedFilter = startTimeFilter + ENCODED_PLUS_SIGN + endTimeFilter;  // ensure literal '+' is encoded
+ 
+                 UriComponentsBuilder builder = UriComponentsBuilder
+-                        .fromHttpUrl(COMBINED_URL)
++                        .fromUriString(COMBINED_URL)
+                         .queryParam(FILTER_KEY, encodedFilter)
+                         .queryParam(LIMIT_KEY, BATCH_SIZE);
+ 
+diff --git a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeAuthClient.java b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeAuthClient.java
+index c452e10..93ae47e 100644
+--- a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeAuthClient.java
++++ b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeAuthClient.java
+@@ -15,7 +15,7 @@ import org.springframework.web.client.HttpClientErrorException;
+ import org.springframework.web.client.RestTemplate;
+ import java.time.Instant;
+ import java.util.Map;
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import static org.opensearch.dataprepper.logging.DataPrepperMarkers.NOISY;
+ import static org.opensearch.dataprepper.plugins.source.crowdstrike.utils.Constants.MAX_RETRIES;
+ import static org.opensearch.dataprepper.plugins.source.crowdstrike.utils.Constants.RETRY_ATTEMPT_SLEEP_TIME;
+diff --git a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeRestClient.java b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeRestClient.java
+index 548d090..5765a6f 100644
+--- a/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeRestClient.java
++++ b/data-prepper-plugins/saas-source-plugins/crowdstrike-source/src/main/java/org/opensearch/dataprepper/plugins/source/crowdstrike/rest/CrowdStrikeRestClient.java
+@@ -14,7 +14,7 @@ import org.springframework.http.HttpEntity;
+ import org.springframework.web.client.HttpClientErrorException;
+ import org.springframework.web.client.RestTemplate;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.net.URI;
+ import java.util.Collections;
+ 
+diff --git a/data-prepper-plugins/saas-source-plugins/jira-source/build.gradle b/data-prepper-plugins/saas-source-plugins/jira-source/build.gradle
+index a38421b..e607fc0 100644
+--- a/data-prepper-plugins/saas-source-plugins/jira-source/build.gradle
++++ b/data-prepper-plugins/saas-source-plugins/jira-source/build.gradle
+@@ -24,7 +24,7 @@ dependencies {
+     implementation 'io.micrometer:micrometer-core'
+     implementation 'com.fasterxml.jackson.core:jackson-core'
+     implementation 'com.fasterxml.jackson.core:jackson-databind'
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+ 
+     implementation 'org.projectlombok:lombok:1.18.30'
+     annotationProcessor 'org.projectlombok:lombok:1.18.30'
+diff --git a/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraClient.java b/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraClient.java
+index b5d051b..457138b 100644
+--- a/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraClient.java
++++ b/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraClient.java
+@@ -28,7 +28,7 @@ import org.opensearch.dataprepper.plugins.source.source_crawler.model.ItemInfo;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.ArrayList;
+diff --git a/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraIterator.java b/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraIterator.java
+index 5ae040c..7cb1fb2 100644
+--- a/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraIterator.java
++++ b/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraIterator.java
+@@ -18,7 +18,7 @@ import org.opensearch.dataprepper.plugins.source.source_crawler.model.ItemInfo;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Instant;
+ import java.util.ArrayList;
+ import java.util.Iterator;
+diff --git a/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraService.java b/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraService.java
+index d3529d7..e9803a4 100644
+--- a/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraService.java
++++ b/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/JiraService.java
+@@ -21,7 +21,7 @@ import org.opensearch.dataprepper.plugins.source.jira.utils.JiraConfigHelper;
+ import org.opensearch.dataprepper.plugins.source.source_crawler.model.ItemInfo;
+ import org.springframework.util.CollectionUtils;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Instant;
+ import java.util.ArrayList;
+ import java.util.HashSet;
+diff --git a/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/rest/JiraRestClient.java b/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/rest/JiraRestClient.java
+index 66328d2..713a6bc 100644
+--- a/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/rest/JiraRestClient.java
++++ b/data-prepper-plugins/saas-source-plugins/jira-source/src/main/java/org/opensearch/dataprepper/plugins/source/jira/rest/JiraRestClient.java
+@@ -21,8 +21,8 @@ import org.opensearch.dataprepper.plugins.source.jira.models.SearchResults;
+ import org.springframework.web.client.RestTemplate;
+ import org.springframework.web.util.UriComponentsBuilder;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.net.URI;
+ 
+ import static org.opensearch.dataprepper.logging.DataPrepperMarkers.NOISY;
+@@ -91,7 +91,7 @@ public class JiraRestClient extends AtlassianRestClient {
+ 
+         String url = authConfig.getUrl() + REST_API_SEARCH;
+ 
+-        UriComponentsBuilder builder = UriComponentsBuilder.fromHttpUrl(url)
++        UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(url)
+                 .queryParam(MAX_RESULT, FIFTY)
+                 .queryParam(JQL_FIELD, jql)
+                 .queryParam(EXPAND_FIELD, EXPAND_VALUE)
+@@ -124,7 +124,7 @@ public class JiraRestClient extends AtlassianRestClient {
+     public String getIssue(String issueKey) {
+         ticketsRequestedCounter.increment();
+         String url = authConfig.getUrl() + REST_API_FETCH_ISSUE + "/" + issueKey;
+-        URI uri = UriComponentsBuilder.fromHttpUrl(url).buildAndExpand().toUri();
++        URI uri = UriComponentsBuilder.fromUriString(url).buildAndExpand().toUri();
+         return ticketFetchLatencyTimer.record(() -> {
+             try {
+                 String body = invokeRestApi(uri, String.class).getBody();
+diff --git a/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/build.gradle b/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/build.gradle
+index fee9da5..01a61db 100644
+--- a/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/build.gradle
++++ b/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/build.gradle
+@@ -22,7 +22,7 @@ dependencies {
+ 
+     implementation libs.commons.io
+     implementation 'io.micrometer:micrometer-core'
+-    implementation 'javax.inject:javax.inject:1'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
+     implementation 'org.jsoup:jsoup:1.18.3'
+     implementation 'org.hibernate.validator:hibernate-validator:8.0.1.Final'
+ 
+diff --git a/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/Office365CrawlerClient.java b/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/Office365CrawlerClient.java
+index 108706a..c5df85d 100644
+--- a/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/Office365CrawlerClient.java
++++ b/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/Office365CrawlerClient.java
+@@ -29,7 +29,7 @@ import org.opensearch.dataprepper.plugins.source.source_crawler.metrics.VendorAP
+ import org.opensearch.dataprepper.plugins.source.microsoft_office365.service.Office365Service;
+ import org.opensearch.dataprepper.plugins.source.microsoft_office365.models.AuditLogsResponse;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.time.Instant;
+ 
+diff --git a/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/Office365RestClient.java b/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/Office365RestClient.java
+index 2089fee..1aaa0ab 100644
+--- a/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/Office365RestClient.java
++++ b/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/Office365RestClient.java
+@@ -27,7 +27,7 @@ import org.springframework.web.client.HttpClientErrorException;
+ import org.springframework.web.client.HttpServerErrorException;
+ import org.springframework.web.client.RestTemplate;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Instant;
+ import java.util.ArrayList;
+ import java.util.HashSet;
+diff --git a/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/auth/Office365AuthenticationProvider.java b/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/auth/Office365AuthenticationProvider.java
+index d54dde4..2276d2c 100644
+--- a/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/auth/Office365AuthenticationProvider.java
++++ b/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/auth/Office365AuthenticationProvider.java
+@@ -24,7 +24,7 @@ import org.springframework.http.ResponseEntity;
+ import org.springframework.web.client.RestTemplate;
+ import org.springframework.util.StringUtils;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Instant;
+ import java.util.Map;
+ import java.util.concurrent.atomic.AtomicBoolean;
+diff --git a/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/service/Office365Service.java b/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/service/Office365Service.java
+index ffac809..358814b 100644
+--- a/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/service/Office365Service.java
++++ b/data-prepper-plugins/saas-source-plugins/microsoft-office365-source/src/main/java/org/opensearch/dataprepper/plugins/source/microsoft_office365/service/Office365Service.java
+@@ -17,7 +17,7 @@ import org.opensearch.dataprepper.plugins.source.microsoft_office365.Office365So
+ import org.opensearch.dataprepper.plugins.source.source_crawler.exception.SaaSCrawlerException;
+ import org.opensearch.dataprepper.plugins.source.microsoft_office365.models.AuditLogsResponse;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.time.Instant;
+ 
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/build.gradle b/data-prepper-plugins/saas-source-plugins/source-crawler/build.gradle
+index 3094963..ce0c96f 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/build.gradle
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/build.gradle
+@@ -14,8 +14,8 @@ dependencies {
+     implementation 'com.fasterxml.jackson.datatype:jackson-datatype-jsr310'
+     implementation 'com.fasterxml.jackson.datatype:jackson-datatype-jdk8'
+     implementation 'org.projectlombok:lombok:1.18.30'
+-    implementation 'javax.inject:javax.inject:1'
+-    implementation 'javax.annotation:javax.annotation-api:1.3.2'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
++    implementation 'jakarta.annotation:jakarta.annotation-api:3.0.0'
+ 
+     implementation(libs.spring.context) {
+         exclude group: 'commons-logging', module: 'commons-logging'
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/DimensionalTimeSliceCrawler.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/DimensionalTimeSliceCrawler.java
+index 4f6a814..778163a 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/DimensionalTimeSliceCrawler.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/DimensionalTimeSliceCrawler.java
+@@ -15,8 +15,8 @@ import org.opensearch.dataprepper.plugins.source.source_crawler.coordination.sta
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.time.temporal.ChronoUnit;
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/LeaderOnlyTokenCrawler.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/LeaderOnlyTokenCrawler.java
+index 52d7d97..03661ae 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/LeaderOnlyTokenCrawler.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/LeaderOnlyTokenCrawler.java
+@@ -19,7 +19,7 @@ import org.opensearch.dataprepper.plugins.source.source_crawler.model.ItemInfo;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.ArrayList;
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/PaginationCrawler.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/PaginationCrawler.java
+index 13683aa..fcbf92f 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/PaginationCrawler.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/PaginationCrawler.java
+@@ -15,7 +15,7 @@ import org.opensearch.dataprepper.plugins.source.source_crawler.model.ItemInfo;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.ArrayList;
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/PluginExecutorServiceProvider.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/PluginExecutorServiceProvider.java
+index aadff10..bd7bcad 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/PluginExecutorServiceProvider.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/PluginExecutorServiceProvider.java
+@@ -4,7 +4,7 @@ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.annotation.PreDestroy;
+-import javax.inject.Named;
++import jakarta.annotation.PreDestroy;
++import jakarta.inject.Named;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.TimeUnit;
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/TimeSliceCrawler.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/TimeSliceCrawler.java
+index ad05e45..2597422 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/TimeSliceCrawler.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/TimeSliceCrawler.java
+@@ -11,7 +11,7 @@ import org.opensearch.dataprepper.plugins.source.source_crawler.coordination.sta
+ import org.opensearch.dataprepper.plugins.source.source_crawler.coordination.state.CrowdStrikeWorkerProgressState;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.time.temporal.ChronoUnit;
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/TokenPaginationCrawler.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/TokenPaginationCrawler.java
+index 84e6455..be77a77 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/TokenPaginationCrawler.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/base/TokenPaginationCrawler.java
+@@ -16,7 +16,7 @@ import org.opensearch.dataprepper.plugins.source.source_crawler.model.ItemInfo;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ 
+-import javax.inject.Named;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.util.ArrayList;
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/metrics/VendorAPIMetricsRecorder.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/metrics/VendorAPIMetricsRecorder.java
+index 038da3d..6197b3d 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/metrics/VendorAPIMetricsRecorder.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/metrics/VendorAPIMetricsRecorder.java
+@@ -13,8 +13,8 @@ import org.springframework.http.HttpStatus;
+ import org.springframework.http.ResponseEntity;
+ import org.springframework.web.client.HttpClientErrorException;
+ 
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.time.Duration;
+ import java.util.function.Supplier;
+ 
+diff --git a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryAfterHeaderStrategy.java b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryAfterHeaderStrategy.java
+index c433ccc..a350f41 100644
+--- a/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryAfterHeaderStrategy.java
++++ b/data-prepper-plugins/saas-source-plugins/source-crawler/src/main/java/org/opensearch/dataprepper/plugins/source/source_crawler/utils/retry/RetryAfterHeaderStrategy.java
+@@ -125,7 +125,7 @@ public class RetryAfterHeaderStrategy implements RetryStrategy {
+                 headers = ((HttpServerErrorException) ex).getResponseHeaders();
+             }
+ 
+-            if (headers != null && headers.containsKey(RETRY_AFTER)) {
++            if (headers != null && headers.containsHeader(RETRY_AFTER)) {
+                 String retryAfter = headers.getFirst(RETRY_AFTER);
+                 if (retryAfter != null) {
+                     // Some services send a fractional Retry-After (e.g. 299.997); round up so we never wait less than requested.
+@@ -136,7 +136,7 @@ public class RetryAfterHeaderStrategy implements RetryStrategy {
+                     }
+                 }
+             }
+-            if (headers != null && headers.containsKey(RATE_LIMIT_REMAINING) && headers.containsKey(RATE_LIMIT_RESET)) {
++            if (headers != null && headers.containsHeader(RATE_LIMIT_REMAINING) && headers.containsHeader(RATE_LIMIT_RESET)) {
+                 String xRateLimitRemaining = headers.getFirst(RATE_LIMIT_REMAINING);
+                 String resetEpoch = headers.getFirst(RATE_LIMIT_RESET);
+                 if (xRateLimitRemaining != null && xRateLimitRemaining.equals("0") && resetEpoch != null
+diff --git a/plugin-framework-osgi/build.gradle b/plugin-framework-osgi/build.gradle
+index 432fe47..3db6ffe 100644
+--- a/plugin-framework-osgi/build.gradle
++++ b/plugin-framework-osgi/build.gradle
+@@ -28,6 +28,6 @@ dependencies {
+     implementation libs.slf4j.api
+     implementation 'io.micrometer:micrometer-core'
+-    implementation 'javax.inject:javax.inject:1'
+-    implementation 'javax.annotation:javax.annotation-api:1.3.2'
++    implementation 'jakarta.inject:jakarta.inject-api:2.0.1'
++    implementation 'jakarta.annotation:jakarta.annotation-api:3.0.0'
+     testImplementation project(':data-prepper-test:test-data-prepper-version')
+ }
+diff --git a/plugin-framework-osgi/src/main/java/org/opensearch/dataprepper/plugin/osgi/OsgiFrameworkRunner.java b/plugin-framework-osgi/src/main/java/org/opensearch/dataprepper/plugin/osgi/OsgiFrameworkRunner.java
+index 0e529f7..5622785 100644
+--- a/plugin-framework-osgi/src/main/java/org/opensearch/dataprepper/plugin/osgi/OsgiFrameworkRunner.java
++++ b/plugin-framework-osgi/src/main/java/org/opensearch/dataprepper/plugin/osgi/OsgiFrameworkRunner.java
+@@ -21,8 +21,8 @@ import org.slf4j.LoggerFactory;
+ 
+-import javax.annotation.PostConstruct;
+-import javax.annotation.PreDestroy;
+-import javax.inject.Inject;
+-import javax.inject.Named;
++import jakarta.annotation.PostConstruct;
++import jakarta.annotation.PreDestroy;
++import jakarta.inject.Inject;
++import jakarta.inject.Named;
+ import java.io.File;
+ import java.util.Optional;
+ 
+diff --git a/settings.gradle b/settings.gradle
+index bb56a8d..2cf92a7 100644
+--- a/settings.gradle
++++ b/settings.gradle
+@@ -53,7 +53,7 @@ dependencyResolutionManagement {
+             version('opensearch', '1.3.14')
+             library('opensearch-client', 'org.opensearch.client', 'opensearch-rest-client').versionRef('opensearch')
+             library('opensearch-rhlc', 'org.opensearch.client', 'opensearch-rest-high-level-client').versionRef('opensearch')
+-            version('spring', '6.2.19')
++            version('spring', '7.0.9')
+             library('spring-core', 'org.springframework', 'spring-core').versionRef('spring')
+             library('spring-context', 'org.springframework', 'spring-context').versionRef('spring')
+             library('spring-web', 'org.springframework', 'spring-web').versionRef('spring')
+@@ -93,7 +93,7 @@ dependencyResolutionManagement {
+             version('mockito', '5.12.0')
+             version('hamcrest', '2.2')
+             version('awaitility', '4.2.0')
+-            version('spring', '6.2.19')
++            version('spring', '7.0.9')
+             version('slf4j', '2.0.6')
+             version('assertj', '3.27.3')
+             library('junit-core', 'org.junit.jupiter', 'junit-jupiter').versionRef('junit')
