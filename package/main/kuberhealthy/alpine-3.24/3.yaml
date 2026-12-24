@@ -1,0 +1,456 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-kuberhealthy
+variant: runtime
+tags:
+  - 3.2.5-alpine3.24
+  - 3.2.5-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  CLSX_VERSION: 2.1.1
+  COMMIT_SHA: 1e25fc5f17227601f29919d1b4168011f8453b4a
+  GOLANG_VERSION: 1.27.5-r3
+  NODEJS_VERSION: 24.23.0-r0
+  NPM_VERSION: 12.2.3-r2
+  PACKAGE_NAME: kuberhealthy-3
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "3.2"
+  SEMVER_MAJOR_VERSION: "3"
+  SEMVER_VERSION: 3.2.5
+  SVELTE_VERSION: 5.56.3
+  VERSION: 3.2.5
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: kuberhealthy-3
+      work-dir: /go/src/github.com/kuberhealthy/kuberhealthy
+      caches:
+        - path: /root/.npm
+      contents:
+        packages:
+          - busybox
+          - bash
+          - binutils
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - mawk
+          - sed
+          - golang-1.27=1.27.5-r3
+          - golang-1.27-oci-config=1.27.5-r3
+          - nodejs-24=24.23.0-r0
+          - npm-12=12.2.3-r2
+        files:
+          - url: git+https://github.com/kuberhealthy/kuberhealthy.git#v3.2.5
+            checksum: 1e25fc5f17227601f29919d1b4168011f8453b4a
+            path: /go/src/github.com/kuberhealthy/kuberhealthy
+            spdx:
+              name: kuberhealthy
+              version: 3.2.5
+              packages:
+                - name: kuberhealthy
+                  purl: pkg:golang/github.com/kuberhealthy/kuberhealthy/v3@3.2.5
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: build ui
+          work-dir: /go/src/github.com/kuberhealthy/kuberhealthy/assets/ui
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            test -s package-lock.json
+            test -s dist/index.html
+            rm -r dist
+
+            npm ci --no-audit --no-fund
+            test "$(node -p 'require("./node_modules/svelte/package.json").version')" = "5.56.3"
+            test "$(node -p 'require("./node_modules/clsx/package.json").version')" = "2.1.1"
+
+            npm run build
+            test -s dist/index.html
+            test -n "$(find dist/assets -maxdepth 1 -type f -name 'index-*.js')"
+
+            sm=$(mktemp -d)
+            npx --no-install vite build --sourcemap --outDir "$sm" --emptyOutDir
+            node -e '
+              const fs = require("fs"), path = require("path");
+              const dir = path.join(process.argv[1], "assets");
+              const set = new Set();
+              for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".map"))) {
+                for (const src of JSON.parse(fs.readFileSync(path.join(dir, f))).sources) {
+                  const m = src.match(/node_modules\/((?:@[^/]+\/)?[^/]+)\//);
+                  if (m) set.add(m[1]);
+                }
+              }
+              process.stdout.write([...set].sort().join("\n") + "\n");
+            ' "$sm" > /tmp/ui-bundled.txt
+            printf 'clsx\nsvelte\n' | diff -u - /tmp/ui-bundled.txt
+            rm -r "$sm"
+
+            install -d /tmp/ui-licenses/svelte /tmp/ui-licenses/clsx
+            install -m 0644 node_modules/svelte/LICENSE.md /tmp/ui-licenses/svelte/LICENSE.md
+            install -m 0644 node_modules/clsx/license /tmp/ui-licenses/clsx/license
+            grep -q 'Permission is hereby granted' /tmp/ui-licenses/svelte/LICENSE.md
+            grep -q 'Permission is hereby granted' /tmp/ui-licenses/clsx/license
+        - uses: spdx@v1
+          with:
+            license: MIT
+            name: svelte
+            purl: pkg:npm/svelte@5.56.3
+            version: 5.56.3
+        - uses: spdx@v1
+          with:
+            license: MIT
+            name: clsx
+            purl: pkg:npm/clsx@2.1.1
+            version: 2.1.1
+        - name: synchronize the upstream timeout watcher test
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/timeout-watcher-test.patch
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+              export GODEBUG=fips140=on
+            fi
+
+            CGO_ENABLED=0 go test -count=1 ./...
+        - name: build
+          uses: go/build@v1
+          with:
+            extra-env: GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+            fips: false
+            ldflags:
+              - -X main.GitRevision=v3.2.5
+            output: ${target.dir}/usr/bin/kuberhealthy
+            packages: ./cmd/kuberhealthy
+        - name: build dev
+          uses: go/build@v1
+          with:
+            extra-env: GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+            fips: false
+            ldflags:
+              - -X main.GitRevision=v3.2.5
+            output: ${target.dir}/usr/bin/kuberhealthy-dev
+            packages: ./cmd/kuberhealthy
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/kuberhealthy
+            devbin=${target.dir}/usr/bin/kuberhealthy-dev
+
+            for bin in "$runtime" "$devbin"; do
+              test -x "$bin"
+              info="/tmp/buildinfo.$(basename "$bin").txt"
+              go version -m "$bin" > "$info"
+              grep -qE '^[[:space:]]+build[[:space:]]+CGO_ENABLED=0$' "$info"
+              awk '$1 == "mod" && $2 == "github.com/kuberhealthy/kuberhealthy/v3" {found=1} END {exit !found}' "$info"
+              test "$(awk '$1 == "dep" && $2 == "golang.org/x/net" {print $3}' "$info")" = "v0.64.0"
+              text=$(awk '$1 == "dep" && $2 == "golang.org/x/text" {print $3}' "$info")
+              test -n "$text"
+              test "$(printf 'v0.41.0\n%s\n' "$text" | sort -V | head -n1)" = "v0.41.0"
+              if grep -qE '^[[:space:]]+=>' "$info"; then
+                echo "$bin: unexpected module replacement" >&2
+                exit 1
+              fi
+              grep -qaF "v3.2.5" "$bin"
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=v1\.0\.0(-[0-9a-f]+)?$' "$info"
+                grep -qE '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)' "$info"
+              elif grep -q fips140 "$info"; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+            done
+
+            grep -qE '^[[:space:]]+build[[:space:]]+-trimpath=true[[:space:]]*$' /tmp/buildinfo.kuberhealthy.txt
+            grep -qE '^[[:space:]]+build[[:space:]]+-ldflags=.*(^|[" ])-w([" ]|$)' /tmp/buildinfo.kuberhealthy.txt
+            readelf -S -W "$runtime" > /tmp/sections.kuberhealthy.txt
+            readelf -S -W "$devbin" > /tmp/sections.kuberhealthy-dev.txt
+            if grep -qF '.debug_' /tmp/sections.kuberhealthy.txt; then
+              echo "$runtime: runtime binary must not carry DWARF (-w)" >&2
+              exit 1
+            fi
+            grep -qF '.symtab' /tmp/sections.kuberhealthy.txt
+            grep -qF '.debug_info' /tmp/sections.kuberhealthy-dev.txt
+            if grep -qE '^[[:space:]]+build[[:space:]]+-trimpath=true' /tmp/buildinfo.kuberhealthy-dev.txt; then
+              echo "$devbin: dev binary must keep paths" >&2
+              exit 1
+            fi
+            if grep -qE '^[[:space:]]+build[[:space:]]+-ldflags=.*(^|[" ])-w([" ]|$)' /tmp/buildinfo.kuberhealthy-dev.txt; then
+              echo "$devbin: dev binary must keep DWARF" >&2
+              exit 1
+            fi
+        - name: stage data
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/kuberhealthy/kuberhealthy
+            data=${target.dir}/usr/share/kuberhealthy
+
+            install -D -m 0644 "$src/openapi.yaml" "$data/openapi.yaml"
+            install -d "$data/assets"
+            find "$src/assets" -mindepth 1 -maxdepth 1 -type f -print0 | xargs -0 -I{} install -m 0644 {} "$data/assets/"
+            test "$(find "$data/assets" -type f | wc -l)" -eq 8
+            test -s "$data/assets/logo-square.png"
+            test -s "$data/assets/example check.png"
+            test ! -e "$data/assets/ui"
+            cmp "$src/openapi.yaml" "$data/openapi.yaml"
+
+            cp -a "$data" "${target.dir}/usr/share/kuberhealthy-dev"
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+            src=/go/src/github.com/kuberhealthy/kuberhealthy
+            runtime=${target.dir}/usr/bin/kuberhealthy
+            devbin=${target.dir}/usr/bin/kuberhealthy-dev
+            out=${target.dir}/usr/share/licenses/kuberhealthy
+            work=$(mktemp -d)
+
+            test ! -e "$out"
+            install -d "$out/modules"
+
+            go list -deps -f '{{if not .Standard}}{{with .Module}}{{if not .Main}}{{.Path}}|{{.Version}}|{{.Dir}}|{{$.Dir}}{{end}}{{end}}{{end}}' ./cmd/kuberhealthy \
+              | grep . | LC_ALL=C sort -u > "$work/rows"
+            test -s "$work/rows"
+
+            cut -d'|' -f1,2 "$work/rows" | tr '|' '@' | LC_ALL=C sort -u > "$work/modules.txt"
+            test -s "$work/modules.txt"
+
+            : > "$work/files"
+            while IFS='|' read -r mod ver moddir pkgdir; do
+              case "$pkgdir" in
+                "$moddir" | "$moddir"/*) ;;
+                *)
+                  echo "package dir $pkgdir is outside module dir $moddir" >&2
+                  exit 1
+                  ;;
+              esac
+              d=$pkgdir
+              while :; do
+                find "$d" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) ! -name '*.go' -print0 \
+                  | while IFS= read -r -d '' f; do
+                    printf '%s\t%s\t%s\n' "$mod@$ver" "${f#"$moddir"/}" "$f"
+                  done >> "$work/files"
+                [ "$d" = "$moddir" ] && break
+                d=$(dirname "$d")
+              done
+            done < "$work/rows"
+            LC_ALL=C sort -u "$work/files" > "$work/files.txt"
+            test -s "$work/files.txt"
+
+            while IFS=$'\t' read -r key rel abs; do
+              install -D -m 0644 "$abs" "$out/modules/$key/$rel"
+            done < "$work/files.txt"
+
+            install -m 0644 "$work/modules.txt" "$out/modules.txt"
+            install -m 0644 "$src/LICENSE" "$out/LICENSE"
+            install -m 0644 "$src/NOTICE" "$out/NOTICE"
+            grep -q 'Apache License' "$out/LICENSE"
+            grep -q 'Comcast' "$out/NOTICE"
+
+            install -d "$out/ui/svelte" "$out/ui/clsx"
+            install -m 0644 /tmp/ui-licenses/svelte/LICENSE.md "$out/ui/svelte/LICENSE.md"
+            install -m 0644 /tmp/ui-licenses/clsx/license "$out/ui/clsx/license"
+
+            bin_deps() {
+              go version -m "$1" | awk '
+                function emit() { if (p != "") print p "@" v }
+                $1 == "dep" { emit(); p = $2; v = $3; next }
+                $1 == "=>" { v = $3; next }
+                END { emit() }' | LC_ALL=C sort -u
+            }
+            bin_deps "$runtime" > "$work/runtime.txt"
+            bin_deps "$devbin" > "$work/dev.txt"
+            test -s "$work/runtime.txt"
+
+            for set in runtime dev; do
+              LC_ALL=C comm -3 "$work/modules.txt" "$work/$set.txt" > "$work/diff.$set"
+              if [ -s "$work/diff.$set" ]; then
+                echo "module set differs between modules.txt and the $set binary:" >&2
+                cat "$work/diff.$set" >&2
+                exit 1
+              fi
+            done
+
+            while IFS= read -r m; do
+              if [ -z "$(find "$out/modules/$m" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \) 2> /dev/null)" ]; then
+                echo "no module-root license for $m" >&2
+                exit 1
+              fi
+            done < "$work/modules.txt"
+
+            while IFS='|' read -r mod ver moddir pkgdir; do
+              find "$moddir" -maxdepth 1 -type f \( -iname 'NOTICE*' -o -iname 'PATENTS*' \) -print0 \
+                | while IFS= read -r -d '' f; do
+                  test -s "$out/modules/$mod@$ver/$(basename "$f")"
+                done
+            done < "$work/rows"
+
+            named() {
+              local m
+              m=$(awk -v p="$1" 'index($0, p "@") == 1' "$work/modules.txt")
+              test -n "$m"
+              test "$(printf '%s\n' "$m" | wc -l)" -eq 1
+              shift
+              for rel in "$@"; do
+                test -s "$out/modules/$m/$rel"
+              done
+              printf '%s\n' "$out/modules/$m"
+            }
+            y3=$(named go.yaml.in/yaml/v3 LICENSE NOTICE)
+            grep -q 'Permission is hereby granted' "$y3/LICENSE"
+            grep -q 'Apache License' "$y3/LICENSE"
+            named go.yaml.in/yaml/v2 LICENSE LICENSE.libyaml NOTICE > /dev/null
+            named k8s.io/apimachinery third_party/forked/golang/LICENSE third_party/forked/golang/PATENTS > /dev/null
+            named k8s.io/utils third_party/forked/golang/LICENSE third_party/forked/golang/PATENTS \
+              third_party/forked/golang/btree/LICENSE internal/third_party/forked/golang/LICENSE \
+              internal/third_party/forked/golang/PATENTS > /dev/null
+            named k8s.io/kube-openapi pkg/internal/third_party/go-json-experiment/json/LICENSE \
+              pkg/validation/spec/LICENSE > /dev/null
+            named github.com/prometheus/client_golang internal/github.com/golang/gddo/LICENSE NOTICE > /dev/null
+
+            cut -f1,2 "$work/files.txt"
+            find "$out" -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \) -print0 > "$work/grants"
+            apache=0 bsd3=0 isc=0 mit=0
+            while IFS= read -r -d '' f; do
+              known=0
+              if grep -q 'Apache License' "$f"; then
+                apache=$((apache + 1))
+                known=1
+              fi
+              if grep -q 'Permission is hereby granted, free of charge' "$f"; then
+                mit=$((mit + 1))
+                known=1
+              fi
+              if grep -qE 'Permission to use, copy, modify, and(/or)? distribute this software for any' "$f"; then
+                isc=$((isc + 1))
+                known=1
+              fi
+              if grep -q 'Redistribution and use in source and binary forms' "$f"; then
+                if grep -qE 'Neither the name|names of (its|their) contributors' "$f"; then
+                  bsd3=$((bsd3 + 1))
+                  known=1
+                else
+                  echo "$f: BSD text without the third clause; outside the package license expression" >&2
+                  exit 1
+                fi
+              fi
+              if [ "$known" -eq 0 ]; then
+                echo "$f: grant outside Apache-2.0 AND BSD-3-Clause AND ISC AND MIT; update the package license" >&2
+                exit 1
+              fi
+            done < "$work/grants"
+            echo "license grants: Apache-2.0=$apache BSD-3-Clause=$bsd3 ISC=$isc MIT=$mit"
+            test "$apache" -gt 0
+            test "$bsd3" -gt 0
+            test "$isc" -gt 0
+            test "$mit" -gt 0
+
+            if grep -rlE 'GNU (Lesser )?General Public License|Mozilla Public License' "$out" >&2; then
+              echo "copyleft license text in the bundle; decide before shipping" >&2
+              exit 1
+            fi
+
+            cp -a "$out" "${target.dir}/usr/share/licenses/kuberhealthy-dev"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            install -d "${target.dir}/opt/docker/sbom" "${target.dir}/opt/docker/sbom-dev"
+            for name in kuberhealthy svelte clsx; do
+              sbom=/opt/docker/sbom/$name
+              test -n "$(find "$sbom" -maxdepth 1 -type f -name '*.json')"
+              cp -a "$sbom" "${target.dir}/opt/docker/sbom/"
+              cp -a "$sbom" "${target.dir}/opt/docker/sbom-dev/"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!kuberhealthy-3-dev'
+                - '!kuberhealthy-3-fips'
+                - '!kuberhealthy-3-fips-dev'
+            conflicts:
+              - kuberhealthy-3-dev
+              - kuberhealthy-3-fips
+              - kuberhealthy-3-fips-dev
+            description: Kubernetes operator that runs synthetic health checks and reports their results
+            files:
+              - usr/bin/kuberhealthy
+              - usr/share/kuberhealthy
+              - usr/share/licenses/kuberhealthy
+              - opt/docker/sbom/kuberhealthy
+              - opt/docker/sbom/svelte
+              - opt/docker/sbom/clsx
+            license: Apache-2.0 AND BSD-3-Clause AND ISC AND MIT
+            name: kuberhealthy-3
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!kuberhealthy-3'
+                    - '!kuberhealthy-3-fips'
+                    - '!kuberhealthy-3-fips-dev'
+                conflicts:
+                  - kuberhealthy-3
+                  - kuberhealthy-3-fips
+                  - kuberhealthy-3-fips-dev
+                files:
+                  - path: usr/bin/kuberhealthy
+                    source: usr/bin/kuberhealthy-dev
+                  - path: usr/share/kuberhealthy
+                    source: usr/share/kuberhealthy-dev
+                  - path: usr/share/licenses/kuberhealthy
+                    source: usr/share/licenses/kuberhealthy-dev
+                  - path: opt/docker/sbom/kuberhealthy
+                    source: opt/docker/sbom-dev/kuberhealthy
+                  - path: opt/docker/sbom/svelte
+                    source: opt/docker/sbom-dev/svelte
+                  - path: opt/docker/sbom/clsx
+                    source: opt/docker/sbom-dev/clsx
+                name: kuberhealthy-3-dev
+            url: https://github.com/kuberhealthy/kuberhealthy
+            version: 3.2.5
+      paths:
+        - type: file
+          path: ${source.dir}/patch/timeout-watcher-test.patch
+          uid: 0
+          gid: 0
+          source: package/main/kuberhealthy/patch/timeout-watcher-test.patch
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
