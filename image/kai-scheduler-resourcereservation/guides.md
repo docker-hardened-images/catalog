@@ -17,8 +17,9 @@ This Docker Hardened KAI Scheduler Resource Reservation image includes:
 - The resource reservation binary at `/usr/bin/kai-scheduler-resourcereservation`, started through the upstream entry
   point `/workspace/app`.
 - The license and notice texts under `/usr/share/licenses/kai-scheduler-resourcereservation/`: `LICENSE`, `NOTICE`,
-  `COPYRIGHT` on 0.19 only, and `third_party/` with the notices of every compiled-in Go module, `MODULES.txt`, and the
-  Go `LICENSE` and `PATENTS`. `/workspace/NOTICE`, and `/workspace/COPYRIGHT` on 0.19, point to these files.
+  `COPYRIGHT` on 0.19 and 0.22 only, and `third_party/` with the notices of every compiled-in Go module, `MODULES.txt`,
+  and the Go `LICENSE` and `PATENTS`. `/workspace/NOTICE`, and `/workspace/COPYRIGHT` on 0.19 and 0.22, point to these
+  files.
 - CA certificates and time zone data.
 
 The image does not include the NVIDIA Management Library (NVML). On GPU nodes the NVIDIA container runtime injects
