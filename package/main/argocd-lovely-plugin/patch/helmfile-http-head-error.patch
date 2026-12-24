@@ -1,0 +1,40 @@
+Description: Return the http.Head error from HttpFileExists instead of reading a nil response.
+Origin: DHI-internal (helmfile v1.9.0 reads head.StatusCode before checking err)
+Base-Tree: git https://github.com/helmfile/helmfile.git 5e73b9c886cac5edcf134cedae113b2d0f48689c
+Forwarded: no (opening the upstream issue is a maintainer follow-up, see the package README)
+Verify: test argocd_lovely_plugin_test.go::TestHelmfileRemoteHeadErrorIsReported
+Drop-When: never: no released helmfile version handles the http.Head error in HttpFileExists; recheck on each helmfile bump
+
+HttpFileExists runs before every plain https:// remote values, bases or state
+file download. At the base tree it dereferences the response before looking at
+the error, so any transport failure (DNS, refused connection, rejected TLS
+handshake) panics with a nil pointer dereference instead of reporting the
+error. The change returns the error http.Head already produced and only then
+defers the body close. The 2xx check and its message are unchanged, so the
+success path and the non-2xx error text are what upstream returns; the body of
+a non-2xx response is now also closed.
+
+--- a/pkg/remote/remote.go
++++ b/pkg/remote/remote.go
+@@ -734,14 +734,17 @@
+ 
+ func HttpFileExists(path string) error {
+ 	head, err := http.Head(path)
+-	statusOK := head.StatusCode >= 200 && head.StatusCode < 300
+-	if !statusOK {
+-		return fmt.Errorf("%s is not exists: head request get http code %d", path, head.StatusCode)
++	if err != nil {
++		return err
+ 	}
+ 	defer func() {
+ 		_ = head.Body.Close()
+ 	}()
+-	return err
++	statusOK := head.StatusCode >= 200 && head.StatusCode < 300
++	if !statusOK {
++		return fmt.Errorf("%s is not exists: head request get http code %d", path, head.StatusCode)
++	}
++	return nil
+ }
+ 
+ // stripSubdirSelector removes the helmfile "@<file>" selector from a remote
