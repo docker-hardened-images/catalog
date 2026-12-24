@@ -1,0 +1,390 @@
+Subject: Observe concurrent work directly in upstream tests
+Origin: DHI-internal (builder-independent concurrency fixtures)
+Base-Tree: git https://github.com/Altinity/clickhouse-backup.git bbed4ad060ece088f1fc58f2e684030d78682eef
+Verify: cmd `go test -short -count=1 ./...` expect "ok"
+Forwarded: no (test fixture repair carried for DHI builders)
+Drop-When: never: retain until upstream uses synchronization rather than elapsed-time speed ratios
+
+Independent elapsed-time samples include scheduler, filesystem, pipe and CPU
+costs, so concurrent transfers can appear slower on shared or emulated builders.
+Observe outstanding SFTP requests and block first responses until all sixteen configured requests overlap;
+use first-wave barriers for ranged fetches and rebase copies. Serial controls and
+all byte, object, metadata and error checks remain. Deadlines detect missing
+concurrency rather than asserting throughput. Only test files change.
+
+diff --git a/pkg/backup/rebase_test.go b/pkg/backup/rebase_test.go
+index 06f611f..7a4e799 100644
+--- a/pkg/backup/rebase_test.go
++++ b/pkg/backup/rebase_test.go
+@@ -11,6 +11,7 @@ import (
+ 	"sort"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+@@ -41,13 +42,12 @@ func (f rebaseMockFile) LastModified() time.Time { return time.Unix(1, 0) }
+ 
+ type rebaseRemoteMock struct {
+ 	storage.RemoteStorage
+-	kind   string
+-	mu     sync.Mutex
+-	files  map[string][]byte
+-	errs   map[string]error
+-	copied map[string]string // dstKey -> srcKey
+-	// copyDelay - duration of every CopyObject call, to measure copy parallelism
+-	copyDelay time.Duration
++	kind     string
++	mu       sync.Mutex
++	files    map[string][]byte
++	errs     map[string]error
++	copied   map[string]string // dstKey -> srcKey
++	copyHook func(context.Context) error
+ }
+ 
+ func (m *rebaseRemoteMock) Kind() string { return m.kind }
+@@ -126,7 +126,11 @@ func (m *rebaseRemoteMock) CopyObject(ctx context.Context, srcSize int64, _, src
+ 	m.mu.Lock()
+ 	m.copied[dstKey] = srcKey
+ 	m.mu.Unlock()
+-	time.Sleep(m.copyDelay)
++	if m.copyHook != nil {
++		if err := m.copyHook(ctx); err != nil {
++			return 0, err
++		}
++	}
+ 	if err := ctx.Err(); err != nil {
+ 		return 0, err
+ 	}
+@@ -459,22 +463,38 @@ func TestRebaseTableNothingRequired(t *testing.T) {
+ // the archive branch needs a real compressed stream and stays covered by test/integration),
+ // copies inside one table run in parallel bounded by rebase_concurrency, https://github.com/Altinity/clickhouse-backup/issues/1648
+ func TestRebaseTableObjectDiskBlobs(t *testing.T) {
+-	durations := map[int]time.Duration{}
+ 	for _, concurrency := range []int{1, 4} {
+ 		f := newRebaseFixture(t, DirectoryFormat)
+ 		f.setDiskType("s3")
+ 		f.concurrency = concurrency
+-		f.mock.copyDelay = 50 * time.Millisecond
++		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++		defer cancel()
++		var entered, inFlight, peak atomic.Int64
++		ready := make(chan struct{})
++		f.mock.copyHook = func(context.Context) error {
++			n := inFlight.Add(1)
++			defer inFlight.Add(-1)
++			for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
++			}
++			if entered.Add(1) == int64(concurrency) {
++				close(ready)
++			}
++			select {
++			case <-ready:
++				return nil
++			case <-ctx.Done():
++				return ctx.Err()
++			}
++		}
+ 		// object disk metadata VersionRelativePath: version, count+total, size+path per object, refcount;
+ 		// zero-size objects must be skipped, frozen_metadata.txt must not be parsed as blob metadata
+ 		f.mock.files[rebasePartKey("full", "part_full", "data.bin")] = []byte("2\n5\t40\n10\txyz/blob1\n0\txyz/blob0\n10\txyz/blob3\n10\txyz/blob4\n10\txyz/blob5\n0\n")
+ 		f.mock.files[rebasePartKey("full", "part_full", "frozen_metadata.txt")] = []byte("not blob metadata")
+ 		f.mock.files[rebasePartKey("inc1", "part_inc1", "data.bin")] = []byte("2\n1\t7\n7\tabc/blob2\n0\n")
+ 
+-		start := time.Now()
+ 		_, objectDiskBytes, _, err := f.rebaseTable(t)
+-		durations[concurrency] = time.Since(start)
+ 		require.NoError(t, err)
++		require.Equal(t, int64(concurrency), peak.Load(), "copies must overlap up to the configured bound")
+ 		require.Equal(t, int64(40+7), objectDiskBytes)
+ 
+ 		require.Equal(t, rebasePartKey("full", "part_full", "data.bin"), f.mock.copied[rebasePartKey("inc2", "part_full", "data.bin")])
+@@ -485,7 +505,6 @@ func TestRebaseTableObjectDiskBlobs(t *testing.T) {
+ 		_, blob0Copied := f.mock.copied["disks-cold/inc2/default/xyz/blob0"]
+ 		require.False(t, blob0Copied, "zero-size storage objects must be skipped")
+ 	}
+-	require.Lessf(t, durations[4], durations[1], "rebase_concurrency=4 must be faster than serial copy, durations: %v", durations)
+ }
+ 
+ func TestRebaseTableErrors(t *testing.T) {
+diff --git a/pkg/storage/ranged_reader_test.go b/pkg/storage/ranged_reader_test.go
+index a566546..ce7fc03 100644
+--- a/pkg/storage/ranged_reader_test.go
++++ b/pkg/storage/ranged_reader_test.go
+@@ -166,24 +166,36 @@ func TestRangedReadersSharingSmallBudgetAllComplete(t *testing.T) {
+ 	require.True(t, budgetFullyFree(budget, 2))
+ }
+ 
+-// With a per-request ceiling, N ranges of one object finish ~N times faster than one stream: this is the
+-// single-big-part tail of a restore.
++// Every worker must enter fetch before the first wave is released. This proves
++// actual overlap independently of scheduling latency and transfer throughput.
+ func TestRangedReaderScalesWithWorkers(t *testing.T) {
+ 	data := randomBytes(t, 32*1024*1024)
+-	elapsed := func(workers int) time.Duration {
+-		f := &memFetcher{data: data, failChunkAt: -1, bytesPerSec: 64 * 1024 * 1024}
++	for _, workers := range []int{1, 8} {
++		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++		defer cancel()
++		f := &memFetcher{data: data, failChunkAt: -1}
++		var entered atomic.Int64
++		ready := make(chan struct{})
++		fetch := func(ctx context.Context, offset, length int64) (io.ReadCloser, error) {
++			if entered.Add(1) == int64(workers) {
++				close(ready)
++			}
++			select {
++			case <-ready:
++			case <-ctx.Done():
++				return nil, ctx.Err()
++			}
++			return f.fetch(ctx, offset, length)
++		}
+ 		budget := semaphore.NewWeighted(int64(workers))
+-		start := time.Now()
+-		r := newRangedReader(context.Background(), f.fetch, int64(len(data)), 1024*1024, workers, 0, budget)
+-		_, err := io.Copy(io.Discard, r)
+-		require.NoError(t, err)
++		r := newRangedReader(ctx, fetch, int64(len(data)), 1024*1024, workers, 0, budget)
++		got, err := io.ReadAll(r)
++		require.NoError(t, err, "all configured workers must reach the fetch barrier")
+ 		require.NoError(t, r.Close())
+-		return time.Since(start)
++		require.Equal(t, data, got, "parallel ranges must preserve every byte in order")
++		require.Equal(t, int64(32), f.requests.Load(), "one request per chunk")
++		require.True(t, budgetFullyFree(budget, int64(workers)))
+ 	}
+-	one := elapsed(1)
+-	eight := elapsed(8)
+-	t.Logf("32MiB at 64MiB/s per request: 1 worker %s, 8 workers %s (%.1fx)", one, eight, float64(one)/float64(eight))
+-	require.Greater(t, float64(one)/float64(eight), 4.0, "8 concurrent ranges must be several times faster than one stream")
+ }
+ 
+ // rangedRemote serves one tar archive through the RangedReaderProvider path only; the single-stream
+diff --git a/pkg/storage/sftp_test.go b/pkg/storage/sftp_test.go
+index 517eefe..a41e45f 100644
+--- a/pkg/storage/sftp_test.go
++++ b/pkg/storage/sftp_test.go
+@@ -3,9 +3,11 @@ package storage
+ import (
+ 	"bytes"
+ 	"context"
++	"encoding/binary"
+ 	"io"
+ 	"os"
+ 	"path/filepath"
++	"sync"
+ 	"testing"
+ 	"time"
+ 
+@@ -15,100 +17,141 @@ import (
+ 	"github.com/stretchr/testify/require"
+ )
+ 
+-// delayLine delivers everything read from src after delay without serializing it,
+-// so it adds latency like a network round trip but keeps the throughput
+-func delayLine(src io.Reader, delay time.Duration) io.Reader {
+-	type chunk struct {
+-		data []byte
+-		at   time.Time
+-	}
+-	pr, pw := io.Pipe()
+-	chunks := make(chan chunk, 4096)
+-	go func() {
+-		defer close(chunks)
+-		for {
+-			buf := make([]byte, 64*1024)
+-			n, err := src.Read(buf)
+-			if n > 0 {
+-				chunks <- chunk{data: buf[:n], at: time.Now().Add(delay)}
+-			}
+-			if err != nil {
+-				return
+-			}
++// packetConcurrency observes outstanding READ or WRITE requests on the real SFTP
++// wire. In concurrent cases the first response waits for all 16 configured requests: a
++// serial implementation fails by deadline rather than by a machine speed ratio.
++type packetConcurrency struct {
++	mu      sync.Mutex
++	kind    byte
++	pending map[uint32]bool
++	max     int
++	overlap chan struct{}
++	once    sync.Once
++	ctx     context.Context
++	gate    bool
++}
++
++type observedPackets struct {
++	src     io.Reader
++	state   *packetConcurrency
++	request bool
++	buf     *bytes.Reader
++}
++
++func (r *observedPackets) Read(p []byte) (int, error) {
++	if r.buf == nil || r.buf.Len() == 0 {
++		kind, body, err := sftpReadPacket(r.src)
++		if err != nil {
++			return 0, err
+ 		}
+-	}()
+-	go func() {
+-		for c := range chunks {
+-			time.Sleep(time.Until(c.at))
+-			if _, err := pw.Write(c.data); err != nil {
+-				return
++		st := r.state
++		if len(body) >= 4 {
++			id := binary.BigEndian.Uint32(body[:4])
++			st.mu.Lock()
++			if r.request && kind == st.kind {
++				st.pending[id] = true
++				if len(st.pending) > st.max {
++					st.max = len(st.pending)
++				}
++				if len(st.pending) >= 16 {
++					st.once.Do(func() { close(st.overlap) })
++				}
++			}
++			tracked := !r.request && st.pending[id]
++			st.mu.Unlock()
++			if tracked {
++				if st.gate {
++					select {
++					case <-st.overlap:
++					case <-st.ctx.Done():
++						return 0, st.ctx.Err()
++					}
++				}
++				st.mu.Lock()
++				delete(st.pending, id)
++				st.mu.Unlock()
+ 			}
+ 		}
+-		_ = pw.Close()
+-	}()
+-	return pr
++		packet := binary.BigEndian.AppendUint32(nil, uint32(len(body)+1))
++		packet = append(packet, kind)
++		r.buf = bytes.NewReader(append(packet, body...))
++	}
++	return r.buf.Read(p)
+ }
+ 
+-func newTestSFTP(t *testing.T, concurrency int, rtt time.Duration) *SFTP {
++func newTestSFTP(t *testing.T, concurrency int, kind byte, gate bool) (*SFTP, *packetConcurrency) {
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	t.Cleanup(cancel)
++	st := &packetConcurrency{kind: kind, pending: map[uint32]bool{}, overlap: make(chan struct{}), ctx: ctx, gate: gate}
+ 	clientToServerR, clientToServerW := io.Pipe()
+ 	serverToClientR, serverToClientW := io.Pipe()
++	closePipes := func() {
++		_ = clientToServerR.CloseWithError(ctx.Err())
++		_ = clientToServerW.CloseWithError(ctx.Err())
++		_ = serverToClientR.CloseWithError(ctx.Err())
++		_ = serverToClientW.CloseWithError(ctx.Err())
++	}
++	context.AfterFunc(ctx, closePipes)
+ 	server, err := libSFTP.NewServer(struct {
+ 		io.Reader
+ 		io.WriteCloser
+-	}{delayLine(clientToServerR, rtt), serverToClientW})
++	}{&observedPackets{src: clientToServerR, state: st, request: true}, serverToClientW})
+ 	require.NoError(t, err)
+ 	go func() { _ = server.Serve() }()
+ 	opts := []libSFTP.ClientOption{libSFTP.UseConcurrentReads(true), libSFTP.UseConcurrentWrites(true), libSFTP.MaxConcurrentRequestsPerFile(16)}
+-	client, err := libSFTP.NewClientPipe(serverToClientR, clientToServerW, opts...)
++	client, err := libSFTP.NewClientPipe(&observedPackets{src: serverToClientR, state: st}, clientToServerW, opts...)
+ 	require.NoError(t, err)
+ 	t.Cleanup(func() {
+-		// the client waits for its receive loop, which ends when the server side is closed
++		cancel()
++		closePipes()
+ 		_ = server.Close()
+ 		_ = client.Close()
+ 	})
+-	return &SFTP{sftpClient: client, Config: &config.SFTPConfig{Concurrency: concurrency}}
++	return &SFTP{sftpClient: client, Config: &config.SFTPConfig{Concurrency: concurrency}}, st
++}
++
++func (st *packetConcurrency) peak() int {
++	st.mu.Lock()
++	defer st.mu.Unlock()
++	return st.max
+ }
+ 
+ // TestSFTPPutFileAbsolutePipeIsConcurrent compressed uploads pass an io.Pipe without a size to PutFileAbsolute,
+ // sftp.File.ReadFrom then sends one write per round trip, see https://github.com/Altinity/clickhouse-backup/issues/1607
+ func TestSFTPPutFileAbsolutePipeIsConcurrent(t *testing.T) {
+-	const rtt = 5 * time.Millisecond
+ 	data := bytes.Repeat([]byte("0123456789abcdef"), 2*1024*1024/16)
+-	upload := func(concurrency int) time.Duration {
+-		sftp := newTestSFTP(t, concurrency, rtt)
++	upload := func(concurrency int) int {
++		sftp, observed := newTestSFTP(t, concurrency, 6, concurrency > 0)
+ 		key := filepath.Join(t.TempDir(), "sub", "archive.tar")
+ 		pr, pw := io.Pipe()
++		t.Cleanup(func() { _ = pr.Close(); _ = pw.Close() })
+ 		go func() {
+ 			_, err := pw.Write(data)
+ 			_ = pw.CloseWithError(err)
+ 		}()
+-		start := time.Now()
+ 		require.NoError(t, sftp.PutFileAbsolute(context.Background(), key, pr, 0))
+-		elapsed := time.Since(start)
+ 		uploaded, err := os.ReadFile(key)
+ 		require.NoError(t, err)
+ 		require.Equal(t, data, uploaded)
+-		return elapsed
++		return observed.peak()
+ 	}
+ 	sequential := upload(0)
+ 	concurrent := upload(16)
+-	t.Logf("sequential=%s concurrent=%s", sequential, concurrent)
+-	// 64 writes of 32KiB, at least 320ms one by one, about 4 round trips with 16 in flight
+-	require.Less(t, concurrent, sequential/3, "upload from a pipe should keep several writes in flight")
++	require.Equal(t, 1, sequential, "control must issue one WRITE at a time")
++	require.GreaterOrEqual(t, concurrent, 16, "upload from a pipe must fill the configured WRITE window")
+ }
+ 
+ // TestSFTPRateLimitedDownloadIsConcurrent download_max_bytes_per_second wraps the sftp.File,
+ // io.Copy must still reach its concurrent WriteTo instead of one 32KiB Read per round trip,
+ // see https://github.com/Altinity/clickhouse-backup/issues/1607
+ func TestSFTPRateLimitedDownloadIsConcurrent(t *testing.T) {
+-	const rtt = 5 * time.Millisecond
+ 	data := bytes.Repeat([]byte("0123456789abcdef"), 2*1024*1024/16)
+ 	key := filepath.Join(t.TempDir(), "archive.tar")
+ 	require.NoError(t, os.WriteFile(key, data, 0644))
+ 	// far above the test throughput, so only the read pattern matters
+ 	limiter := bwlimit.New(1024 * 1024 * 1024)
+-	download := func(hideWriterTo bool) time.Duration {
+-		sftp := newTestSFTP(t, 16, rtt)
++	download := func(hideWriterTo bool) int {
++		sftp, observed := newTestSFTP(t, 16, 5, !hideWriterTo)
+ 		r, err := sftp.GetFileReaderAbsolute(context.Background(), key)
+ 		require.NoError(t, err)
+ 		if hideWriterTo {
+@@ -116,18 +159,16 @@ func TestSFTPRateLimitedDownloadIsConcurrent(t *testing.T) {
+ 		}
+ 		r = bwlimit.ReadCloser(context.Background(), r, limiter)
+ 		var dst bytes.Buffer
+-		start := time.Now()
+ 		// hide bytes.Buffer.ReadFrom, it reads with large buffers which sftp.File.Read splits into concurrent requests,
+ 		// the nio pipe in DownloadCompressedStream and the os.File in DownloadPath read with 32KiB
+ 		_, err = io.Copy(struct{ io.Writer }{&dst}, r)
+-		elapsed := time.Since(start)
+ 		require.NoError(t, err)
+ 		require.NoError(t, r.Close())
+ 		require.Equal(t, data, dst.Bytes())
+-		return elapsed
++		return observed.peak()
+ 	}
+ 	sequential := download(true)
+ 	concurrent := download(false)
+-	t.Logf("sequential=%s concurrent=%s", sequential, concurrent)
+-	require.Less(t, concurrent, sequential/3, "rate limited download should keep several reads in flight")
++	require.Equal(t, 1, sequential, "control must issue one READ at a time")
++	require.GreaterOrEqual(t, concurrent, 16, "rate limited download must fill the configured READ window")
+ }

@@ -1,0 +1,283 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-clickhouse-backup
+variant: runtime
+tags:
+  - 2.8.5-alpine3.24
+  - 2.8.5-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: bbed4ad060ece088f1fc58f2e684030d78682eef
+  GOLANG_VERSION: 1.27.5-r3
+  PACKAGE_NAME: clickhouse-backup-2
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "2.8"
+  SEMVER_MAJOR_VERSION: "2"
+  SEMVER_VERSION: 2.8.5
+  VERSION: 2.8.5
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: clickhouse-backup-2
+      work-dir: /go/src/github.com/altinity/clickhouse-backup
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - grep
+          - mawk
+          - sed
+          - golang-1.27=1.27.5-r3
+          - golang-1.27-oci-config=1.27.5-r3
+        files:
+          - url: git+https://github.com/Altinity/clickhouse-backup.git#v2.8.5
+            checksum: bbed4ad060ece088f1fc58f2e684030d78682eef
+            path: /go/src/github.com/altinity/clickhouse-backup
+            spdx:
+              name: clickhouse-backup
+              version: 2.8.5
+              packages:
+                - name: clickhouse-backup
+                  purl: pkg:golang/github.com/Altinity/clickhouse-backup/v2@2.8.5
+                  license: MIT
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: make concurrency fixtures independent of builder throughput
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/deterministic-concurrency-tests.patch
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps: []
+            download: true
+        - uses: go/hermetic@v1
+        - name: stage module licenses
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/altinity/clickhouse-backup
+            stage=/opt/licenses-staging
+            rm -rf "$stage"
+            install -d "$stage/third_party"
+            test -s "$src/LICENSE"
+            grep -q 'Permission is hereby granted' "$src/LICENSE"
+            install -m644 "$src/LICENSE" "$stage/LICENSE"
+
+            cd "$src"
+            go list -tags netgo,osusergo -deps -f '{{with .Module}}{{if not .Main}}{{if .Replace}}{{.Replace.Path}}@{{.Replace.Version}}{{else}}{{.Path}}@{{.Version}}{{end}}{{end}}{{end}}' ./cmd/clickhouse-backup \
+              | grep -v -e '@$' -e '^$' | sort -u > /tmp/module-deps.txt
+            test -s /tmp/module-deps.txt
+
+            cd /tmp
+            while read -r mod; do
+              json=$(go mod download -json "$mod")
+              dir=$(printf '%s\n' "$json" | sed -n 's/^[[:space:]]*"Dir": "\(.*\)",\{0,1\}$/\1/p')
+              test -n "$dir"
+              test -d "$dir"
+              out="$stage/third_party/$mod"
+              install -d "$out"
+              find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) -exec install -m644 {} "$out/" \;
+              test -n "$(ls -A "$out")"
+            done < /tmp/module-deps.txt
+
+            gl=$(find "$stage/third_party/golang.org/x" -maxdepth 2 -name LICENSE -print -quit)
+            test -n "$gl"
+            install -d "$stage/third_party/golang"
+            install -m644 "$gl" "$stage/third_party/golang/LICENSE"
+            echo "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad  $stage/third_party/golang/LICENSE" | sha256sum -c -
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            if [ "false" = "true" ]; then
+              export GODEBUG=fips140=on
+            fi
+
+            CGO_ENABLED=0 go test -short -count=1 ./...
+        - name: build
+          uses: go/build@v1
+          with:
+            extra-args: -buildvcs=false
+            fips: false
+            ldflags:
+              - -X main.version=2.8.5
+              - -X main.gitCommit=bbed4ad060ece088f1fc58f2e684030d78682eef
+              - -X main.buildDate=$(date -u -d @${SOURCE_DATE_EPOCH} +%F)
+              - -X main.buildArch=linux/${target.arch}
+            output: ${target.dir}/usr/bin/clickhouse-backup
+            packages: ./cmd/clickhouse-backup
+            tags: netgo,osusergo
+        - name: build dev
+          uses: go/build@v1
+          with:
+            extra-args: -buildvcs=false
+            fips: false
+            ldflags:
+              - -X main.version=2.8.5
+              - -X main.gitCommit=bbed4ad060ece088f1fc58f2e684030d78682eef
+              - -X main.buildDate=$(date -u -d @${SOURCE_DATE_EPOCH} +%F)
+              - -X main.buildArch=linux/${target.arch}
+            output: ${target.dir}/usr/bin/clickhouse-backup-dev
+            packages: ./cmd/clickhouse-backup
+            strip: false
+            tags: netgo,osusergo
+        - name: assert fips module linked
+          runs: |
+            set -eux -o pipefail
+
+            if [ "false" = "true" ]; then
+              grep -aqF 'crypto/internal/fips140/v' "${target.dir}/usr/bin/clickhouse-backup"
+              grep -aqF 'crypto/internal/fips140/v' "${target.dir}/usr/bin/clickhouse-backup-dev"
+            fi
+        - name: binary sbom
+          uses: sbom@v1
+          with:
+            prefix: clickhouse-backup-go
+            source: ${target.dir}/usr/bin/clickhouse-backup
+        - name: dev binary sbom
+          uses: sbom@v1
+          with:
+            prefix: clickhouse-backup-go-dev
+            source: ${target.dir}/usr/bin/clickhouse-backup-dev
+        - name: stage sboms
+          runs: |
+            set -eux -o pipefail
+
+            test -s /opt/docker/sbom/clickhouse-backup/.spdx.clickhouse-backup.json
+            test -s /opt/docker/sbom/clickhouse-backup-go/.spdx.clickhouse-backup-go.json
+            test -s /opt/docker/sbom/clickhouse-backup-go-dev/.spdx.clickhouse-backup-go-dev.json
+
+            mkdir -p "${target.dir}/opt/docker/sbom" "${target.dir}/opt/docker/sbom-dev"
+            cp -a /opt/docker/sbom/clickhouse-backup "${target.dir}/opt/docker/sbom/"
+            cp -a /opt/docker/sbom/clickhouse-backup-go "${target.dir}/opt/docker/sbom/"
+            cp -a /opt/docker/sbom/clickhouse-backup "${target.dir}/opt/docker/sbom-dev/"
+            cp -a /opt/docker/sbom/clickhouse-backup-go-dev "${target.dir}/opt/docker/sbom-dev/"
+        - name: stage and reconcile licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/altinity/clickhouse-backup
+            bin="${target.dir}/usr/bin/clickhouse-backup"
+            devbin="${target.dir}/usr/bin/clickhouse-backup-dev"
+            lic="${target.dir}/usr/share/licenses/clickhouse-backup"
+            devlic="${target.dir}/usr/share/licenses/clickhouse-backup-dev"
+
+            test -s /opt/licenses-staging/LICENSE
+            install -d "$lic"
+            cp -a /opt/licenses-staging/. "$lic/"
+            grep -q 'Permission is hereby granted' "$lic/LICENSE"
+            test -s "$lic/third_party/golang/LICENSE"
+
+            go version -m "$bin" > /tmp/modinfo.txt
+            awk '
+              function flush() { if (pend != "") print pend; pend = "" }
+              $1 == "dep" { flush(); pend = $2 "@" $3; next }
+              $1 == "=>" { pend = $2 "@" $3; flush(); next }
+              { flush() }
+              END { flush() }
+            ' /tmp/modinfo.txt | sort -u > /tmp/deps.txt
+            test -s /tmp/deps.txt
+
+            norm() { tr 'A-Z' 'a-z' | sort -u; }
+            norm < /tmp/deps.txt > /tmp/set-a.txt
+            find "$lic/third_party" -mindepth 1 -type d -name '*@*' | sed "s|^$lic/third_party/||" | norm > /tmp/set-b.txt
+            grep -ho 'pkg:golang/[^"]*' "${target.dir}/opt/docker/sbom/clickhouse-backup-go"/.spdx.*.json \
+              | sed -e 's|^pkg:golang/||' -e 's|%2[bB]|+|g' \
+              | grep -v -e '^stdlib' -e '^github.com/altinity/clickhouse-backup/v2@' \
+              | norm > /tmp/set-c.txt
+            test -s /tmp/set-a.txt
+            test -s /tmp/set-b.txt
+            test -s /tmp/set-c.txt
+            diff /tmp/set-a.txt /tmp/set-b.txt
+            diff /tmp/set-a.txt /tmp/set-c.txt
+            echo "sbom lists $(wc -l < /tmp/set-c.txt) of $(wc -l < /tmp/set-a.txt) binary modules"
+            echo "license tree: $(wc -l < /tmp/set-a.txt) modules, $(find "$lic/third_party" -maxdepth 2 -name 'NOTICE*' | wc -l) NOTICE files"
+
+            go version -m "$devbin" \
+              | awk '
+                  function flush() { if (pend != "") print pend; pend = "" }
+                  $1 == "dep" { flush(); pend = $2 "@" $3; next }
+                  $1 == "=>" { pend = $2 "@" $3; flush(); next }
+                  { flush() }
+                  END { flush() }
+                ' | tr 'A-Z' 'a-z' | sort -u > /tmp/set-dev.txt
+            diff /tmp/set-a.txt /tmp/set-dev.txt
+
+            install -d "$(dirname "$devlic")"
+            cp -a "$lic" "$devlic"
+            test -s "$devlic/LICENSE"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!clickhouse-backup-2-dev'
+                - '!clickhouse-backup-2-fips'
+                - '!clickhouse-backup-2-fips-dev'
+            conflicts: clickhouse-backup-2-fips
+            depends:
+              - ca-certificates-bundle
+            description: ClickHouse backup and restore tool with S3, GCS, Azure, FTP and local storage support
+            files:
+              - usr/bin/clickhouse-backup
+              - opt/docker/sbom/clickhouse-backup
+              - opt/docker/sbom/clickhouse-backup-go
+              - usr/share/licenses/clickhouse-backup
+            license: MIT
+            name: clickhouse-backup-2
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!clickhouse-backup-2'
+                    - '!clickhouse-backup-2-fips'
+                    - '!clickhouse-backup-2-fips-dev'
+                conflicts:
+                  - clickhouse-backup-2
+                  - clickhouse-backup-2-fips
+                  - clickhouse-backup-2-fips-dev
+                depends:
+                  - ca-certificates-bundle
+                files:
+                  - path: usr/bin/clickhouse-backup
+                    source: usr/bin/clickhouse-backup-dev
+                  - path: opt/docker/sbom/clickhouse-backup
+                    source: opt/docker/sbom-dev/clickhouse-backup
+                  - path: opt/docker/sbom/clickhouse-backup-go
+                    source: opt/docker/sbom-dev/clickhouse-backup-go-dev
+                  - path: usr/share/licenses/clickhouse-backup
+                    source: usr/share/licenses/clickhouse-backup-dev
+                name: clickhouse-backup-2-dev
+            url: https://github.com/Altinity/clickhouse-backup
+            version: 2.8.5
+      paths:
+        - type: file
+          path: ${source.dir}/patch/deterministic-concurrency-tests.patch
+          uid: 0
+          gid: 0
+          source: package/main/clickhouse-backup/patch/deterministic-concurrency-tests.patch
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
