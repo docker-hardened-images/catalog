@@ -1,0 +1,550 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-prow-clonerefs
+variant: runtime
+tags:
+  - 2026.12.23-alpine3.24
+  - 2026.12.23-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: 6bd4a074dfe4dedbd4d4e2339abb69ef08e1d730
+  GIT_TAG: v20261223-6bd4a074d
+  GO_LICENSE_SHA256: 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  GO_PATENTS_SHA256: 96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+  GO_PSEUDO_VERSION: v0.0.0-20261223174812-6bd4a074dfe4
+  GO_UPSTREAM_VERSION: 1.27.5
+  GOLANG_VERSION: 1.27.5-r3
+  PACKAGE_LICENSE: Apache-2.0 AND BSD-3-Clause AND ISC AND MIT
+  PACKAGE_NAME: prow-clonerefs
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "2026.12"
+  SEMVER_MAJOR_VERSION: "2026"
+  SEMVER_VERSION: 2026.12.23
+  VERSION: 2026.12.23
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: prow-clonerefs
+      work-dir: /go/src/sigs.k8s.io/prow
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - mawk
+          - git
+          - golang-1.27=1.27.5-r3
+          - golang-1.27-oci-config=1.27.5-r3
+        files:
+          - url: git+https://github.com/kubernetes-sigs/prow.git#6bd4a074dfe4dedbd4d4e2339abb69ef08e1d730
+            checksum: 6bd4a074dfe4dedbd4d4e2339abb69ef08e1d730
+            path: /go/src/sigs.k8s.io/prow
+            spdx:
+              name: prow-clonerefs
+              version: v0.0.0-20261223174812-6bd4a074dfe4
+              packages:
+                - name: prow
+                  purl: pkg:golang/sigs.k8s.io/prow@v0.0.0-20261223174812-6bd4a074dfe4
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+            pin-only: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            CGO_ENABLED=0 go list -deps -f '{{if .Module}}{{if .Module.Main}}{{.ImportPath}}{{end}}{{end}}' ./cmd/clonerefs > /tmp/main-pkgs.txt
+            grep -qx sigs.k8s.io/prow/pkg/clonerefs /tmp/main-pkgs.txt
+            grep -qx sigs.k8s.io/prow/pkg/pod-utils/clone /tmp/main-pkgs.txt
+            CGO_ENABLED=0 go test $(cat /tmp/main-pkgs.txt)
+        - name: build clonerefs
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -s -w
+              - -X sigs.k8s.io/prow/pkg/version.Version=v20261223-6bd4a074d
+              - -X sigs.k8s.io/prow/pkg/version.Name=clonerefs
+            output: ${target.dir}/usr/bin/clonerefs
+            packages: ./cmd/clonerefs
+        - name: build clonerefs dev
+          uses: go/build@v1
+          with:
+            fips: false
+            ldflags:
+              - -X sigs.k8s.io/prow/pkg/version.Version=v20261223-6bd4a074d
+              - -X sigs.k8s.io/prow/pkg/version.Name=clonerefs
+            output: ${target.dir}/usr/bin/clonerefs-dev
+            packages: ./cmd/clonerefs
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/clonerefs
+            devbin=${target.dir}/usr/bin/clonerefs-dev
+            test -x "$runtime"
+            test -x "$devbin"
+            test "$(go env GOTOOLCHAIN)" = local
+            test "$(go env GOVERSION)" = "go1.27.5"
+
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+
+            build_setting() {
+              awk -v s="$2" '$1=="build" && $2==s {found=1} END {exit !found}' "$1"
+            }
+            ldflag_words() {
+              awk '$1=="build" && index($2, "-ldflags=")==1 {sub(/^[^=]*=/, ""); print}' "$1" | tr ' "' '\n\n' | awk 'NF'
+            }
+            has_ldflag() {
+              ldflag_words "$1" | awk -v w="$2" '$0==w {found=1} END {exit !found}'
+            }
+
+            build_setting /tmp/runtime-buildinfo.txt -trimpath=true
+            has_ldflag /tmp/runtime-buildinfo.txt -s
+            has_ldflag /tmp/runtime-buildinfo.txt -w
+            grep -aqF 'v20261223-6bd4a074d' "$runtime"
+            if go tool nm "$runtime" > /dev/null 2>&1; then
+              echo "the runtime build must be stripped" >&2
+              exit 1
+            fi
+
+            if grep -F -- '-trimpath' /tmp/dev-buildinfo.txt; then
+              echo "the dev build must not use -trimpath" >&2
+              exit 1
+            fi
+            if ldflag_words /tmp/dev-buildinfo.txt | grep -x -e -s -e -w; then
+              echo "the dev build must keep its symbols" >&2
+              exit 1
+            fi
+            go tool nm "$devbin" | awk '$3=="main.main" {found=1} END {exit !found}'
+
+            for f in /tmp/runtime-buildinfo.txt /tmp/dev-buildinfo.txt; do
+              head -n 1 "$f" | grep -qF ": go1.27.5"
+              awk '$1=="path" && $2=="sigs.k8s.io/prow/cmd/clonerefs" {found=1} END {exit !found}' "$f"
+              build_setting "$f" CGO_ENABLED=0
+              has_ldflag "$f" 'sigs.k8s.io/prow/pkg/version.Version=v20261223-6bd4a074d'
+              has_ldflag "$f" 'sigs.k8s.io/prow/pkg/version.Name=clonerefs'
+              if [ "false" = "true" ]; then
+                awk '$1=="build" && $2 ~ /^GOFIPS140=v1\.0\.0(-[0-9a-f]+)?$/ {found=1} END {exit !found}' "$f"
+              elif grep 'GOFIPS140=' "$f"; then
+                echo "GOFIPS140 must only be set on the FIPS build" >&2
+                exit 1
+              fi
+            done
+
+            awk '$1=="dep"{print $2, $3}' /tmp/runtime-buildinfo.txt | sort > /tmp/runtime-mods.txt
+            awk '$1=="dep"{print $2, $3}' /tmp/dev-buildinfo.txt | sort > /tmp/dev-mods.txt
+            test -s /tmp/runtime-mods.txt
+            diff /tmp/runtime-mods.txt /tmp/dev-mods.txt
+
+            module_at_least() {
+              v=$(awk -v m="$2" '$1==m {print $2}' "$1")
+              test -n "$v"
+              test "$(printf '%s\n' "$3" "$v" | sort -V | awk 'NR==1')" = "$3"
+            }
+            module_at_least /tmp/runtime-mods.txt golang.org/x/net v0.64.0
+            if awk '$1=="golang.org/x/crypto" {found=1} END {exit !found}' /tmp/runtime-mods.txt; then
+              module_at_least /tmp/runtime-mods.txt golang.org/x/crypto v0.60.0
+            fi
+        - name: stage licenses
+          shell: bash
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/sigs.k8s.io/prow
+            runtime=${target.dir}/usr/bin/clonerefs
+            lic=${target.dir}/usr/share/licenses/prow-clonerefs
+            devlic=${target.dir}/usr/share/licenses/prow-clonerefs-dev
+            goroot=$(go env GOROOT)
+            declared="Apache-2.0 AND BSD-3-Clause AND ISC AND MIT"
+
+            grant_files() {
+              find "$1" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \
+                -o -iname 'NOTICE*' -o -iname 'PATENTS*' -o -iname 'AUTHORS*' \)
+            }
+            root_license() {
+              find "$1" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \) | sort | awk 'NR==1'
+            }
+            is_license_text() {
+              case "$(basename "$1" | tr '[:lower:]' '[:upper:]')" in
+                LICENSE* | LICENCE* | COPYING*) return 0 ;;
+              esac
+              return 1
+            }
+            phrase_count() {
+              tr -s '[:space:]' ' ' < "$1" | tr '[:upper:]' '[:lower:]' | awk -v p="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" '
+                { s = $0; while ((i = index(s, p)) > 0) { n++; s = substr(s, i + length(p)) } }
+                END { print n + 0 }'
+            }
+            families() {
+              if grep -qE '^[[:space:]]*GNU (LESSER |AFFERO )?GENERAL PUBLIC LICENSE[[:space:]]*$|Eclipse Public License|Creative Commons|unlicense\.org|Common Development and Distribution License|Boost Software License' "$1"; then
+                echo "$1 carries a license family outside the known set" >&2
+                return 1
+              fi
+              {
+                if [ "$(phrase_count "$1" 'Mozilla Public License')" -gt 0 ]; then echo MPL-2.0; fi
+                if [ "$(phrase_count "$1" 'Apache License')" -gt 0 ]; then echo Apache-2.0; fi
+                if [ "$(phrase_count "$1" 'Permission is hereby granted, free of charge')" -gt 0 ]; then echo MIT; fi
+                if [ "$(phrase_count "$1" 'Permission to use, copy, modify, and/or distribute this software for any purpose')" -gt 0 ] \
+                  || [ "$(phrase_count "$1" 'Permission to use, copy, modify, and distribute this software for any purpose with or without fee')" -gt 0 ]; then
+                  echo ISC
+                fi
+                redist=$(phrase_count "$1" 'Redistribution and use in source and binary forms')
+                endorse=$(phrase_count "$1" 'endorse or promote products')
+                if [ "$redist" -gt 0 ]; then
+                  if [ "$endorse" -eq 0 ]; then
+                    echo BSD-2-Clause
+                  elif [ "$endorse" -ge "$redist" ]; then
+                    echo BSD-3-Clause
+                  else
+                    echo BSD-2-Clause
+                    echo BSD-3-Clause
+                  fi
+                fi
+              } | sort -u | paste -sd' ' -
+            }
+            covered_files() {
+              { grep -oE '[A-Za-z0-9_./-]+\.go\b|[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/\*' "$1" || [ $? -eq 1 ]; } | sort -u | paste -sd' ' -
+            }
+            grant_blocks() {
+              awk '
+                /^[ \t]*\/\// { line = $0; sub(/^[ \t]*\/\/ ?/, "", line); block = block line "\n"; if (line ~ /[Cc]opyright/) hit = 1; next }
+                { if (hit) printf "%s\n", block; block = ""; hit = 0 }
+                END { if (hit) printf "%s\n", block }
+              ' "$1"
+            }
+            squeeze() {
+              tr -s ' \t' '  ' | sed -e 's/^ //' -e 's/ $//'
+            }
+
+            test -s "$src/LICENSE"
+            test "$(families "$src/LICENSE")" = Apache-2.0
+            test "$(go env GOVERSION)" = "go1.27.5"
+            grep -q 'Copyright 2009 The Go Authors' "/go/src/go-license/LICENSE"
+            grep -q 'Additional IP Rights Grant (Patents)' "/go/src/go-license/PATENTS"
+
+            go version -m "$runtime" | awk '$1=="dep"{print $2, $3}' | sort -u > /tmp/bin-mods.txt
+            test -s /tmp/bin-mods.txt
+            CGO_ENABLED=0 go list -deps \
+              -f '{{if .Module}}{{if not .Module.Main}}{{.Dir}} {{.Module.Path}} {{.Module.Version}} {{.Module.Dir}}{{end}}{{end}}' \
+              ./cmd/clonerefs | awk 'NF' | sort -u > /tmp/dep-pkgs.txt
+            awk '{print $2, $3}' /tmp/dep-pkgs.txt | sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+            awk '{print $2, $3, $4}' /tmp/dep-pkgs.txt | sort -u > /tmp/dep-mod-dirs.txt
+            test "$(wc -l < /tmp/dep-mod-dirs.txt)" -eq "$(wc -l < /tmp/bin-mods.txt)"
+
+            install -d "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 "/go/src/go-license/LICENSE" "/go/src/go-license/PATENTS" "$lic/third_party/go/"
+            families "$src/LICENSE" | tr ' ' '\n' > /tmp/all-families.txt
+            families "/go/src/go-license/LICENSE" | tr ' ' '\n' >> /tmp/all-families.txt
+
+            CGO_ENABLED=0 go list -deps -f '{{if .Standard}}{{.ImportPath}}{{end}}' ./cmd/clonerefs \
+              | awk -F/ '$1=="vendor" && $2=="golang.org" && $3=="x" {print $4}' | sort -u > /tmp/std-vendor.txt
+            test -s /tmp/std-vendor.txt
+            while read -r mod; do
+              dest="$lic/third_party/go/vendor/golang.org/x/$mod"
+              install -d "$dest"
+              install -m 0644 "$goroot/src/vendor/golang.org/x/$mod/LICENSE" "$goroot/src/vendor/golang.org/x/$mod/PATENTS" "$dest/"
+              families "$dest/LICENSE" | tr ' ' '\n' >> /tmp/all-families.txt
+            done < /tmp/std-vendor.txt
+
+            while read -r path version mdir; do
+              test -d "$mdir"
+              if [ -z "$(root_license "$mdir")" ]; then
+                echo "no root license for $path $version in $mdir" >&2
+                exit 1
+              fi
+            done < /tmp/dep-mod-dirs.txt
+
+            : > /tmp/notices.txt
+            while read -r dir path version mdir; do
+              case "$dir" in
+                "$mdir" | "$mdir"/*) ;;
+                *)
+                  echo "$dir is outside module root $mdir" >&2
+                  exit 1
+                  ;;
+              esac
+              d=$dir
+              while :; do
+                grant_files "$d" | awk -v p="$path" -v v="$version" -v m="$mdir" '{print p, v, m, substr($0, length(m) + 2)}' >> /tmp/notices.txt
+                [ "$d" = "$mdir" ] && break
+                d=$(dirname "$d")
+              done
+            done < /tmp/dep-pkgs.txt
+            sort -u /tmp/notices.txt -o /tmp/notices.txt
+
+            while read -r path version mdir rel; do
+              dest="$lic/third_party/$path@$version/$(dirname "$rel")"
+              install -d "$dest"
+              install -m 0644 "$mdir/$rel" "$dest/"
+            done < /tmp/notices.txt
+
+            CGO_ENABLED=0 go list -deps \
+              -f '{{if .Module}}{{if not .Module.Main}}{{$d := .Dir}}{{$m := .Module}}{{range .GoFiles}}{{$m.Path}} {{$m.Version}} {{$m.Dir}} {{$d}}/{{.}}{{"\n"}}{{end}}{{end}}{{end}}' \
+              ./cmd/clonerefs | awk 'NF' | sort -u > /tmp/linked-files.txt
+            test -s /tmp/linked-files.txt
+            markers='SPDX-License-Identifier:|Permission is hereby granted|Redistribution and use|Permission to use, copy, modify|Mozilla Public|Apache License'
+            awk '{print $4}' /tmp/linked-files.txt | xargs grep -lE "$markers" > /tmp/marked-files.txt
+            awk 'NR==FNR {m[$0] = 1; next} m[$4]' /tmp/marked-files.txt /tmp/linked-files.txt > /tmp/marked-linked.txt
+            test -s /tmp/marked-linked.txt
+            declare -A rootfams
+            while read -r path version mdir; do
+              rootfams[$mdir]=$(families "$(root_license "$mdir")")
+            done < /tmp/dep-mod-dirs.txt
+            : > /tmp/grants.txt
+            while read -r path version mdir file; do
+              grant_blocks "$file" > /tmp/blocks.txt
+              [ -s /tmp/blocks.txt ] || continue
+              root=$(root_license "$mdir")
+              rootfam=${rootfams[$mdir]}
+              filefam=
+              if grep -q 'SPDX-License-Identifier:' /tmp/blocks.txt; then
+                filefam=$(sed -n 's/.*SPDX-License-Identifier:[[:space:]]*\([^[:space:]]*\).*/\1/p' /tmp/blocks.txt | awk 'NR==1')
+              elif grep -qE 'Permission is hereby granted|Redistribution and use|Permission to use, copy, modify|Mozilla Public' /tmp/blocks.txt; then
+                filefam=$(families /tmp/blocks.txt)
+              elif grep -q 'Apache License' /tmp/blocks.txt; then
+                filefam=Apache-2.0
+              fi
+              [ -n "$filefam" ] || continue
+              foreign=
+              case " $rootfam " in
+                *" $filefam "*) ;;
+                *) foreign=1 ;;
+              esac
+              if [ -z "$foreign" ] && [ "$filefam" != Apache-2.0 ]; then
+                squeeze < "$root" > /tmp/root-squeezed.txt
+                while IFS= read -r c; do
+                  if ! grep -qiF -- "$(printf '%s\n' "$c" | squeeze)" /tmp/root-squeezed.txt; then
+                    foreign=1
+                  fi
+                done < <(grep -i 'copyright' /tmp/blocks.txt)
+              fi
+              [ -n "$foreign" ] || continue
+              rel=${file#"$mdir"/}
+              dest="$lic/third_party/$path@$version/$rel.NOTICE"
+              install -d "$(dirname "$dest")"
+              {
+                printf 'Notice carried in %s of %s@%s, which is compiled into clonerefs.\n\n' "$rel" "$path" "$version"
+                cat /tmp/blocks.txt
+              } > "$dest"
+              chmod 0644 "$dest"
+              echo "$path $version $rel.NOTICE $filefam" >> /tmp/grants.txt
+              echo "$filefam" >> /tmp/all-families.txt
+            done < /tmp/marked-linked.txt
+            printf '%s\n' \
+              'github.com/davecgh/go-spew spew/bypass.go.NOTICE' \
+              'github.com/prometheus/client_golang prometheus/internal/almost_equal.go.NOTICE' \
+              'github.com/sirupsen/logrus alt_exit.go.NOTICE' \
+              'google.golang.org/protobuf types/known/anypb/any.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/durationpb/duration.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/emptypb/empty.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/fieldmaskpb/field_mask.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/structpb/struct.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/timestamppb/timestamp.pb.go.NOTICE' \
+              'google.golang.org/protobuf types/known/wrapperspb/wrappers.pb.go.NOTICE' \
+              | sort > /tmp/grants-expected.txt
+            awk '{print $1, $3}' /tmp/grants.txt | sort | diff /tmp/grants-expected.txt -
+
+            modules=$lic/third_party/MODULES.txt
+            : > "$modules"
+            while read -r path version mdir; do
+              : > /tmp/mod-families.txt
+              grants=
+              while read -r rel; do
+                is_license_text "$mdir/$rel" || continue
+                fam=$(families "$mdir/$rel")
+                if [ -z "$fam" ]; then
+                  echo "$path@$version $rel matches no known license family" >&2
+                  exit 1
+                fi
+                printf '%s\n' $fam >> /tmp/mod-families.txt
+                entry="$rel: $(printf '%s' "$fam" | sed 's/ / AND /g')"
+                covers=$(covered_files "$mdir/$rel")
+                if [ -n "$covers" ]; then
+                  entry="$entry ($covers)"
+                fi
+                grants="$grants; $entry"
+              done < <(awk -v p="$path" -v v="$version" '$1==p && $2==v {print $4}' /tmp/notices.txt)
+              while read -r rel fam; do
+                printf '%s\n' "$fam" >> /tmp/mod-families.txt
+                grants="$grants; $rel: $fam"
+              done < <(awk -v p="$path" -v v="$version" '$1==p && $2==v {print $3, $4}' /tmp/grants.txt)
+              test -s /tmp/mod-families.txt
+              cat /tmp/mod-families.txt >> /tmp/all-families.txt
+              expr=$(sort -u /tmp/mod-families.txt | awk '{s = s (NR > 1 ? " AND " : "") $0} END {print s}')
+              files=$({
+                awk -v p="$path" -v v="$version" '$1==p && $2==v {print $4}' /tmp/notices.txt
+                awk -v p="$path" -v v="$version" '$1==p && $2==v {print $3}' /tmp/grants.txt
+              } | sort | paste -sd, -)
+              test -n "$files"
+              if grep -qx MPL-2.0 /tmp/mod-families.txt; then
+                echo "$path@$version is MPL-2.0; ship its Source Code Form as package/main/prow-initupload does" >&2
+                exit 1
+              fi
+              printf '%s\t%s\t%s\t%s\t%s\n' "$path" "$version" "$expr" "${grants#; }" "$files" >> "$modules"
+            done < /tmp/dep-mod-dirs.txt
+
+            test "$(wc -l < "$modules")" -eq "$(wc -l < /tmp/bin-mods.txt)"
+
+            sort -u /tmp/all-families.txt > /tmp/families-sorted.txt
+            while read -r fam; do
+              case "$fam" in
+                Apache-2.0 | BSD-2-Clause | BSD-3-Clause | ISC | MIT) ;;
+                *)
+                  echo "license family $fam is not in the known set" >&2
+                  exit 1
+                  ;;
+              esac
+            done < /tmp/families-sorted.txt
+            derived=$(awk '{s = s (NR > 1 ? " AND " : "") $0} END {print s}' /tmp/families-sorted.txt)
+            if [ "$derived" != "$declared" ]; then
+              echo "declared license '$declared' differs from the shipped inventory '$derived'" >&2
+              exit 1
+            fi
+
+            while read -r path version mdir rel; do
+              test "$(sha256sum < "$mdir/$rel")" = "$(sha256sum < "$lic/third_party/$path@$version/$rel")"
+            done < /tmp/notices.txt
+            while read -r path version rel fam; do
+              test -s "$lic/third_party/$path@$version/$rel"
+            done < /tmp/grants.txt
+            staged=$(find "$lic/third_party" -type f ! -path "$lic/third_party/go/*" ! -name '*.go.NOTICE' ! -name MODULES.txt | wc -l)
+            test "$staged" -eq "$(wc -l < /tmp/notices.txt)"
+            while read -r path version; do
+              test -d "$lic/third_party/$path@$version"
+            done < /tmp/bin-mods.txt
+
+            cp -a "$lic" "$devlic"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            spdx=/opt/docker/sbom/prow-clonerefs/.spdx.prow-clonerefs.json
+            test -s "$spdx"
+            grep -o '"pkg:golang/[^"]*"' "$spdx" | sort -u > /tmp/spdx-purls.txt
+            test "$(cat /tmp/spdx-purls.txt)" = '"pkg:golang/sigs.k8s.io/prow@v0.0.0-20261223174812-6bd4a074dfe4"'
+            install -d "${target.dir}/opt/docker/sbom"
+            cp -a /opt/docker/sbom/prow-clonerefs "${target.dir}/opt/docker/sbom/"
+            cp -a "${target.dir}/opt/docker/sbom/prow-clonerefs" "${target.dir}/opt/docker/sbom/prow-clonerefs-dev"
+
+            for flavor in clonerefs:prow-clonerefs clonerefs-dev:prow-clonerefs-dev; do
+              bin=${target.dir}/usr/bin/${flavor%%:*}
+              tp=${target.dir}/usr/share/licenses/${flavor#*:}/third_party
+              go version -m "$bin" | awk '$1=="dep"{print $2 "@" $3}' | sort > /tmp/inv-bin.txt
+              awk -F'\t' '{print $1 "@" $2}' "$tp/MODULES.txt" | sort > /tmp/inv-modules.txt
+              test -s /tmp/inv-bin.txt
+              diff /tmp/inv-bin.txt /tmp/inv-modules.txt
+              test -s "${target.dir}/opt/docker/sbom/${flavor#*:}/.spdx.prow-clonerefs.json"
+            done
+        - name: package
+          uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - ca-certificates-bundle
+                - git
+                - busybox
+                - busybox-binsh
+                - openssh-client-common
+                - openssh-client-default
+                - '!prow-clonerefs-fips'
+                - '!prow-clonerefs-dev'
+                - '!prow-clonerefs-fips-dev'
+            commit: 6bd4a074dfe4dedbd4d4e2339abb69ef08e1d730
+            conflicts:
+              - prow-clonerefs-fips
+              - prow-clonerefs-dev
+              - prow-clonerefs-fips-dev
+            deb:
+              depends:
+                - ca-certificates-bundle
+                - git
+                - coreutils
+                - dash
+                - sed
+                - openssh-client
+            description: clonerefs is the Prow pod utility that clones a job's repositories and refs before its test containers start
+            files:
+              - usr/bin/clonerefs
+              - usr/share/licenses/prow-clonerefs
+              - opt/docker/sbom/prow-clonerefs
+            license: Apache-2.0 AND BSD-3-Clause AND ISC AND MIT
+            name: prow-clonerefs
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - ca-certificates-bundle
+                    - git
+                    - busybox
+                    - busybox-binsh
+                    - openssh-client-common
+                    - openssh-client-default
+                    - '!prow-clonerefs'
+                    - '!prow-clonerefs-fips'
+                    - '!prow-clonerefs-fips-dev'
+                conflicts:
+                  - prow-clonerefs
+                  - prow-clonerefs-fips
+                  - prow-clonerefs-fips-dev
+                deb:
+                  depends:
+                    - ca-certificates-bundle
+                    - git
+                    - coreutils
+                    - dash
+                    - sed
+                    - openssh-client
+                description: clonerefs debug build with symbols, the Prow pod utility that clones a job's repositories and refs
+                files:
+                  - path: usr/bin/clonerefs
+                    source: usr/bin/clonerefs-dev
+                  - path: usr/share/licenses/prow-clonerefs
+                    source: usr/share/licenses/prow-clonerefs-dev
+                  - path: opt/docker/sbom/prow-clonerefs
+                    source: opt/docker/sbom/prow-clonerefs-dev
+                name: prow-clonerefs-dev
+            url: https://github.com/kubernetes-sigs/prow
+            version: 2026.12.23
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
