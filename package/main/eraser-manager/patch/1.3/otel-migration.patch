@@ -1,0 +1,341 @@
+Subject: Migrate eraser 1.3.1 to the current OpenTelemetry metric API (upstream #1160)
+
+Origin: backport, https://github.com/eraser-dev/eraser/commit/fdaba86549febf7b055c0797e15b24efa7f44562
+Base-Tree: git https://github.com/eraser-dev/eraser.git c0fd202cbbe95266d890d97f1c255f94f1c7c106
+Adaptation: Only the eight Go files that move to the current metric API are kept: main.go, the configmap, imagecollector and imagelist controllers, pkg/metrics and its test, pkg/remover and pkg/scanners/template. The go.mod and go.sum hunks are dropped because go/bump sets the module versions. The .gitignore entry, the committed remover binary and the klog import alias changes in pkg/logger and test/e2e are dropped because they change no behaviour. The kept hunks are identical to the upstream commit apart from line offsets in the imagecollector controller.
+Verify: cmd `dhi def build package/main/eraser-manager/alpine-3.24/1.3.yaml` expect "go vet and go test of ./controllers/... and ./pkg/metrics/... pass and the manager links go.opentelemetry.io/otel v1.47.0"
+
+The grpc and OpenTelemetry releases that the 1.3 leaf pins no longer contain the metric/instrument, metric/unit, metric/global and sdk/metric/aggregation packages that eraser 1.3.1 imports. Upstream made this API migration on main and cherry-picked it to release-1.4 for v1.4.1.
+
+diff --git a/controllers/configmap/configmap.go b/controllers/configmap/configmap.go
+index af9543b..e853271 100644
+--- a/controllers/configmap/configmap.go
++++ b/controllers/configmap/configmap.go
+@@ -16,7 +16,7 @@ import (
+ 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+ 	"sigs.k8s.io/controller-runtime/pkg/source"
+ 
+-	"go.opentelemetry.io/otel/metric/global"
++	"go.opentelemetry.io/otel"
+ 	"k8s.io/apimachinery/pkg/runtime"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+ 
+@@ -103,7 +103,7 @@ func newReconciler(mgr manager.Manager, cfg *config.Manager) (reconcile.Reconcil
+ 		defer cancel()
+ 
+ 		_, _, provider = metrics.ConfigureMetrics(ctx, log, otlpEndpoint)
+-		global.SetMeterProvider(provider)
++		otel.SetMeterProvider(provider)
+ 	}
+ 
+ 	rec := &Reconciler{
+diff --git a/controllers/imagecollector/imagecollector_controller.go b/controllers/imagecollector/imagecollector_controller.go
+index 400ba36..d256d71 100644
+--- a/controllers/imagecollector/imagecollector_controller.go
++++ b/controllers/imagecollector/imagecollector_controller.go
+@@ -27,7 +27,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
+-	"go.opentelemetry.io/otel/metric/global"
++	"go.opentelemetry.io/otel"
+ 	"k8s.io/apimachinery/pkg/runtime"
+ 	ctrl "sigs.k8s.io/controller-runtime"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+@@ -120,7 +120,7 @@ func newReconciler(mgr manager.Manager, cfg *config.Manager) (*Reconciler, error
+ 		defer cancel()
+ 
+ 		exporter, reader, provider = metrics.ConfigureMetrics(ctx, log, otlpEndpoint)
+-		global.SetMeterProvider(provider)
++		otel.SetMeterProvider(provider)
+ 	}
+ 
+ 	rec := &Reconciler{
+@@ -535,7 +535,7 @@ func (r *Reconciler) handleCompletedImageJob(ctx context.Context, childJob *eras
+ 
+ 		if otlpEndpoint != "" {
+ 			// record metrics
+-			if err := metrics.RecordMetricsController(ctx, global.MeterProvider(), float64(time.Since(startTime).Seconds()), int64(childJob.Status.Succeeded), int64(childJob.Status.Failed)); err != nil {
++			if err := metrics.RecordMetricsController(ctx, otel.GetMeterProvider(), float64(time.Since(startTime).Seconds()), int64(childJob.Status.Succeeded), int64(childJob.Status.Failed)); err != nil {
+ 				log.Error(err, "error recording metrics")
+ 			}
+ 			metrics.ExportMetrics(log, exporter, reader)
+@@ -557,7 +557,7 @@ func (r *Reconciler) handleCompletedImageJob(ctx context.Context, childJob *eras
+ 
+ 		if otlpEndpoint != "" {
+ 			// record metrics
+-			if err := metrics.RecordMetricsController(ctx, global.MeterProvider(), float64(time.Since(startTime).Milliseconds()), int64(childJob.Status.Succeeded), int64(childJob.Status.Failed)); err != nil {
++			if err := metrics.RecordMetricsController(ctx, otel.GetMeterProvider(), float64(time.Since(startTime).Milliseconds()), int64(childJob.Status.Succeeded), int64(childJob.Status.Failed)); err != nil {
+ 				log.Error(err, "error recording metrics")
+ 			}
+ 			metrics.ExportMetrics(log, exporter, reader)
+diff --git a/controllers/imagelist/imagelist_controller.go b/controllers/imagelist/imagelist_controller.go
+index 940d8ef..4de47fd 100644
+--- a/controllers/imagelist/imagelist_controller.go
++++ b/controllers/imagelist/imagelist_controller.go
+@@ -23,7 +23,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
+-	"go.opentelemetry.io/otel/metric/global"
++	"go.opentelemetry.io/otel"
+ 	corev1 "k8s.io/api/core/v1"
+ 	"k8s.io/apimachinery/pkg/api/errors"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+@@ -97,7 +97,7 @@ func newReconciler(mgr manager.Manager, cfg *config.Manager) (reconcile.Reconcil
+ 		defer cancel()
+ 
+ 		exporter, reader, provider = metrics.ConfigureMetrics(ctx, log, otlpEndpoint)
+-		global.SetMeterProvider(provider)
++		otel.SetMeterProvider(provider)
+ 	}
+ 
+ 	rec := &Reconciler{
+@@ -209,7 +209,7 @@ func (r *Reconciler) handleJobListEvent(ctx context.Context, imageList *eraserv1
+ 		otlpEndpoint := eraserConfig.Manager.OTLPEndpoint
+ 		if otlpEndpoint != "" {
+ 			// record metrics
+-			if err := metrics.RecordMetricsController(ctx, global.MeterProvider(), float64(time.Since(startTime).Seconds()), int64(job.Status.Succeeded), int64(job.Status.Failed)); err != nil {
++			if err := metrics.RecordMetricsController(ctx, otel.GetMeterProvider(), float64(time.Since(startTime).Seconds()), int64(job.Status.Succeeded), int64(job.Status.Failed)); err != nil {
+ 				log.Error(err, "error recording metrics")
+ 			}
+ 			metrics.ExportMetrics(log, exporter, reader)
+diff --git a/main.go b/main.go
+index 7b79a40..19c7f1f 100644
+--- a/main.go
++++ b/main.go
+@@ -111,21 +111,21 @@ func main() {
+ 		NewCache: cache.BuilderWithOptions(cache.Options{
+ 			SelectorsByObject: cache.SelectorsByObject{
+ 				// to watch eraser pods
+-				&corev1.Pod{}: {
++				&corev1.Pod{}: cache.ObjectSelector{
+ 					Field: fields.OneTermEqualSelector("metadata.namespace", utils.GetNamespace()),
+ 				},
+ 				// to watch eraser podTemplates
+-				&corev1.PodTemplate{}: {
++				&corev1.PodTemplate{}: cache.ObjectSelector{
+ 					Field: fields.OneTermEqualSelector("metadata.namespace", utils.GetNamespace()),
+ 				},
+ 				// to watch eraser-manager-configs
+-				&corev1.ConfigMap{}: {
++				&corev1.ConfigMap{}: cache.ObjectSelector{
+ 					Field: fields.OneTermEqualSelector("metadata.namespace", utils.GetNamespace()),
+ 				},
+ 				// to watch ImageJobs
+-				&eraserv1.ImageJob{}: {},
++				&eraserv1.ImageJob{}: cache.ObjectSelector{},
+ 				// to watch ImageLists
+-				&eraserv1.ImageList{}: {},
++				&eraserv1.ImageList{}: cache.ObjectSelector{},
+ 			},
+ 		}),
+ 	}
+diff --git a/pkg/metrics/metrics.go b/pkg/metrics/metrics.go
+index fa89afe..b3b0938 100644
+--- a/pkg/metrics/metrics.go
++++ b/pkg/metrics/metrics.go
+@@ -7,12 +7,10 @@ import (
+ 	"github.com/go-logr/logr"
+ 	"go.opentelemetry.io/otel/attribute"
+ 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+-	metric "go.opentelemetry.io/otel/metric"
+-	"go.opentelemetry.io/otel/metric/instrument"
+-	"go.opentelemetry.io/otel/metric/unit"
++	"go.opentelemetry.io/otel/metric"
+ 	"go.opentelemetry.io/otel/sdk/instrumentation"
+ 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+-	"go.opentelemetry.io/otel/sdk/metric/aggregation"
++	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+ )
+ 
+ const (
+@@ -36,8 +34,8 @@ func ConfigureMetrics(ctx context.Context, log logr.Logger, endpoint string) (sd
+ 
+ 	durationStream := sdkmetric.Stream{
+ 		Name: "imagejob_duration_run_seconds",
+-		Unit: unit.Unit("s"),
+-		Aggregation: aggregation.ExplicitBucketHistogram{
++		Unit: "s",
++		Aggregation: sdkmetric.AggregationExplicitBucketHistogram{
+ 			Boundaries: []float64{0, 10, 20, 30, 40, 50, 60},
+ 		},
+ 	}
+@@ -52,56 +50,57 @@ func ConfigureMetrics(ctx context.Context, log logr.Logger, endpoint string) (sd
+ func ExportMetrics(log logr.Logger, exporter sdkmetric.Exporter, reader sdkmetric.Reader) {
+ 	ctxB := context.Background()
+ 
+-	m, err := reader.Collect(ctxB)
++	var m metricdata.ResourceMetrics
++	err := reader.Collect(ctxB, &m)
+ 	if err != nil {
+ 		log.Error(err, "failed to collect metrics")
+ 		return
+ 	}
+-	if err := exporter.Export(ctxB, m); err != nil {
++	if err := exporter.Export(ctxB, &m); err != nil {
+ 		log.Error(err, "failed to export metrics")
+ 	}
+ }
+ 
+ func RecordMetricsRemover(ctx context.Context, p metric.MeterProvider, totalRemoved int64) error {
+-	counter, err := p.Meter("eraser").SyncInt64().Counter(ImagesRemovedCounter, instrument.WithDescription(ImagesRemovedDescription), instrument.WithUnit("1"))
++	counter, err := p.Meter("eraser").Int64Counter(ImagesRemovedCounter, metric.WithDescription(ImagesRemovedDescription), metric.WithUnit("1"))
+ 	if err != nil {
+ 		return err
+ 	}
+ 
+-	counter.Add(ctx, totalRemoved, attribute.String("node name", os.Getenv("NODE_NAME")))
++	counter.Add(ctx, totalRemoved, metric.WithAttributes(attribute.String("node name", os.Getenv("NODE_NAME"))))
+ 	return nil
+ }
+ 
+ func RecordMetricsScanner(ctx context.Context, p metric.MeterProvider, totalVulnerable int) error {
+-	counter, err := p.Meter("eraser").SyncInt64().Counter("vulnerable_images_run_total", instrument.WithDescription("total vulnerable images"), instrument.WithUnit("1"))
++	counter, err := p.Meter("eraser").Int64Counter("vulnerable_images_run_total", metric.WithDescription("total vulnerable images"), metric.WithUnit("1"))
+ 	if err != nil {
+ 		return err
+ 	}
+ 
+-	counter.Add(ctx, int64(totalVulnerable), attribute.String("node name", os.Getenv("NODE_NAME")))
++	counter.Add(ctx, int64(totalVulnerable), metric.WithAttributes(attribute.String("node name", os.Getenv("NODE_NAME"))))
+ 	return nil
+ }
+ 
+ func RecordMetricsController(ctx context.Context, p metric.MeterProvider, jobDuration float64, podsCompleted int64, podsFailed int64) error {
+-	duration, err := p.Meter("eraser").SyncFloat64().Histogram("imagejob_duration_run_seconds", instrument.WithDescription("duration of imagejob"), instrument.WithUnit(unit.Unit("s")))
++	duration, err := p.Meter("eraser").Float64Histogram("imagejob_duration_run_seconds", metric.WithDescription("duration of imagejob"), metric.WithUnit("s"))
+ 	if err != nil {
+ 		return err
+ 	}
+ 	duration.Record(ctx, jobDuration)
+ 
+-	completed, err := p.Meter("eraser").SyncInt64().Counter("pods_completed_run_total", instrument.WithDescription("total pods completed"), instrument.WithUnit("1"))
++	completed, err := p.Meter("eraser").Int64Counter("pods_completed_run_total", metric.WithDescription("total pods completed"), metric.WithUnit("1"))
+ 	if err != nil {
+ 		return err
+ 	}
+ 	completed.Add(ctx, podsCompleted)
+ 
+-	failed, err := p.Meter("eraser").SyncInt64().Counter("pods_failed_run_total", instrument.WithDescription("total pods failed"), instrument.WithUnit("1"))
++	failed, err := p.Meter("eraser").Int64Counter("pods_failed_run_total", metric.WithDescription("total pods failed"), metric.WithUnit("1"))
+ 	if err != nil {
+ 		return err
+ 	}
+ 	failed.Add(ctx, podsFailed)
+ 
+-	jobTotal, err := p.Meter("eraser").SyncInt64().Counter("imagejob_run_total", instrument.WithDescription("total number of imagejobs completed"), instrument.WithUnit("1"))
++	jobTotal, err := p.Meter("eraser").Int64Counter("imagejob_run_total", metric.WithDescription("total number of imagejobs completed"), metric.WithUnit("1"))
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/pkg/metrics/metrics_test.go b/pkg/metrics/metrics_test.go
+index c0d7b57..a5ddabc 100644
+--- a/pkg/metrics/metrics_test.go
++++ b/pkg/metrics/metrics_test.go
+@@ -7,9 +7,10 @@ import (
+ 	"github.com/go-logr/logr"
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+-	metric "go.opentelemetry.io/otel/metric"
+-	"go.opentelemetry.io/otel/metric/global"
++	"go.opentelemetry.io/otel"
++	"go.opentelemetry.io/otel/metric"
+ 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
++	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+ )
+ 
+ func TestConfigureMetrics(t *testing.T) {
+@@ -24,19 +25,19 @@ func TestConfigureMetrics(t *testing.T) {
+ 		t.Fatal("unable to configure exporter")
+ 	}
+ 
+-	global.SetMeterProvider(provider)
++	otel.SetMeterProvider(provider)
+ }
+ 
+ func TestRecordMetrics(t *testing.T) {
+-	if err := RecordMetricsRemover(context.Background(), global.MeterProvider(), 1); err != nil {
++	if err := RecordMetricsRemover(context.Background(), otel.GetMeterProvider(), 1); err != nil {
+ 		t.Fatal("could not record eraser metrics")
+ 	}
+ 
+-	if err := RecordMetricsScanner(context.Background(), global.MeterProvider(), 1); err != nil {
++	if err := RecordMetricsScanner(context.Background(), otel.GetMeterProvider(), 1); err != nil {
+ 		t.Fatal("could not record scanner metrics")
+ 	}
+ 
+-	if err := RecordMetricsController(context.Background(), global.MeterProvider(), 1.0, 1, 1); err != nil {
++	if err := RecordMetricsController(context.Background(), otel.GetMeterProvider(), 1.0, 1, 1); err != nil {
+ 		t.Fatal("could not record scanner metrics")
+ 	}
+ }
+@@ -49,7 +50,7 @@ func TestMeterCreatesInstrument(t *testing.T) {
+ 		{
+ 			name: "AsyncInt64Count",
+ 			fn: func(t *testing.T, m metric.Meter) {
+-				ctr, err := m.SyncInt64().Counter(ImagesRemovedCounter)
++				ctr, err := m.Int64Counter(ImagesRemovedCounter)
+ 				assert.NoError(t, err)
+ 				ctr.Add(context.Background(), 1)
+ 				assert.NoError(t, err)
+@@ -64,7 +65,8 @@ func TestMeterCreatesInstrument(t *testing.T) {
+ 
+ 			tt.fn(t, m)
+ 
+-			rm, err := rdr.Collect(context.Background())
++			var rm metricdata.ResourceMetrics
++			err := rdr.Collect(context.Background(), &rm)
+ 			assert.NoError(t, err)
+ 
+ 			require.Len(t, rm.ScopeMetrics, 1)
+diff --git a/pkg/remover/remover.go b/pkg/remover/remover.go
+index 6a8ced7..76755ad 100644
+--- a/pkg/remover/remover.go
++++ b/pkg/remover/remover.go
+@@ -14,7 +14,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
+-	"go.opentelemetry.io/otel/metric/global"
++	"go.opentelemetry.io/otel"
+ 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+ 
+ 	"github.com/eraser-dev/eraser/pkg/cri"
+@@ -134,9 +134,9 @@ func main() {
+ 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+ 
+ 		exporter, reader, provider := metrics.ConfigureMetrics(ctx, log, os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
+-		global.SetMeterProvider(provider)
++		otel.SetMeterProvider(provider)
+ 
+-		if err := metrics.RecordMetricsRemover(ctx, global.MeterProvider(), int64(removed)); err != nil {
++		if err := metrics.RecordMetricsRemover(ctx, otel.GetMeterProvider(), int64(removed)); err != nil {
+ 			log.Error(err, "error recording metrics")
+ 		}
+ 		metrics.ExportMetrics(log, exporter, reader)
+diff --git a/pkg/scanners/template/scanner_template.go b/pkg/scanners/template/scanner_template.go
+index bf00566..237dbd3 100644
+--- a/pkg/scanners/template/scanner_template.go
++++ b/pkg/scanners/template/scanner_template.go
+@@ -13,7 +13,7 @@ import (
+ 
+ 	"github.com/eraser-dev/eraser/pkg/metrics"
+ 	util "github.com/eraser-dev/eraser/pkg/utils"
+-	"go.opentelemetry.io/otel/metric/global"
++	"go.opentelemetry.io/otel"
+ 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+ )
+ 
+@@ -94,9 +94,9 @@ func (cfg *config) SendImages(nonCompliantImages, failedImages []unversioned.Ima
+ 		defer cancel()
+ 
+ 		exporter, reader, provider := metrics.ConfigureMetrics(ctx, cfg.log, os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
+-		global.SetMeterProvider(provider)
++		otel.SetMeterProvider(provider)
+ 
+-		if err := metrics.RecordMetricsScanner(ctx, global.MeterProvider(), len(nonCompliantImages)); err != nil {
++		if err := metrics.RecordMetricsScanner(ctx, otel.GetMeterProvider(), len(nonCompliantImages)); err != nil {
+ 			cfg.log.Error(err, "error recording metrics")
+ 			return err
+ 		}
