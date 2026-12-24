@@ -1,0 +1,336 @@
+# syntax=dhi.io/build:2-debian13
+
+name: Icinga 2 2.15.x
+image: dhi.io/icinga2
+variant: runtime
+tags:
+  - "2.15"
+  - 2.15.8
+  - 2.15-debian
+  - 2.15-debian13
+  - 2.15.8-debian
+  - 2.15.8-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2025-06-17"
+vars:
+  DATA_INIT: "true"
+  ENTRYPOINT_COMMIT: f40dfbc36e0c98d5b01c2709857838c14d64f74f
+  LICENSE_ID: GPL-2.0-or-later
+  MAINLOG_ENABLED: "false"
+  PLUGINDIR: /usr/lib/nagios/plugins
+  SEMVER_MAJOR_MINOR_VERSION: "2.15"
+  SEMVER_MAJOR_VERSION: "2"
+  SEMVER_VERSION: 2.15.8
+  VERSION: 2.15.8-0
+contents:
+  repositories:
+    - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
+  keyring:
+    - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
+  packages:
+    - base-files
+    - bash
+    - bc
+    - bind9-dnsutils
+    - bind9-host
+    - bsdutils
+    - ca-certificates-bundle
+    - coreutils
+    - curl
+    - dash
+    - debianutils
+    - diffutils
+    - dumb-init
+    - file
+    - grep
+    - hostname
+    - icinga2-2.15=2.15.8-0
+    - iputils-ping
+    - libboost-coroutine1.83.0
+    - libboost-filesystem1.83.0
+    - libboost-iostreams1.83.0
+    - libboost-program-options1.83.0
+    - libboost-thread1.83.0
+    - libc-bin
+    - libc6
+    - libdbi1t64
+    - libedit2
+    - libgcc-s1
+    - libldap-common
+    - libmariadb3
+    - libmoosex-role-timer-perl
+    - libnet-snmp-perl
+    - libpq5
+    - libradcli4
+    - libssl3t64
+    - libstdc++6
+    - libsystemd0
+    - mailutils
+    - mawk
+    - monitoring-plugins
+    - msmtp
+    - msmtp-mta
+    - openssh-client
+    - openssl
+    - perl
+    - postgresql-client-17
+    - postgresql-client-common
+    - procps
+    - rpcbind
+    - sed
+    - smbclient
+    - snmp
+    - tzdata
+  builds:
+    - name: seed data
+      contents:
+        packages:
+          - bash
+          - coreutils
+          - icinga2-2.15=2.15.8-0
+      pipeline:
+        - name: seed
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p /seed/data/etc
+            cp -a /etc/icinga2 /seed/data/etc/icinga2
+            test -f /seed/data/etc/icinga2/icinga2.conf
+            test -L /seed/data/etc/icinga2/features-enabled/mainlog.conf
+
+            if [ "false" = false ]; then
+              rm /seed/data/etc/icinga2/features-enabled/mainlog.conf
+              test ! -e /seed/data/etc/icinga2/features-enabled/mainlog.conf
+            fi
+
+            mkdir -p \
+              /seed/data/var/cache/icinga2 \
+              /seed/data/var/lib/icinga2/api/log \
+              /seed/data/var/lib/icinga2/api/zones \
+              /seed/data/var/lib/icinga2/api/zones-stage \
+              /seed/data/var/lib/icinga2/certificate-requests \
+              /seed/data/var/lib/icinga2/certs \
+              /seed/data/var/log/icinga2/crash \
+              /seed/data/var/spool/icinga2/perfdata \
+              /seed/data/var/spool/icinga2/tmp
+
+            if [ "true" = true ]; then
+              mkdir -p /seed/data/var/run/icinga2
+            fi
+      outputs:
+        - source: /seed/data
+          target: /data-init
+          uid: 0
+          gid: 0
+    - name: entrypoint
+      work-dir: /go/src/github.com/Icinga/docker-icinga2/entrypoint
+      caches:
+        - path: /go/pkg/mod
+      contents:
+        packages:
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - golang-1.27
+        files:
+          - url: git+https://github.com/Icinga/docker-icinga2.git#f40dfbc36e0c98d5b01c2709857838c14d64f74f
+            checksum: f40dfbc36e0c98d5b01c2709857838c14d64f74f
+            path: /go/src/github.com/Icinga/docker-icinga2
+            spdx:
+              name: docker-icinga2-entrypoint
+              version: f40dfbc36e0c98d5b01c2709857838c14d64f74f
+              packages:
+                - name: docker-icinga2-entrypoint
+                  purl: pkg:github/icinga/docker-icinga2@f40dfbc36e0c98d5b01c2709857838c14d64f74f
+                  license: GPL-2.0-or-later
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps: []
+            download: true
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            go test ./...
+        - name: build
+          uses: go/build@v1
+          with:
+            output: ${target.dir}/entrypoint
+      outputs:
+        - source: ${target.dir}/entrypoint
+          target: /entrypoint
+          uid: 0
+          gid: 0
+          mode: "0755"
+        - source: /opt/docker/sbom/docker-icinga2-entrypoint
+          target: /opt/docker/sbom/docker-icinga2-entrypoint
+          uid: 0
+          gid: 0
+    - name: setcap plugins
+      contents:
+        packages:
+          - bash
+          - libcap2-bin
+          - monitoring-plugins-basic
+      pipeline:
+        - name: setcap
+          runs: |
+            set -eux -o pipefail
+
+            setcap cap_net_raw+ep /usr/lib/nagios/plugins/check_icmp
+            setcap -v cap_net_raw+ep /usr/lib/nagios/plugins/check_icmp
+            setcap cap_net_raw,cap_net_bind_service+ep /usr/lib/nagios/plugins/check_dhcp
+            setcap -v cap_net_raw,cap_net_bind_service+ep /usr/lib/nagios/plugins/check_dhcp
+      outputs:
+        - source: /usr/lib/nagios/plugins/check_icmp
+          target: /usr/lib/nagios/plugins/check_icmp
+          uid: 0
+          gid: 0
+        - source: /usr/lib/nagios/plugins/check_dhcp
+          target: /usr/lib/nagios/plugins/check_dhcp
+          uid: 0
+          gid: 0
+accounts:
+  run-as: icinga
+  users:
+    - name: icinga
+      uid: 5665
+      gid: 5665
+  groups:
+    - name: icinga
+      gid: 5665
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
+paths:
+  - type: delete
+    path: /etc/icinga2
+    uid: 0
+    gid: 0
+  - type: delete
+    path: /var/cache/icinga2
+    uid: 0
+    gid: 0
+  - type: delete
+    path: /var/lib/icinga2
+    uid: 0
+    gid: 0
+  - type: delete
+    path: /var/log/icinga2
+    uid: 0
+    gid: 0
+  - type: delete
+    path: /var/spool/icinga2
+    uid: 0
+    gid: 0
+  - type: delete
+    path: /home/icinga
+    uid: 0
+    gid: 0
+  - type: directory
+    path: /data
+    uid: 5665
+    gid: 5665
+    mode: "0755"
+  - type: symlink
+    path: /etc/icinga2
+    uid: 0
+    gid: 0
+    source: /data/etc/icinga2
+  - type: symlink
+    path: /var/cache/icinga2
+    uid: 0
+    gid: 0
+    source: /data/var/cache/icinga2
+  - type: symlink
+    path: /var/lib/icinga2
+    uid: 0
+    gid: 0
+    source: /data/var/lib/icinga2
+  - type: symlink
+    path: /var/log/icinga2
+    uid: 0
+    gid: 0
+    source: /data/var/log/icinga2
+  - type: symlink
+    path: /var/spool/icinga2
+    uid: 0
+    gid: 0
+    source: /data/var/spool/icinga2
+  - type: symlink
+    path: /run/icinga2
+    uid: 0
+    gid: 0
+    source: /data/var/run/icinga2
+  - type: symlink
+    path: /home/icinga
+    uid: 0
+    gid: 0
+    source: /var/lib/icinga2
+  - type: directory
+    path: /etc/alternatives
+    uid: 0
+    gid: 0
+    mode: "0755"
+  - type: symlink
+    path: /etc/alternatives/which
+    uid: 0
+    gid: 0
+    source: /usr/bin/which.debianutils
+  - type: symlink
+    path: /usr/bin/which
+    uid: 0
+    gid: 0
+    source: /etc/alternatives/which
+  - type: symlink
+    path: /etc/alternatives/check_http
+    uid: 0
+    gid: 0
+    source: /usr/lib/nagios/plugins/check_http.deprecated
+  - type: symlink
+    path: /usr/lib/nagios/plugins/check_http
+    uid: 0
+    gid: 0
+    source: /etc/alternatives/check_http
+  - type: symlink
+    path: /etc/alternatives/mail
+    uid: 0
+    gid: 0
+    source: /usr/bin/mail.mailutils
+  - type: symlink
+    path: /etc/alternatives/mailx
+    uid: 0
+    gid: 0
+    source: /usr/bin/mail.mailutils
+  - type: symlink
+    path: /usr/bin/mail
+    uid: 0
+    gid: 0
+    source: /etc/alternatives/mail
+  - type: symlink
+    path: /usr/bin/mailx
+    uid: 0
+    gid: 0
+    source: /etc/alternatives/mailx
+annotations:
+  org.opencontainers.image.description: A minimal Icinga 2 image
+  org.opencontainers.image.licenses: GPL-2.0-or-later
+entrypoint:
+  - /entrypoint
+cmd:
+  - icinga2
+  - daemon
+ports:
+  - 5665/tcp
