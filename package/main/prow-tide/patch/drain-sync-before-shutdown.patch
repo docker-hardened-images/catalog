@@ -1,0 +1,68 @@
+Subject: Drain the Tide sync before shutting down its status controller
+Origin: DHI-internal (Tide graceful shutdown)
+Base-Tree: git https://github.com/kubernetes-sigs/prow.git 6bd4a074dfe4dedbd4d4e2339abb69ef08e1d730
+Verify: cmd `env DHI_TEST_IMAGE="${DHI_TEST_IMAGE:?set the built Tide image}" PACKAGE_VERSION="${PACKAGE_VERSION:?set the installed Tide package version}" go test ./image/prow-tide/tests -run '^TestShutdownDrainsActiveSync$' -count=1 -v -timeout=10m` expect "PASS: TestShutdownDrainsActiveSync"
+Forwarded: no
+Drop-When: never: Prow uses commit snapshots; remove when the pinned commit serializes sync with shutdown
+
+The interrupt and ticker callbacks can run concurrently. Wait for the active sync
+and prevent later ticks before closing the status channel or removing the Git cache.
+The first sync uses the same ordering, including when Tide runs only once.
+
+diff --git a/cmd/tide/main.go b/cmd/tide/main.go
+--- a/cmd/tide/main.go
++++ b/cmd/tide/main.go
+@@ -23,6 +23,7 @@ import (
+ 	"net/http"
+ 	"os"
+ 	"strconv"
++	stdsync "sync"
+ 	"time"
+ 
+ 	"github.com/prometheus/client_golang/prometheus"
+@@ -257,7 +258,23 @@ func main() {
+ 		logrus.Fatal("Timed out waiting for cachesync")
+ 	}
+ 
++	// The interrupt and ticker callbacks run independently. Prevent the
++	// status channel and Git cache from being torn down during a sync.
++	var syncMu stdsync.Mutex
++	stopping := false
++	syncTide := func() {
++		syncMu.Lock()
++		defer syncMu.Unlock()
++		if !stopping {
++			sync(c)
++		}
++	}
++
+ 	interrupts.OnInterrupt(func() {
++		syncMu.Lock()
++		stopping = true
++		syncMu.Unlock()
++
+ 		c.Shutdown()
+ 		if err := gitClient.Clean(); err != nil {
+ 			logrus.WithError(err).Error("Could not clean up git client cache.")
+@@ -275,19 +292,17 @@ func main() {
+ 	metrics.ExposeMetrics("tide", cfg().PushGateway, o.instrumentationOptions.MetricsPort)
+ 
+ 	start := time.Now()
+-	sync(c)
++	syncTide()
+ 	if o.runOnce {
+ 		return
+ 	}
+ 
+ 	// serve data
+ 	interrupts.ListenAndServe(server, 10*time.Second)
+ 
+ 	// run the controller, but only after one sync period expires after our first run
+ 	time.Sleep(time.Until(start.Add(cfg().Tide.SyncPeriod.Duration)))
+-	interrupts.Tick(func() {
+-		sync(c)
+-	}, func() time.Duration {
++	interrupts.Tick(syncTide, func() time.Duration {
+ 		return cfg().Tide.SyncPeriod.Duration
+ 	})
+ }
