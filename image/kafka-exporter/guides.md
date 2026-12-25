@@ -1,14 +1,15 @@
 # How to use this Kafka Exporter image
 
-All examples in this guide use the public image. If you've mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+The non-FIPS examples in this guide use the public image. If you've mirrored the repository for your own use (for
+example, to your Docker Hub namespace), update those commands to reference the mirror. FIPS tags are available only
+through an [entitled mirror](#switch-to-a-fips-image).
 
 For example:
 
 - Public image: `dhi.io/<repository>:<tag>`
 - Mirrored image: `<your-namespace>/dhi-<repository>:<tag>`
 
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+Before pulling a public image, run `docker login dhi.io`.
 
 This guide provides practical examples for using the Kafka Exporter Hardened Image to send Kafka metrics to Prometheus.
 
@@ -300,46 +301,101 @@ $ docker run --rm -it --pid container:my-container \
   dhi.io/kafka-exporter:<tag> /dbg/bin/sh
 ```
 
+## Switch to a FIPS image
+
+**Check Kafka authentication before replacing the image.** Both FIPS variants refuse SASL GSSAPI (Kerberos) at startup
+because the Kerberos library uses cryptography outside the validated Go module. If your brokers require GSSAPI, stay on
+the non-FIPS image until you can switch to a different SASL mechanism supported by your brokers.
+
+FIPS tags require a Docker Hardened Images Select or Enterprise subscription and are not served from `dhi.io`.
+[Mirror Kafka Exporter](https://docs.docker.com/dhi/explore/security-concepts/fips/#use-a-fips-variant) to your Docker
+Hub namespace, then sign in with an account that can pull from the mirror. Replace `your-namespace` with the mirror's
+namespace:
+
+```bash
+docker login --username "<your-docker-username>"
+docker pull your-namespace/dhi-kafka-exporter:1.12.0-debian13-fips
+docker pull your-namespace/dhi-kafka-exporter:1.12.0-debian13-fips-dev
+```
+
+Use `1.12.0-debian13-fips` for the deployed exporter and `1.12.0-debian13-fips-dev` for build or debugging stages. In
+Docker or Compose, replace the existing exporter image reference with the mirrored runtime tag.
+
+For the Kubernetes Deployment above, create a pull secret in the workload namespace with Docker Hub credentials that can
+read the mirror (use a read-only access token):
+
+```bash
+kubectl create secret docker-registry kafka-exporter-mirror -n default \
+  --docker-server=https://index.docker.io/v1/ \
+  --docker-username="<your-docker-username>" \
+  --docker-password="<read-only-access-token>"
+```
+
+In the existing Deployment manifest, update the exporter image and add the secret under `spec.template.spec`. Keep the
+other container settings and any pull secrets still needed by other containers, then apply the updated manifest.
+
+```yaml
+spec:
+  template:
+    spec:
+      imagePullSecrets:
+        - name: kafka-exporter-mirror
+      containers:
+        - name: kafka-exporter
+          image: your-namespace/dhi-kafka-exporter:1.12.0-debian13-fips
+```
+
+To see the startup refusal on either FIPS variant, enable SASL explicitly. SASL is off by default, so setting only the
+mechanism does not trigger the refusal.
+
+```bash
+docker run --rm your-namespace/dhi-kafka-exporter:1.12.0-debian13-fips \
+  --sasl.enabled --sasl.mechanism=gssapi
+```
+
+The exporter exits before reading Kerberos configuration or contacting the broker, with
+`sasl.mechanism gssapi is not available in this FIPS build`.
+
+### FIPS modules and catalog metadata
+
+Kafka Exporter uses the validated
+[Go Cryptographic Module v1.0.0](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5247)
+for workload TLS. The image separately configures the validated
+[OpenSSL FIPS Provider 3.1.2](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4985)
+for OS-level OpenSSL operations.
+
+The `com.docker.dhi.compliance` label is catalog metadata, not proof of module activation or application certification.
+Both FIPS variants report `fips,stig,cis`:
+
+```bash
+docker inspect your-namespace/dhi-kafka-exporter:1.12.0-debian13-fips \
+  --format '{{index .Config.Labels "com.docker.dhi.compliance"}}'
+```
+
+On `fips-dev`, APT configures `gpgv` to reject repository signatures that use MD5, SHA-1, or RIPEMD-160. This policy
+applies only when APT invokes `gpgv`. Standalone `gpgv` uses `libgcrypt`, does not inherit APT's digest restrictions,
+and is outside supported FIPS use. APT signature verification and package installation are not FIPS-validated
+operations.
+
 ## Image variants
 
 Docker Hardened Images come in different variants depending on their intended use. Image variants are identified by
 their tag.
 
-The Kafka Exporter image provides only runtime variants. Runtime variants are designed to run your application in
-production. These images are intended to be used either directly or as the `FROM` image in the final stage of a
-multi-stage build. These images typically:
+The Kafka Exporter image provides runtime variants and a FIPS dev variant. Runtime variants are designed to run your
+application in production. These images are intended to be used either directly or as the `FROM` image in the final
+stage of a multi-stage build. These images typically:
 
 - Run as a nonroot user
 - Do not include a shell or a package manager
 - Contain only the minimal set of libraries needed to run the app
 
+The `fips-dev` variant provides the same FIPS-enabled Kafka Exporter binary with a shell, common command-line tools, and
+the Debian package manager. Use it for FIPS-enabled build or debugging stages, and use the matching `fips` runtime
+variant for production.
+
 To view the image variants and get more information about them, select the **Tags** tab for this repository, and then
 select a tag.
-
-### FIPS variants
-
-FIPS variants include `fips` in the variant name and tag. These variants use cryptographic modules that have been
-validated under FIPS 140, a U.S. government standard for secure cryptographic operations. Docker Hardened Kafka Exporter
-images include FIPS-compliant variants for environments requiring Federal Information Processing Standards compliance.
-
-#### Steps to verify FIPS:
-
-```shell
-# Compare image sizes (FIPS variants are larger due to FIPS crypto libraries)
-$ docker images | grep kafka-exporter
-
-# Verify FIPS compliance using image labels
-$ docker inspect dhi.io/kafka-exporter:<tag>-fips \
-  --format '{{index .Config.Labels "com.docker.dhi.compliance"}}'
-fips
-```
-
-#### Runtime requirements specific to FIPS:
-
-- FIPS mode enforces stricter cryptographic standards
-- Use FIPS variants when connecting to Kafka clusters with FIPS-compliant TLS
-- Required for deployments in US government or regulated environments
-- Only FIPS-approved cryptographic algorithms are available for TLS connections
 
 ## Migrate to a Docker Hardened Image
 
