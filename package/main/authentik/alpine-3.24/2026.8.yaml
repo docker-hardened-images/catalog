@@ -1,0 +1,382 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-authentik
+variant: runtime
+tags:
+  - 2026.8.7-alpine3.24
+  - 2026.8.7-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  AWS_LC_FIPS_LICENSE: ISC AND (Apache-2.0 OR ISC) AND OpenSSL AND MIT AND BSD-3-Clause AND Apache-2.0 AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)
+  AWS_LC_FIPS_SYS_CC: '#{ target.arch == "arm64" ? "gcc" : "/usr/lib/llvm22/bin/clang" }'
+  AWS_LC_FIPS_SYS_VERSION: 0.14.2
+  AWS_LC_FIPS_VERSION: 4.2.0
+  CARGO_VERSION: 1.96.1-r0
+  COMMIT_SHA: 37f6d5ecba4c29ad63bb60b1f0fe742560dcb050
+  ENTERPRISE_BLUEPRINTS: default/rbac-role-agents.yaml system/providers-google-workspace.yaml system/providers-microsoft-entra.yaml example/flow-default-account-lockdown.yaml
+  GOLANG_VERSION: 1.26.11-r1
+  NODE_PM_PACKAGE: corepack
+  NODE_PM_VERSION: 0.36.0-r0
+  NODEJS_PACKAGE: nodejs-26
+  NODEJS_VERSION: 26.13.1-r0
+  PACKAGE_NAME: authentik-2026.8
+  PNPM_VERSION: 11.20.0
+  PYTHON_VERSION: 3.14.10-r5
+  REL: "0"
+  RUST_VERSION: 1.96.1-r0
+  SEMVER_MAJOR_MINOR_VERSION: "2026.8"
+  SEMVER_MAJOR_VERSION: "2026"
+  SEMVER_VERSION: 2026.8.7
+  UV_ARCH: '#{ target.arch == "amd64" ? "x86_64-unknown-linux-musl" : "aarch64-unknown-linux-musl" }'
+  UV_VERSION: 0.13.10
+  VERSION: 2026.8.7
+  ZSTD_SYS_VERSION: 2.1.2+zstd.1.5.7
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: authentik-2026.8
+      work-dir: /go/src/goauthentik.io
+      environment:
+        AWS_LC_FIPS_SYS_CC: ${AWS_LC_FIPS_SYS_CC}
+        PYO3_PYTHON: /usr/bin/python3.14
+        UV_CACHE_DIR: /root/.cache/uv-musl
+        ZSTD_SYS_USE_PKG_CONFIG: "1"
+      caches:
+        - path: /root/.cargo/registry
+          sharing: locked
+        - path: /root/.cache/uv-musl
+        - path: /root/.local/share/pnpm/store
+        - path: /go/pkg/mod
+      contents:
+        packages:
+          - bash
+          - build-base
+          - ca-certificates-bundle
+          - clang22
+          - clang22-dev
+          - clang22-libclang
+          - cmake
+          - coreutils
+          - findutils
+          - git
+          - grep
+          - gzip
+          - krb5-dev
+          - libffi-dev
+          - libltdl
+          - libmaxminddb-dev
+          - libpq-dev
+          - libtool
+          - libxml2-dev
+          - libxslt-dev
+          - linux-headers
+          - openssl-dev
+          - perl
+          - pkgconf
+          - sed
+          - tar
+          - xmlsec-dev
+          - zlib-dev
+          - zstd-dev
+          - cargo=1.96.1-r0
+          - golang-1.26=1.26.11-r1
+          - golang-1.26-oci-config=1.26.11-r1
+          - corepack=0.36.0-r0
+          - nodejs-26=26.13.1-r0
+          - python-3.14=3.14.10-r5
+          - python-3.14-dev=3.14.10-r5
+          - rust=1.96.1-r0
+        files:
+          - url: https://github.com/astral-sh/uv/releases/download/0.13.10/uv-${UV_ARCH}.tar.gz
+            checksum: https://github.com/astral-sh/uv/releases/download/0.13.10/uv-${UV_ARCH}.tar.gz.sha256
+            path: ${source.dir}/uv.tar.gz
+            uid: 0
+            gid: 0
+          - url: git+https://github.com/goauthentik/authentik.git#version/2026.8.7
+            checksum: 37f6d5ecba4c29ad63bb60b1f0fe742560dcb050
+            path: /go/src/goauthentik.io
+            spdx:
+              name: authentik
+              version: 2026.8.7
+              packages:
+                - name: authentik
+                  purl: pkg:dhi/authentik@2026.8.7
+                  license: MIT
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: install uv
+          runs: |
+            set -eux -o pipefail
+
+            install -d /usr/local/bin
+            tar -xzf "${source.dir}/uv.tar.gz" -C /usr/local/bin --strip-components=1
+            test "$(command -v uv)" = /usr/local/bin/uv
+            uv --version | grep -qF "uv 0.13.10"
+        - name: exclude enterprise code
+          runs: |
+            set -eux -o pipefail
+
+            rm rust-toolchain.toml
+            labels=$(grep -rhoE '^\s+label = "[a-z0-9_]+"' authentik/enterprise --include=apps.py | sed -E 's/.*"(.*)"/\1/' | sort -u)
+            test -n "${labels}"
+            rm -r authentik/enterprise
+            test ! -e authentik/enterprise
+            for blueprint in default/rbac-role-agents.yaml system/providers-google-workspace.yaml system/providers-microsoft-entra.yaml example/flow-default-account-lockdown.yaml; do
+              rm "blueprints/${blueprint}"
+            done
+            for label in ${labels}; do
+              if grep -rlE "\b${label}\." blueprints --include='*.yaml'; then
+                exit 1
+              fi
+            done
+        - name: keep the import working without enterprise
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/reflection-fresh-placeholder.patch
+        - name: serialize community scim providers
+          uses: patch@v1
+          with:
+            options: -p1
+            patches:
+              - ${source.dir}/patch/scim-community-getters.patch
+        - name: install web ui dependencies
+          work-dir: /go/src/goauthentik.io/web
+          privileged: true
+          environment:
+            COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+            NODE_ENV: production
+          runs: |
+            set -eux -o pipefail
+
+            corepack enable pnpm
+            corepack prepare "pnpm@11.20.0" --activate
+            test "$(pnpm --version)" = "11.20.0"
+            pnpm install --frozen-lockfile
+        - name: bump pnpm dependencies
+          uses: pnpm/bump@v1
+          with:
+            bumps: ${source.dir}/patch/web-bumps.json
+            pnpm-root: /go/src/goauthentik.io/web
+        - name: build web ui
+          work-dir: /go/src/goauthentik.io/web
+          privileged: true
+          environment:
+            COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+            NODE_ENV: production
+          runs: |
+            set -eux -o pipefail
+
+            pnpm install --frozen-lockfile
+            pnpm run build
+            pnpm run build:sfe
+            test -f dist/standalone/loading/startup.html
+            test -d authentik
+        - name: web ui sbom staging
+          runs: |
+            set -eux -o pipefail
+
+            /usr/bin/python3.14 "${source.dir}/bundled-npm.py" web /tmp/authentik-web
+        - name: web ui sbom
+          uses: sbom@v1
+          with:
+            prefix: authentik-web
+            source: /tmp/authentik-web
+        - name: bump python dependencies
+          uses: python/bump@v1
+          with:
+            bumps: ${source.dir}/patch/python-bumps.json
+            python: /usr/bin/python3.14
+        - name: build python environment
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            export SOURCE_DIR=/go/src/goauthentik.io TARGET_DIR="${target.dir}" PYTHON_BIN=/usr/bin/python3.14
+            bash "${source.dir}/build-venv.sh" "2026.8" "${source.dir}/patch/python-bumps.json"
+        - name: bump cargo dependencies
+          uses: cargo/bump@v1
+          with:
+            bumps: ${source.dir}/patch/cargo-bumps.json
+        - name: build authentik
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            cargo build --package authentik --no-default-features --features core --locked --release
+            install -D -m 0755 target/release/authentik "${target.dir}/usr/bin/authentik"
+        - name: verify bundled and linked native code
+          runs: |
+            set -eux -o pipefail
+
+            bin=target/release/authentik
+            test "$(cargo pkgid aws-lc-fips-sys | sed 's/.*[#@]//')" = "0.14.2"
+            grep -aqF "AWS-LC FIPS 4.2.0" "${bin}"
+            readelf -d "${bin}" | grep -F '[libpython3.14.so.1.0]'
+            for marker in aws_lc_0_ ring_core_0_ 'SQLite format 3'; do
+              if grep -aqF "${marker}" "${bin}"; then
+                exit 1
+              fi
+            done
+            site=/usr/lib/authentik/.venv/lib/python3.14/site-packages
+            readelf -d "${site}"/maxminddb/extension*.so | grep -F '[libmaxminddb.so.0]'
+            readelf -d "${site}"/cryptography/hazmat/bindings/_rust.abi3.so | grep -F '[libssl.so.3]'
+        - name: verify linked zstd
+          runs: |
+            set -eux -o pipefail
+
+            bin=target/release/authentik
+            zstd_sys=$(cargo pkgid zstd-sys | sed 's/.*[#@]//')
+            readelf -d "${bin}" | grep -F '[libzstd.so.1]'
+            nm -D --undefined-only "${bin}" | grep -E ' ZSTD_[A-Za-z0-9_]+$'
+            if ls target/release/build/zstd-sys-*/out/libzstd.a 2> /dev/null; then
+              exit 1
+            fi
+            zstd=$(ls -d "/root/.cargo/registry/src/"*"/zstd-sys-${zstd_sys}")
+            for f in "${zstd}"/LICENSE*; do
+              install -D -m 0644 "${f}" "${target.dir}/usr/share/doc/authentik-2026.8/third_party/zstd-sys/${f##*/}"
+            done
+        - name: stage license notices and launcher
+          runs: |
+            set -eux -o pipefail
+
+            doc="${target.dir}/usr/share/doc/authentik-2026.8"
+            awslc=$(ls -d /root/.cargo/registry/src/*/aws-lc-fips-sys-0.14.2)
+            install -D -m 0644 LICENSE "${doc}/LICENSE"
+            install -D -m 0644 "${awslc}/LICENSE" "${doc}/third_party/aws-lc-fips/LICENSE"
+            install -D -m 0644 "${awslc}/aws-lc/LICENSE" "${doc}/third_party/aws-lc-fips/aws-lc-LICENSE"
+            install -D -m 0644 "${awslc}/aws-lc/third_party/fiat/LICENSE" "${doc}/third_party/aws-lc-fips/fiat-LICENSE"
+            install -D -m 0755 "${source.dir}/ak" "${target.dir}/usr/bin/ak"
+        - name: cargo sbom staging
+          runs: |
+            set -eux -o pipefail
+
+            install -d /tmp/authentik-cargo
+            cargo tree --package authentik --no-default-features --features core --locked --offline \
+              -e normal,no-proc-macro --prefix none --format '{p}' \
+              | /usr/bin/python3.14 "${source.dir}/cargo-sbom-lock.py" Cargo.lock /tmp/authentik-cargo/Cargo.lock
+        - name: cargo sbom
+          uses: sbom@v1
+          with:
+            extra-scanners: rust-cargo-lock-cataloger
+            prefix: authentik-cargo
+            source: /tmp/authentik-cargo
+        - uses: spdx@v1
+          with:
+            license: ISC AND (Apache-2.0 OR ISC) AND OpenSSL AND MIT AND BSD-3-Clause AND Apache-2.0 AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)
+            name: aws-lc-fips
+            purl: pkg:generic/aws-lc-fips@4.2.0
+            version: 4.2.0
+        - name: collect sboms
+          runs: |
+            set -eux -o pipefail
+
+            install -d "${target.dir}/opt/docker/sbom"
+            for sbom in authentik authentik-cargo authentik-web aws-lc-fips; do
+              cp -a "/opt/docker/sbom/${sbom}" "${target.dir}/opt/docker/sbom/"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            depends:
+              - bash
+              - ca-certificates-bundle
+              - coreutils
+              - krb5-libs
+              - libgcc
+              - libltdl
+              - libmaxminddb-libs
+              - libpq
+              - libssl3
+              - libstdc++
+              - libxml2
+              - libxslt
+              - python-3.14
+              - tzdata
+              - xmlsec
+              - zstd-libs
+            description: authentik identity provider (server, worker and web UI)
+            files:
+              - usr/bin/ak
+              - usr/bin/authentik
+              - usr/lib/authentik
+              - usr/share/doc/authentik-2026.8
+              - opt/docker/sbom
+            formats:
+              - apk
+            license: MIT
+            name: authentik-2026.8
+            rel: 0
+            url: https://goauthentik.io
+            version: 2026.8.7
+      paths:
+        - type: file
+          path: ${source.dir}/build-venv.sh
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/authentik/build-venv.sh
+        - type: file
+          path: ${source.dir}/ak
+          uid: 0
+          gid: 0
+          mode: "0755"
+          source: package/main/authentik/ak
+        - type: file
+          path: ${source.dir}/bundled-npm.py
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/authentik/bundled-npm.py
+        - type: file
+          path: ${source.dir}/cargo-sbom-lock.py
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/authentik/cargo-sbom-lock.py
+        - type: file
+          path: ${source.dir}/patch/python-bumps.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/authentik/patch/2026.8/python-bumps.json
+        - type: file
+          path: ${source.dir}/patch/cargo-bumps.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/authentik/patch/cargo-bumps.json
+        - type: file
+          path: ${source.dir}/patch/web-bumps.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/authentik/patch/2026.8/web-bumps.json
+        - type: file
+          path: ${source.dir}/patch/reflection-fresh-placeholder.patch
+          uid: 0
+          gid: 0
+          source: package/main/authentik/patch/2026.8/reflection-fresh-placeholder.patch
+        - type: file
+          path: ${source.dir}/patch/scim-community-getters.patch
+          uid: 0
+          gid: 0
+          source: package/main/authentik/patch/scim-community-getters.patch
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
