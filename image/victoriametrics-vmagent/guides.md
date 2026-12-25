@@ -1,14 +1,13 @@
 ## How to use this VictoriaMetrics VMAgent image
 
-All examples in this guide use the public image. If you’ve mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+For the standard image, authenticate with `docker login dhi.io` and use `dhi.io/victoriametrics-vmagent:1-debian13`.
 
-For example:
+The FIPS tags require a DHI Select or DHI Enterprise subscription and an entitled
+[mirrored repository](https://docs.docker.com/dhi/how-to/mirror/). For a Docker Hub mirror, use `docker login docker.io`
+with credentials that can pull from your namespace. Replace `<your-namespace>` in these references:
 
-- Public image: `dhi.io/<repository>:<tag>`
-- Mirrored image: `<your-namespace>/dhi-<repository>:<tag>`
-
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+- FIPS runtime: `<your-namespace>/dhi-victoriametrics-vmagent:1-debian13-fips`
+- FIPS development: `<your-namespace>/dhi-victoriametrics-vmagent:1-debian13-fips-dev`
 
 ### What's included in this VictoriaMetrics VMAgent Hardened Image
 
@@ -18,34 +17,54 @@ filtering the collected metrics, and storing them in VictoriaMetrics.
 
 ### Start a VictoriaMetrics VMAgent image
 
+Set `VMAGENT_IMAGE` to the image you want to run. This example uses the FIPS runtime; replace `your-namespace` with your
+Docker Hub namespace. The same commands work with the FIPS development tag or the standard runtime reference above.
+
 ```bash
-docker run -d --name victoriametrics-vmagent dhi.io/victoriametrics-vmagent:<tag> -- --help
+VMAGENT_IMAGE='your-namespace/dhi-victoriametrics-vmagent:1-debian13-fips'
+docker run --rm "$VMAGENT_IMAGE" -help
+```
+
+To start vmagent, replace the example URL with a remote write endpoint reachable from the container. The example uses a
+writable queue under `/tmp`; mount a writable volume for the queue if it needs to survive container replacement.
+
+```bash
+REMOTE_WRITE_URL='https://metrics.example.com/api/v1/write'
+docker run -d --name victoriametrics-vmagent -p 127.0.0.1:8429:8429 \
+  "$VMAGENT_IMAGE" \
+  "-remoteWrite.url=$REMOTE_WRITE_URL" \
+  -remoteWrite.tmpDataPath=/tmp/vmagent-remotewrite
+
+curl --fail --silent --show-error --retry 5 --retry-connrefused http://127.0.0.1:8429/health
 ```
 
 ## Common use cases
 
-### Install VictoriaMetrics using Helm
+### Install FIPS vmagent using Helm
 
-You can install VictoriaMetrics using the official helm chart and replace the image. Replace `<your-registry-secret>`
-with your [Kubernetes image pull secret](https://docs.docker.com/dhi/how-to/k8s/) and `<tag>` with the desired image
-tag.
+Use version `0.55.0` of the VictoriaMetrics Agent chart. Before installing, create a
+[Kubernetes image pull secret](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/) in
+the `victoriametrics` namespace with credentials for your Docker Hub mirror. Replace `your-namespace`, `dhi-fips-pull`,
+and the remote write URL with your Docker Hub namespace, the secret name, and an endpoint reachable from the pod.
 
 ```bash
 helm repo add victoriametrics https://victoriametrics.github.io/helm-charts
 helm repo update
 
+REMOTE_WRITE_URL='https://metrics.example.com/api/v1/write'
 helm upgrade --install victoria-metrics-agent victoriametrics/victoria-metrics-agent \
-  -n victoriametrics --create-namespace --wait \
-  --set "global.pullSecrets[0].name=<your-registry-secret>" \
-  --set server.image.registry="" \
-  --set server.image.repository="<IMAGE_REPOSITORY>" \
-  --set server.image.tag="<IMAGE_TAG>" \
-  --set server.podSecurityContext.enabled=true \
-  --set server.podSecurityContext.fsGroup=65532 \
-  --set server.securityContext.enabled=true \
-  --set server.securityContext.runAsNonRoot=true \
-  --set server.securityContext.runAsUser=65532 \
-  --set server.securityContext.runAsGroup=65532
+  --version 0.55.0 --namespace victoriametrics --wait \
+  --set-string image.registry=docker.io \
+  --set-string image.repository=your-namespace/dhi-victoriametrics-vmagent \
+  --set-string image.tag=1-debian13-fips \
+  --set-string 'imagePullSecrets[0].name=dhi-fips-pull' \
+  --set-string "remoteWrite[0].url=$REMOTE_WRITE_URL" \
+  --set podSecurityContext.enabled=true \
+  --set podSecurityContext.fsGroup=65532 \
+  --set securityContext.enabled=true \
+  --set securityContext.runAsNonRoot=true \
+  --set securityContext.runAsUser=65532 \
+  --set securityContext.runAsGroup=65532
 ```
 
 ## Non-hardened images vs Docker Hardened Images
@@ -85,13 +104,11 @@ For example, you can use Docker Debug:
 docker debug <image-name>
 ```
 
-or mount debugging tools with the Image Mount feature:
+### FIPS scope for Debian development images
 
-```
-docker run --rm -it --pid container:my-container \
-  --mount=type=image,source=dhi.io/busybox,destination=/dbg,ro \
-  dhi.io/victoriametrics-vmagent:<tag> /dbg/bin/sh
-```
+The Debian `-fips-dev` image keeps APT repository signature verification enabled. APT verifies these signatures using
+`gpgv` and libgcrypt, which are development tooling outside the FIPS scope of the vmagent workload and the system
+OpenSSL provider.
 
 ## Image variants
 
@@ -110,6 +127,10 @@ multi-stage Dockerfile. These images typically:
 - Run as the root user
 - Include a shell and package manager
 - Are used to build or compile applications
+
+FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+cryptographic operations.
 
 ## Migrate to a Docker Hardened Image
 
