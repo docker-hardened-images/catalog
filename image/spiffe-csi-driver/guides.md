@@ -47,6 +47,8 @@ spiffe-csi-driver:
     registry: dhi.io
     repository: spiffe-csi-driver
     tag: <tag>
+  securityContext:
+    runAsUser: 0
 ```
 
 Install the SPIRE CRDs and stack with your custom values:
@@ -128,6 +130,7 @@ spec:
               mountPropagation: Bidirectional
               name: mountpoint-dir
           securityContext:
+            runAsUser: 0
             readOnlyRootFilesystem: true
             capabilities:
               drop:
@@ -222,9 +225,11 @@ $ kubectl logs -n spire -l app=spiffe-csi-driver -c spiffe-csi-driver
 ```
 
 > **Note:** The SPIFFE CSI Driver must run as `privileged: true` in its security context because it performs bind mounts
-> into other pods' namespaces. The `dhi.io/spiffe-csi-driver` image runs as nonroot (UID 65532) by default, but
-> Kubernetes will apply the `privileged` security context defined in the pod spec. Ensure your cluster policy allows
-> privileged DaemonSet containers in the namespace where the driver is deployed.
+> into other pods' namespaces. The `dhi.io/spiffe-csi-driver` image runs as nonroot (UID 65532) by default, and
+> `privileged` doesn't change the user. Set `runAsUser: 0` as well, or the driver can't create its socket in the
+> root-owned kubelet plugin directory and exits with `bind: permission denied`. The Helm values and manifest above both
+> set it. Ensure your cluster policy allows privileged DaemonSet containers in the namespace where the driver is
+> deployed.
 
 ## Image variants
 
