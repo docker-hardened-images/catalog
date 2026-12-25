@@ -1,0 +1,377 @@
+Subject: Port the node fit check into eraser 1.3.1 so k8s.io/kubernetes leaves the module graph
+Origin: DHI-internal (package/main/eraser-manager 1.3 CVE remediation)
+CVE: CVE-2024-5321
+CVE: CVE-2025-0426
+CVE: CVE-2024-3177
+CVE: CVE-2024-0793
+CVE: CVE-2025-13281
+CVE: CVE-2024-10220
+CVE: CVE-2024-9042
+CVE: CVE-2025-5187
+CVE: CVE-2024-7598
+CVE: CVE-2025-1767
+Description: The eraser 1.3.1 imagejob controller imports k8s.io/kubernetes only to run the scheduler noderesources.Fits check against a node with no pods assigned. This patch keeps that check with a local port, nodeHasCapacityFor, which reproduces the v1.26.11 decision for that input, drops the k8s.io/kubernetes requirement from go.mod, and adds a table test that pins the expected fit decisions against the v1.26.11 results.
+Base-Tree: git https://github.com/eraser-dev/eraser.git c0fd202cbbe95266d890d97f1c255f94f1c7c106
+Verify: cmd `go test ./controllers/imagejob/ -run TestNodeHasCapacityFor -count=1` expect "ok"
+Forwarded: not-needed (upstream main removed the fit check with the dependency in #1179; release-1.3 keeps the check, so the port keeps its behaviour)
+Drop-When: never: the patch retires together with the 1.3 leaves when 1.3 leaves the upstream support window
+
+diff --git a/controllers/imagejob/imagejob_controller.go b/controllers/imagejob/imagejob_controller.go
+index b4e3555e..270c6793 100644
+--- a/controllers/imagejob/imagejob_controller.go
++++ b/controllers/imagejob/imagejob_controller.go
+@@ -26,8 +26,6 @@ import (
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/types"
+ 	"k8s.io/apimachinery/pkg/util/wait"
+-	"k8s.io/kubernetes/pkg/scheduler/framework"
+-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/noderesources"
+ 
+ 	"k8s.io/apimachinery/pkg/labels"
+ 	"k8s.io/apimachinery/pkg/runtime"
+@@ -175,12 +173,7 @@ func add(mgr manager.Manager, r reconcile.Reconciler) error {
+ }
+ 
+ func checkNodeFitness(pod *corev1.Pod, node *corev1.Node) bool {
+-	nodeInfo := framework.NewNodeInfo()
+-	nodeInfo.SetNode(node)
+-
+-	insufficientResource := noderesources.Fits(pod, nodeInfo)
+-
+-	if len(insufficientResource) != 0 {
++	if !nodeHasCapacityFor(pod, node) {
+ 		log.Error(fmt.Errorf("pod %v in namespace %v does not fit in node %v", pod.Name, pod.Namespace, node.Name), "insufficient resource")
+ 		return false
+ 	}
+diff --git a/controllers/imagejob/node_fit.go b/controllers/imagejob/node_fit.go
+new file mode 100644
+index 00000000..7ca7bf54
+--- /dev/null
++++ b/controllers/imagejob/node_fit.go
+@@ -0,0 +1,159 @@
++/*
++Copyright 2024 The Eraser Authors.
++Copyright 2014 The Kubernetes Authors.
++Copyright 2015 The Kubernetes Authors.
++Copyright 2017 The Kubernetes Authors.
++Copyright 2019 The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++    http://www.apache.org/licenses/LICENSE-2.0
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Adapted from Kubernetes v1.26.11; see NOTICE.kubernetes-node-fit for source files.
++package imagejob
++
++import (
++	"strings"
++
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/util/validation"
++)
++
++// nodeCapacity mirrors the fields of the scheduler's framework.Resource that the
++// node fit check reads.
++type nodeCapacity struct {
++	milliCPU       int64
++	memory         int64
++	ephemeral      int64
++	allowedPods    int
++	scalarResource map[corev1.ResourceName]int64
++}
++
++func (c *nodeCapacity) setScalar(name corev1.ResourceName, quantity int64) {
++	if c.scalarResource == nil {
++		c.scalarResource = map[corev1.ResourceName]int64{}
++	}
++	c.scalarResource[name] = quantity
++}
++
++// add sums the list into c, the same way the scheduler's Resource.Add does.
++func (c *nodeCapacity) add(list corev1.ResourceList) {
++	for name, quantity := range list {
++		switch name {
++		case corev1.ResourceCPU:
++			c.milliCPU += quantity.MilliValue()
++		case corev1.ResourceMemory:
++			c.memory += quantity.Value()
++		case corev1.ResourcePods:
++			c.allowedPods += int(quantity.Value())
++		case corev1.ResourceEphemeralStorage:
++			c.ephemeral += quantity.Value()
++		default:
++			if isScalarResourceName(name) {
++				c.setScalar(name, c.scalarResource[name]+quantity.Value())
++			}
++		}
++	}
++}
++
++// setMax keeps the largest value per dimension, the same way the scheduler's
++// Resource.SetMaxResource does.
++func (c *nodeCapacity) setMax(list corev1.ResourceList) {
++	for name, quantity := range list {
++		switch name {
++		case corev1.ResourceMemory:
++			c.memory = maxInt64(c.memory, quantity.Value())
++		case corev1.ResourceCPU:
++			c.milliCPU = maxInt64(c.milliCPU, quantity.MilliValue())
++		case corev1.ResourceEphemeralStorage:
++			c.ephemeral = maxInt64(c.ephemeral, quantity.Value())
++		default:
++			if isScalarResourceName(name) {
++				c.setScalar(name, maxInt64(c.scalarResource[name], quantity.Value()))
++			}
++		}
++	}
++}
++
++func maxInt64(a, b int64) int64 {
++	if a >= b {
++		return a
++	}
++	return b
++}
++
++// podRequests returns what a pod asks for: the sum of its containers, raised per
++// dimension to the largest init container, plus its overhead.
++func podRequests(pod *corev1.Pod) *nodeCapacity {
++	requests := &nodeCapacity{}
++	for _, container := range pod.Spec.Containers {
++		requests.add(container.Resources.Requests)
++	}
++	for _, container := range pod.Spec.InitContainers {
++		requests.setMax(container.Resources.Requests)
++	}
++	if pod.Spec.Overhead != nil {
++		requests.add(pod.Spec.Overhead)
++	}
++	return requests
++}
++
++// nodeHasCapacityFor reports whether the pod fits on the node when the node
++// carries no other pods. It reproduces the decision of the scheduler's
++// noderesources.Fits (k8s.io/kubernetes v1.26.11) for that input, so the
++// eraser manager needs no dependency on the Kubernetes scheduler packages.
++func nodeHasCapacityFor(pod *corev1.Pod, node *corev1.Node) bool {
++	allocatable := &nodeCapacity{}
++	allocatable.add(node.Status.Allocatable)
++
++	// The pod itself is the one pod the node would take.
++	if allocatable.allowedPods < 1 {
++		return false
++	}
++
++	requests := podRequests(pod)
++	if requests.milliCPU == 0 && requests.memory == 0 && requests.ephemeral == 0 && len(requests.scalarResource) == 0 {
++		return true
++	}
++	if requests.milliCPU > allocatable.milliCPU ||
++		requests.memory > allocatable.memory ||
++		requests.ephemeral > allocatable.ephemeral {
++		return false
++	}
++	for name, quantity := range requests.scalarResource {
++		if quantity == 0 {
++			continue
++		}
++		if quantity > allocatable.scalarResource[name] {
++			return false
++		}
++	}
++	return true
++}
++
++// isScalarResourceName matches the scheduler's rule for resources tracked as
++// scalars: extended, hugepages, kubernetes.io-prefixed and attachable-volume names.
++func isScalarResourceName(name corev1.ResourceName) bool {
++	return isExtendedResourceName(name) ||
++		strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix) ||
++		strings.Contains(string(name), corev1.ResourceDefaultNamespacePrefix) ||
++		strings.HasPrefix(string(name), corev1.ResourceAttachableVolumesPrefix)
++}
++
++func isExtendedResourceName(name corev1.ResourceName) bool {
++	s := string(name)
++	if !strings.Contains(s, "/") || strings.Contains(s, corev1.ResourceDefaultNamespacePrefix) {
++		return false
++	}
++	if strings.HasPrefix(s, corev1.DefaultResourceRequestsPrefix) {
++		return false
++	}
++	return len(validation.IsQualifiedName(corev1.DefaultResourceRequestsPrefix+s)) == 0
++}
+diff --git a/controllers/imagejob/NOTICE.kubernetes-node-fit b/controllers/imagejob/NOTICE.kubernetes-node-fit
+new file mode 100644
+--- /dev/null
++++ b/controllers/imagejob/NOTICE.kubernetes-node-fit
+@@ -0,0 +1,18 @@
++Eraser's node_fit.go adapts portions of the following Kubernetes v1.26.11
++source files (commit 3cd242c51317aed8858119529ccab22079f523b1):
++
++Copyright 2019 The Kubernetes Authors.
++https://github.com/kubernetes/kubernetes/blob/v1.26.11/pkg/scheduler/framework/plugins/noderesources/fit.go
++
++Copyright 2015 The Kubernetes Authors.
++https://github.com/kubernetes/kubernetes/blob/v1.26.11/pkg/scheduler/framework/types.go
++
++Copyright 2017 The Kubernetes Authors.
++https://github.com/kubernetes/kubernetes/blob/v1.26.11/pkg/scheduler/util/utils.go
++
++Copyright 2014 The Kubernetes Authors.
++https://github.com/kubernetes/kubernetes/blob/v1.26.11/pkg/apis/core/v1/helper/helpers.go
++
++These portions are licensed under the Apache License, Version 2.0.
++See https://www.apache.org/licenses/LICENSE-2.0 for the license text,
++also shipped as LICENSE alongside this notice in the Eraser manager package.
+diff --git a/controllers/imagejob/node_fit_test.go b/controllers/imagejob/node_fit_test.go
+new file mode 100644
+index 00000000..3a5dec16
+--- /dev/null
++++ b/controllers/imagejob/node_fit_test.go
+@@ -0,0 +1,126 @@
++package imagejob
++
++import (
++	"testing"
++
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/api/resource"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++)
++
++func fitList(kv ...string) corev1.ResourceList {
++	if len(kv) == 0 {
++		return nil
++	}
++	list := corev1.ResourceList{}
++	for i := 0; i+1 < len(kv); i += 2 {
++		list[corev1.ResourceName(kv[i])] = resource.MustParse(kv[i+1])
++	}
++	return list
++}
++
++func TestNodeHasCapacityFor(t *testing.T) {
++	cases := []struct {
++		name     string
++		requests corev1.ResourceList
++		inits    corev1.ResourceList
++		overhead corev1.ResourceList
++		alloc    corev1.ResourceList
++		want     bool
++	}{
++		{
++			name:  "empty pod fits",
++			alloc: fitList("pods", "110", "cpu", "1", "memory", "1Gi"),
++			want:  true,
++		},
++		{
++			name:  "no pod slots left",
++			alloc: fitList("pods", "0", "cpu", "1", "memory", "1Gi"),
++			want:  false,
++		},
++		{
++			name:     "cpu exactly satisfied",
++			requests: fitList("cpu", "1000m"),
++			alloc:    fitList("pods", "110", "cpu", "1", "memory", "1Gi"),
++			want:     true,
++		},
++		{
++			name:     "cpu one milli over",
++			requests: fitList("cpu", "1001m"),
++			alloc:    fitList("pods", "110", "cpu", "1", "memory", "1Gi"),
++			want:     false,
++		},
++		{
++			name:     "memory over",
++			requests: fitList("memory", "1025Mi"),
++			alloc:    fitList("pods", "110", "cpu", "1", "memory", "1Gi"),
++			want:     false,
++		},
++		{
++			name:     "ephemeral storage over",
++			requests: fitList("ephemeral-storage", "2Gi"),
++			alloc:    fitList("pods", "110", "cpu", "1", "ephemeral-storage", "1Gi"),
++			want:     false,
++		},
++		{
++			name:     "init container dominates the sum",
++			requests: fitList("cpu", "100m"),
++			inits:    fitList("cpu", "2"),
++			alloc:    fitList("pods", "110", "cpu", "1", "memory", "1Gi"),
++			want:     false,
++		},
++		{
++			name:     "overhead counts toward the request",
++			requests: fitList("cpu", "900m"),
++			overhead: fitList("cpu", "200m"),
++			alloc:    fitList("pods", "110", "cpu", "1", "memory", "1Gi"),
++			want:     false,
++		},
++		{
++			name:     "extended resource missing on node",
++			requests: fitList("example.com/gpu", "1"),
++			alloc:    fitList("pods", "110", "cpu", "1", "memory", "1Gi"),
++			want:     false,
++		},
++		{
++			name:     "extended resource satisfied",
++			requests: fitList("example.com/gpu", "2"),
++			alloc:    fitList("pods", "110", "example.com/gpu", "2"),
++			want:     true,
++		},
++		{
++			name:     "zero extended request ignored",
++			requests: fitList("example.com/gpu", "0"),
++			alloc:    fitList("pods", "110", "cpu", "1"),
++			want:     true,
++		},
++		{
++			name:     "hugepages over",
++			requests: fitList("hugepages-2Mi", "6Mi"),
++			alloc:    fitList("pods", "110", "hugepages-2Mi", "4Mi"),
++			want:     false,
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			pod := &corev1.Pod{
++				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "n"},
++				Spec: corev1.PodSpec{
++					Containers: []corev1.Container{{Name: "c", Resources: corev1.ResourceRequirements{Requests: tc.requests}}},
++					Overhead:   tc.overhead,
++				},
++			}
++			if tc.inits != nil {
++				pod.Spec.InitContainers = []corev1.Container{{Name: "i", Resources: corev1.ResourceRequirements{Requests: tc.inits}}}
++			}
++			node := &corev1.Node{
++				ObjectMeta: metav1.ObjectMeta{Name: "node"},
++				Status:     corev1.NodeStatus{Allocatable: tc.alloc},
++			}
++			if got := nodeHasCapacityFor(pod, node); got != tc.want {
++				t.Fatalf("nodeHasCapacityFor() = %v, want %v", got, tc.want)
++			}
++		})
++	}
++}
+diff --git a/go.mod b/go.mod
+index 2372f5cc..b8b86fdc 100644
+--- a/go.mod
++++ b/go.mod
+@@ -24,7 +24,6 @@ require (
+ 	// keeping this on 0.25 as updating to 0.26 will remove CRI v1alpha2 version
+ 	k8s.io/cri-api v0.25.5
+ 	k8s.io/klog/v2 v2.100.1
+-	k8s.io/kubernetes v1.26.11
+ 	k8s.io/utils v0.0.0-20230115233650-391b47cb4029
+ 	oras.land/oras-go v1.2.2
+ 	sigs.k8s.io/controller-runtime v0.14.1
