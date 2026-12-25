@@ -1,0 +1,199 @@
+# syntax=dhi.io/build:2-debian13
+
+image: dhi.io/pkg-ruby
+variant: runtime
+tags:
+  - 4.1.0-0
+  - 4.1.0-0-debian13
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  DHI_REL: "0"
+  DHI_VERSION: 4.1.0-0
+  PACKAGE_NAME: ruby-4.1
+  RUBY_REFERENCE: dhi/ruby:3.4.13-debian13-dev@sha256:27a37696fb1664cc764251d685280b6ba533bec5bba1d9c39b1d0f69efc905e1
+  SEMVER_MAJOR_MINOR_VERSION: "4.1"
+  SHA256: 8376efd7f7bc01d7ab3af91da06f84eac2116092a06f1d01123eef4c0aba0236
+  VERSION: 4.1.0
+contents:
+  packages:
+    - '!base-files'
+  builds:
+    - name: ruby-4.1 deb
+      work-dir: ${source.dir}/ruby-4.1.0
+      contents:
+        packages:
+          - autoconf
+          - bash
+          - bison
+          - build-essential
+          - coreutils
+          - debhelper
+          - dpkg-dev
+          - findutils
+          - g++
+          - gawk
+          - gcc
+          - grep
+          - libc6-dev
+          - libffi-dev
+          - libgdbm-dev
+          - libgmp-dev
+          - libjemalloc-dev
+          - libncurses-dev
+          - libreadline-dev
+          - libssl-dev
+          - libyaml-dev
+          - make
+          - openssl
+          - rustc
+          - sed
+          - zlib1g-dev
+        files:
+          - url: https://cache.ruby-lang.org/pub/ruby/4.1/ruby-4.1.0.tar.xz
+            checksum: sha256:8376efd7f7bc01d7ab3af91da06f84eac2116092a06f1d01123eef4c0aba0236
+            path: ${source.dir}/ruby.tar.xz
+            spdx:
+              name: ruby
+              version: 4.1.0
+              packages:
+                - name: ruby
+                  purl: pkg:dhi/ruby@4.1.0
+                  license: BSD-2-Clause
+            uid: 0
+            gid: 0
+          - url: https://rubygems.org/downloads/net-imap-0.5.15.gem
+            checksum: sha256:f64dc7f0b456d6a1b62007ead055994034f039f4aa6ff614e35f0b93395c0614
+            path: ${source.dir}/net-imap-0.5.15.gem
+            uid: 0
+            gid: 0
+          - url: https://rubygems.org/downloads/net-imap-0.6.4.1.gem
+            checksum: sha256:29f0360d75a7efd3539f16ac1957dea5c0a51ddeceb348db4553c3120914ea0d
+            path: ${source.dir}/net-imap-0.6.4.1.gem
+            uid: 0
+            gid: 0
+          - url: git+https://github.com/ruby/erb.git#v4.0.4.1
+            checksum: 6a2e4a76d352127135359e3420d5f42b767a0600
+            path: /ruby/erb
+            uid: 0
+            gid: 0
+          - url: git+https://github.com/ruby/json.git#v2.19.9
+            checksum: 2cff2678d5af54890a49da58345ac141b571f661
+            path: /ruby/json
+            uid: 0
+            gid: 0
+        artifacts:
+          - name: dhi.io/ruby:3.4.13-debian13-dev@sha256:27a37696fb1664cc764251d685280b6ba533bec5bba1d9c39b1d0f69efc905e1
+            includes:
+              - usr/bin/ruby
+              - usr/lib/libruby.so.3.4
+              - usr/lib/libruby.so.3.4.*
+              - usr/lib/ruby
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: unpack
+          runs: |
+            set -eux -o pipefail
+
+            tar -xaf "${source.dir}/ruby.tar.xz" --strip-components=1
+
+            # tool/sync_default_gems.rb restores Ruby's build glue with
+            # `git checkout <path>`, so the source tree must be a git work tree.
+            git init -q
+            git config user.email dhi@docker.com
+            git config user.name "Docker Hardened Images"
+            git add -A
+            git commit -qm "ruby 4.1.0 pristine source" > /dev/null
+        - name: use released bundled gems
+          runs: |
+            set -eux -o pipefail
+
+            sed -i -E 's/^([^#[:space:]]+([[:space:]]+[^[:space:]]+){2})[[:space:]]+[0-9a-f]{7,40}[[:space:]]*$/\1/' gems/bundled_gems
+        - name: apply test recursion patch
+          uses: git/patch@v1
+          with:
+            patch: ${source.dir}/patch/test_insns-lower-recursion-depth.patch
+        - name: backport net-imap bundled gem (CVE-2025-43857)
+          runs: |
+            set -eux -o pipefail
+
+            current="$(sed -n 's/^net-imap[[:space:]]\+\([^[:space:]]\+\).*/\1/p' gems/bundled_gems)"
+            test -n "${current}"
+            case "${current}" in
+              0.4.* | 0.5.*) target=0.5.15 ;;
+              0.6.*) target=0.6.4.1 ;;
+              0.7.*) target=0.7.0 ;;
+              *)
+                echo "net-imap ${current} not on a known 0.X line" >&2
+                exit 1
+                ;;
+            esac
+
+            if dpkg --compare-versions "${current}" ge "${target}"; then
+              echo "net-imap ${current} already >= ${target}, skipping"
+            else
+              echo "Backporting bundled net-imap ${current} -> ${target}"
+              # Point the manifest at the fixed version and stage its .gem so the
+              # names line up with what `make extract-gems` expects.
+              sed -i "s|^net-imap[[:space:]].*|net-imap            ${target}|" gems/bundled_gems
+              cp "${source.dir}/net-imap-${target}.gem" "gems/net-imap-${target}.gem"
+              rm -rf ".bundle/gems/net-imap-${current}" \
+                ".bundle/specifications/net-imap-${current}.gemspec"
+              # BundledGem.unpack writes both .bundle/gems/<full-name>/ and the
+              # matching .bundle/specifications/<full-name>.gemspec.
+              ruby -Itool/lib -rbundled_gem \
+                -e 'BundledGem.unpack("gems/net-imap-'"${target}"'.gem", ".bundle")'
+              test -d ".bundle/gems/net-imap-${target}"
+              test -f ".bundle/specifications/net-imap-${target}.gemspec"
+            fi
+        - name: prepare debian metadata
+          runs: |
+            set -eux -o pipefail
+
+            sed -i \
+              -e "s/@PACKAGE_NAME@/ruby-4.1/g" \
+              -e "s/@MAJOR_MINOR@/4.1/g" \
+              -e "s/@VERSION@/4.1.0/g" \
+              debian/control.in debian/changelog \
+              debian/ruby.install.in debian/ruby-dev.install.in
+            mv debian/control.in debian/control
+            mv debian/ruby.install.in "debian/ruby-4.1.install"
+            mv debian/ruby-dev.install.in "debian/ruby-4.1-dev.install"
+            case "4.1" in
+              3.*) ;;
+              *) printf 'usr/bin/%s\n' minitest test-unit >> "debian/ruby-4.1-dev.install" ;;
+            esac
+        - uses: dpkg/bump@v1
+          with:
+            changelog:
+              - Upgrade bundled net-imap default gem to fix CVE-2025-43857
+              - Backport erb default gem def_method fix for CVE-2026-41316 (3.3, 3.4)
+              - Backport json default gem 2.19.9 to fix CVE-2026-33210 and CVE-2026-54696 (3.4, 4.0)
+              - Remove bundled rbs development Gemfile.lock that pins addressable 2.8.5 (CVE-2026-141524, CVE-2026-141526, CVE-2026-141527, CVE-2026-141528, CVE-2026-141530, CVE-2026-141531, CVE-2026-141532, CVE-2026-141535, CVE-2026-141536, CVE-2026-141537, CVE-2026-141538, CVE-2026-141539) (3.3)
+            version: 4.1.0-0
+        - uses: dpkg/build@v1
+          with:
+            args: -b -uc -us -d
+      paths:
+        - type: directory
+          path: ${source.dir}/ruby-4.1.0/debian
+          uid: 0
+          gid: 0
+          mode: "0600"
+          source: package/deb/main/ruby/debian-13/debian
+        - type: directory
+          path: ${source.dir}/patch
+          uid: 0
+          gid: 0
+          source: package/deb/main/ruby/patch
+          recursive: true
+os-release:
+  name: Docker Hardened Images (Debian)
+  id: debian
+  version-id: "13"
+  version-codename: trixie
+  pretty-name: Docker Hardened Images/Debian GNU/Linux 13 (trixie)
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
