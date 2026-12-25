@@ -1,0 +1,39 @@
+Subject: Refuse SASL GSSAPI in FIPS builds
+Origin: DHI-internal (FIPS build policy)
+Description: Refuse the gssapi SASL mechanism before Kerberos configuration is read, in FIPS builds only.
+Base-Tree: git https://github.com/danielqsj/kafka_exporter.git e0bece0cbaff1bfb0586d658628ceb008eed93aa
+Verify: cmd `dhi def build --fast package/main/kafka_exporter/alpine-3.24/1.yaml` expect "DONE"
+Forwarded: not-needed (DHI FIPS build policy)
+Drop-When: never: FIPS builds must refuse GSSAPI while the Kerberos library uses non-approved algorithms
+
+The Kerberos library that Sarama loads for SASL GSSAPI selects RC4-HMAC and derives password keys with MD4 (RFC 4757).
+Both are linked into the FIPS binary and both are outside the validated module. refuseGSSAPI is set to "true" at link
+time only for the FIPS variants, so they exit at startup with an error. Ordinary builds keep the mechanism unchanged.
+
+diff --git a/kafka_exporter.go b/kafka_exporter.go
+index a7ec83e..8769f7d 100644
+--- a/kafka_exporter.go
++++ b/kafka_exporter.go
+@@ -89,6 +89,12 @@ type Exporter struct {
+ 	groupMetricsTimeout     time.Duration
+ }
+ 
++// refuseGSSAPI is set at link time by the FIPS package build to "true". The
++// Kerberos library used for SASL GSSAPI selects RC4-HMAC and derives keys with
++// MD4, both outside the validated FIPS module, so FIPS builds refuse the
++// mechanism before any Kerberos configuration is read.
++var refuseGSSAPI = "false"
++
+ type kafkaOpts struct {
+ 	uri                      []string
+ 	useSASL                  bool
+@@ -259,6 +265,9 @@ func NewExporter(opts kafkaOpts, topicFilter string, topicExclude string, groupF
+ 			config.Net.SASL.SCRAMClientGeneratorFunc = func() sarama.SCRAMClient { return &XDGSCRAMClient{HashGeneratorFcn: SHA256} }
+ 			config.Net.SASL.Mechanism = sarama.SASLMechanism(sarama.SASLTypeSCRAMSHA256)
+ 		case "gssapi":
++			if refuseGSSAPI == "true" {
++				log.Fatalf("[ERROR] sasl.mechanism gssapi is not available in this FIPS build: its Kerberos library uses RC4-HMAC and MD4 outside the validated FIPS module")
++			}
+ 			config.Net.SASL.Mechanism = sarama.SASLMechanism(sarama.SASLTypeGSSAPI)
+ 			config.Net.SASL.GSSAPI.ServiceName = opts.serviceName
+ 			config.Net.SASL.GSSAPI.KerberosConfigPath = opts.kerberosConfigPath
