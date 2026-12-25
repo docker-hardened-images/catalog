@@ -15,9 +15,9 @@ cluster-wide `kai-config` Config resource and creates the scheduler, binder, adm
 from it. The KAI Scheduler Helm chart deploys the operator, so you normally run this image as part of a KAI Scheduler
 installation. Upstream documentation is at https://github.com/kai-scheduler/KAI-scheduler.
 
-Use the image line that matches your KAI Scheduler release, which is one of `0.19`, `0.18`, `0.16`, `0.14` or `0.12`.
-The tags `<version>`, `0.19` and `0` are the Debian 13 runtime image. Alpine 3.24 tags carry `-alpine3.24`, for example
-`<version>-alpine3.24`. Replace `<version>` with the version you want, such as the latest `0.19` release.
+Use the image line that matches your KAI Scheduler release, which is one of `0.22`, `0.19`, `0.18`, `0.16`, `0.14` or
+`0.12`. The tags `<version>`, `0.22` and `0` are the Debian 13 runtime image. Alpine 3.24 tags carry `-alpine3.24`, for
+example `<version>-alpine3.24`. Replace `<version>` with the version you want, such as the latest `0.22` release.
 
 ## Start a kai-scheduler-operator image
 
@@ -44,8 +44,8 @@ everything the chart sets up. That means the KAI Scheduler CRDs, the `kai-config
 `65532`, so it can't rely on an exec credential plugin, and no other operator may run against the same cluster.
 
 The operator serves Prometheus metrics on port `8080` at `/metrics` and health checks on port `8081` at `/healthz` and
-`/readyz`. The image declares both ports. Always pass `--namespace`. It defaults to `kai-scheduler` on `0.16`, `0.18`
-and `0.19`, but to `runai-engine` on `0.12` and `0.14`.
+`/readyz`. The image declares both ports. Always pass `--namespace`. It defaults to `kai-scheduler` on `0.16`, `0.18`,
+`0.19` and `0.22`, but to `runai-engine` on `0.12` and `0.14`.
 
 ### Common flags
 
