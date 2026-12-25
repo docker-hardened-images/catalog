@@ -3,8 +3,8 @@
 image: dhi.io/pkg-langfuse
 variant: runtime
 tags:
-  - 3.227.1-r6
-  - 3.227.1-r6-debian13
+  - 3.227.1-r7
+  - 3.227.1-r7-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -12,12 +12,12 @@ dates:
   release: "2024-12-09"
 vars:
   COMMIT_SHA: 73047c6655a6ea9fcfaf10e78346d688ebffc955
-  DHI_VERSION: 3.227.1-6
+  DHI_VERSION: 3.227.1-7
   NODEJS_VERSION: 24.24.0-1
   PACKAGE_NAME: langfuse-3
   PNPM_VERSION: 11.1.3
   PRISMA_VERSION: 6.19.3
-  REL: "6"
+  REL: "7"
   SEMVER_MAJOR_MINOR_VERSION: "3.227"
   SEMVER_MAJOR_VERSION: "3"
   SEMVER_VERSION: 3.227.1
@@ -119,7 +119,6 @@ contents:
             yq -i '.overrides."fast-xml-parser" = "5.12.0"' pnpm-workspace.yaml
             yq -i '.overrides."qs" = "6.16.1"' pnpm-workspace.yaml
             yq -i '.overrides."@tootallnate/once" = "3.0.1"' pnpm-workspace.yaml
-            yq -i '.overrides."protobufjs" = "7.6.5"' pnpm-workspace.yaml
             yq -i '.overrides."@protobufjs/utf8" = "1.1.1"' pnpm-workspace.yaml
             yq -i '.overrides."postcss" = "8.5.23"' pnpm-workspace.yaml
             yq -i '.overrides."form-data" = "4.0.6"' pnpm-workspace.yaml
@@ -153,13 +152,39 @@ contents:
             yq -i '.overrides."glob" = "14.0.2"' pnpm-workspace.yaml
             yq -i '.overrides."minimatch" = "11.0.1"' pnpm-workspace.yaml
             yq -i '.overrides."zod" = "4.6.6"' pnpm-workspace.yaml
-            yq -i '.overrides."vite" = "7.3.7"' pnpm-workspace.yaml
+            yq -i '.overrides."vite@7.3.5" = "7.3.8"' pnpm-workspace.yaml
             yq -i '.overrides."vitest" = "4.1.11"' pnpm-workspace.yaml
             yq -i 'del(.patchedDependencies."next-auth@4.24.14")' pnpm-workspace.yaml
             yq -i '.overrides."next-auth" = "4.24.15"' pnpm-workspace.yaml
             pnpm install --lockfile-only --ignore-scripts
             pnpm install --frozen-lockfile --ignore-scripts
             rm -f /src/langfuse/pnpm-workspace.yaml /src/langfuse/pnpm-lock.yaml
+        - name: bump pnpm dependencies (v3)
+          uses: pnpm/bump@v1
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/pnpm-bumps-v3.json
+            override-location: workspace
+            pnpm-root: ${source.dir}/langfuse/out
+        - name: apply cron-parser compatibility patch (v3)
+          work-dir: ${source.dir}/langfuse/out
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p patches
+            cp "${source.dir}/patch/cron-parser@5.10.1.patch" patches/
+            yq -i '.patchedDependencies."cron-parser@5.10.1" = "patches/cron-parser@5.10.1.patch"' pnpm-workspace.yaml
+            pnpm install --lockfile-only --ignore-scripts
+            pnpm install --frozen-lockfile --ignore-scripts
+        - name: build and stage web (v3), after dependency bump
+          work-dir: ${source.dir}/langfuse/out
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            export PATH="$(npm config get prefix)/bin:${PATH}"
+
             node -e '
               const fs = require("fs");
               const f = "./web/package.json";
@@ -193,13 +218,6 @@ contents:
             NODE_OPTIONS="--max-old-space-size=${HEAP_MB}" \
               NEXT_IGNORE_BUILD_ERRORS=true \
               turbo run build --filter=web... --concurrency=1
-            mkdir -p "${target.dir}/usr/lib/langfuse-3/prisma"
-            npm install -g --no-package-lock --no-save \
-              --prefix "${target.dir}/usr/lib/langfuse-3/prisma" \
-              prisma@6.19.3
-            find "${target.dir}/usr/lib/langfuse-3/prisma" -type f \
-              \( -name '*.js' -o -name 'prisma' \) \
-              -exec sed -i '1s|^#!/usr/bin/env node$|#!/usr/bin/node|' {} +
             mkdir -p "${target.dir}/usr/lib/langfuse-3/web/.next" \
               "${target.dir}/usr/lib/langfuse-3/packages/shared/scripts"
             cp -a ./web/.next/standalone/. "${target.dir}/usr/lib/langfuse-3/"
@@ -224,6 +242,49 @@ contents:
               "${target.dir}/usr/lib/langfuse-3/web/entrypoint.sh"
             cp ./packages/shared/scripts/cleanup.sql \
               "${target.dir}/usr/lib/langfuse-3/packages/shared/scripts/cleanup.sql"
+        - name: prepare prisma cli project
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            mkdir -p "${source.dir}/prisma-cli"
+            cat > "${source.dir}/prisma-cli/package.json" << EOF
+            {
+              "name": "prisma-cli",
+              "private": true,
+              "dependencies": {
+                "prisma": "6.19.3"
+              }
+            }
+            EOF
+            npm install --prefix "${source.dir}/prisma-cli" --package-lock-only --ignore-scripts --no-audit --no-fund
+
+            cat > "${source.dir}/prisma-cli-bumps.json" << 'EOF'
+            [
+              { "package": "effect", "version": "3.22.1", "overridePath": [], "comment": "CVE-2026-121707" }
+            ]
+            EOF
+        - name: pin prisma cli effect
+          uses: npm/bump@v2
+          privileged: true
+          with:
+            bumps: ${source.dir}/prisma-cli-bumps.json
+            npm-root: ${source.dir}/prisma-cli
+            omit-dev: false
+        - name: install and stage prisma cli
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            npm ci --prefix "${source.dir}/prisma-cli" --no-audit --no-fund
+
+            mkdir -p "${target.dir}/usr/lib/langfuse-3/prisma/lib" "${target.dir}/usr/lib/langfuse-3/prisma/bin"
+            cp -a "${source.dir}/prisma-cli/node_modules" "${target.dir}/usr/lib/langfuse-3/prisma/lib/"
+            ln -sfn ../lib/node_modules/.bin/prisma "${target.dir}/usr/lib/langfuse-3/prisma/bin/prisma"
+
+            find "${target.dir}/usr/lib/langfuse-3/prisma" -type f \
+              \( -name '*.js' -o -name 'prisma' \) \
+              -exec sed -i '1s|^#!/usr/bin/env node$|#!/usr/bin/node|' {} +
         - name: generate production sbom
           uses: sbom@v1
           with:
@@ -251,8 +312,8 @@ contents:
           work-dir: ${source.dir}/langfuse-pkg
           with:
             changelog:
-              - DHI Build
-            version: 3.227.1-6
+              - Update bundled JavaScript dependencies and preserve BullMQ scheduling with cron-parser 5.
+            version: 3.227.1-7
         - uses: dpkg/build@v1
           work-dir: ${source.dir}/langfuse-pkg
           with:
@@ -264,6 +325,26 @@ contents:
           gid: 0
           mode: "0644"
           source: package/main/langfuse/debian-13/debian
+        - type: file
+          path: ${source.dir}/patch/pnpm-bumps-v2.json
+          uid: 0
+          gid: 0
+          source: package/main/langfuse/patch/pnpm-bumps-v2.json
+        - type: file
+          path: ${source.dir}/patch/pnpm-bumps-v3.json
+          uid: 0
+          gid: 0
+          source: package/main/langfuse/patch/pnpm-bumps-v3.json
+        - type: file
+          path: ${source.dir}/patch/pnpm-bumps-v4.json
+          uid: 0
+          gid: 0
+          source: package/main/langfuse/patch/pnpm-bumps-v4.json
+        - type: file
+          path: ${source.dir}/patch/cron-parser@5.10.1.patch
+          uid: 0
+          gid: 0
+          source: package/main/langfuse/patch/cron-parser@5.10.1.patch
 os-release:
   name: Docker Hardened Images (Debian)
   id: debian
