@@ -4,22 +4,23 @@ image: dhi.io/pkg-nessie
 variant: runtime
 tags:
   - 0.110.2
-  - 0.110.2-r0
+  - 0.110.2-r1
   - 0.110.2-debian13
-  - 0.110.2-r0-debian13
+  - 0.110.2-r1-debian13
 platforms:
   - linux/amd64
   - linux/arm64
 dates:
   release: "2026-02-09"
 vars:
+  BUILDPACK_DEPS_REFERENCE: dhi/buildpack-deps:trixie-debian13-dev@sha256:f432b163ac25acbdfbdadf2ebecfc7b6fcb5b907863251f50e9f9e722245f2e1
   COMMIT_SHA: 0b3d209e44a73e0462c3828ece617045cb990425
   GRADLE_VERSION: 8.14.9-0
   JDK_MAJOR_VERSION: "21"
   JDK_VERSION: 1:21.0.13.1+2-0
   PACKAGE_HOME: /usr/share/nessie
   PACKAGE_NAME: nessie-0.110
-  REL: "0"
+  REL: "1"
   SEMVER_MAJOR_MINOR_VERSION: "0.110"
   SEMVER_MAJOR_VERSION: "0"
   SEMVER_VERSION: 0.110.2
@@ -34,8 +35,6 @@ contents:
   builds:
     - name: nessie-0.110
       work-dir: ${source.dir}/nessie
-      caches:
-        - path: /root/.gradle
       contents:
         repositories:
           - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
@@ -84,6 +83,8 @@ contents:
           with:
             patch: ${source.dir}/patch/cve-force-deps.patch
         - name: configure gradle maven mirror
+          caches:
+            - path: /root/.gradle
           runs: |
             set -eux -o pipefail
 
@@ -122,6 +123,8 @@ contents:
             EOF
         - name: build
           privileged: true
+          caches:
+            - path: /root/.gradle
           runs: |
             set -eux -o pipefail
 
@@ -173,9 +176,72 @@ contents:
               - deb
             license: Apache-2.0
             name: nessie-0.110
-            rel: 0
+            rel: 1
             url: https://projectnessie.org/
             version: 0.110.2
+        - name: set runtime ownership and sign final deb
+          uses: dhi/buildpack-deps:trixie-debian13-dev@sha256:f432b163ac25acbdfbdadf2ebecfc7b6fcb5b907863251f50e9f9e722245f2e1
+          run-as: root
+          work-dir: /
+          shell: /bin/bash
+          secrets:
+            - id: deb_signing_key
+              env: DEB_SIGNING_KEY
+              optional: true
+            - id: deb_signing_key_id
+              env: DEB_SIGNING_KEY_ID
+              optional: true
+            - id: deb_signing_key_passphrase
+              env: DEB_SIGNING_KEY_PASSPHRASE
+              optional: true
+          runs: |
+            set -eux -o pipefail
+
+            set +x
+
+            arch="$(dpkg --print-architecture)"
+            deb="${target.dir}/packages/deb/13/nessie-0.110_0.110.2-1_${arch}.deb"
+            test -f "${deb}"
+            test "$(realpath -e "${deb}")" = "${deb}"
+            scratch="$(mktemp -d)"
+            trap 'rm -rf "${scratch}"' EXIT
+            work="${scratch}/payload"
+            repacked="${scratch}/repacked.deb"
+
+            ar t "${deb}" > "${scratch}/members"
+            sign=false
+            if grep -qx '_gpgorigin' "${scratch}/members" \
+              || [ -n "${DEB_SIGNING_KEY:-}${DEB_SIGNING_KEY_ID:-}${DEB_SIGNING_KEY_PASSPHRASE:-}" ]; then
+              : "${DEB_SIGNING_KEY:?Missing Debian signing key}"
+              : "${DEB_SIGNING_KEY_ID:?Missing Debian signing key ID}"
+              sign=true
+            fi
+
+            dpkg-deb -R "${deb}" "${work}"
+            chmod 0755 "${work}"
+
+            app="${work}/usr/share/nessie/quarkus-app"
+            test -d "${app}"
+            test "$(realpath -e "${app}")" = "${app}"
+            chown -hR 10000:10001 "${app}"
+
+            dpkg-deb -Zgzip -b "${work}" "${repacked}"
+
+            if "${sign}"; then
+              export GNUPGHOME="${scratch}/gnupg"
+              install -d -m 0700 "${GNUPGHOME}"
+              printf '%s\n' "${DEB_SIGNING_KEY}" | gpg --batch --import
+              ar p "${repacked}" debian-binary control.tar.gz data.tar.gz \
+                | gpg --batch --pinentry-mode loopback --passphrase-fd 3 \
+                  --local-user "${DEB_SIGNING_KEY_ID}" --digest-algo SHA256 \
+                  --output "${scratch}/_gpgorigin" --detach-sign \
+                  3<<< "${DEB_SIGNING_KEY_PASSPHRASE:-}"
+              ar r "${repacked}" "${scratch}/_gpgorigin"
+              ar p "${repacked}" _gpgorigin > "${scratch}/_gpgorigin.check"
+              ar p "${repacked}" debian-binary control.tar.gz data.tar.gz \
+                | gpg --batch --verify "${scratch}/_gpgorigin.check" -
+            fi
+            mv -T "${repacked}" "${deb}"
       paths:
         - type: file
           path: ${source.dir}/patch/disable-develocity-nmcp.patch
