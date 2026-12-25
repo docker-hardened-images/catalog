@@ -1,14 +1,28 @@
 ## How to use this image
 
-All examples in this guide use the public image. If you’ve mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+The command examples in this guide use the public image. If you’ve mirrored the repository for your own use (for
+example, to your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
 
 For example:
 
 - Public image: `dhi.io/<repository>:<tag>`
 - Mirrored image: `<your-namespace>/dhi-<repository>:<tag>`
 
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+For the public examples, first use `docker login dhi.io` to authenticate to the registry.
+
+### Pull FIPS tags from an entitled mirror
+
+The FIPS tags require a DHI Select or DHI Enterprise subscription and an entitled
+[mirrored repository](https://docs.docker.com/dhi/how-to/mirror/). For a Docker Hub mirror, use `docker login docker.io`
+with credentials that can pull from your namespace. Replace `<your-namespace>` in these references:
+
+| Stream     | FIPS runtime                                | FIPS development                                |
+| ---------- | ------------------------------------------- | ----------------------------------------------- |
+| Stable 3.x | `<your-namespace>/dhi-prometheus:3.17-fips` | `<your-namespace>/dhi-prometheus:3.17-fips-dev` |
+| 3.5 LTS    | `<your-namespace>/dhi-prometheus:3.5-fips`  | Not offered                                     |
+
+[Upstream support for 3.5 ended on July 31, 2026](https://prometheus.io/docs/introduction/release-cycle/). Use the
+explicit stable tags above for a maintained release.
 
 ### Start a Prometheus instance
 
@@ -185,7 +199,7 @@ For examples of how to configure Prometheus itself, see the [Prometheus document
 
 ### Key differences
 
-| Feature         | Non-hardened Prometheus             | Docker Hardened Prometheus                                 |
+| Feature         | Non-hardened Prometheus             | Docker Hardened Prometheus (standard runtime)              |
 | --------------- | ----------------------------------- | ---------------------------------------------------------- |
 | Base image      | Debian-based BusyBox container      | Debian hardened base                                       |
 | Security        | Standard image with basic utilities | Hardened build with security patches and security metadata |
@@ -203,7 +217,6 @@ Docker Hardened Images prioritize security through minimalism:
 
 - Reduced attack surface: Fewer binaries mean fewer potential vulnerabilities
 - Immutable infrastructure: Runtime containers shouldn't be modified after deployment
-- Compliance ready: Meets strict security requirements for regulated environments
 
 The hardened images intended for runtime don't contain a shell nor any tools for debugging. Common debugging methods for
 applications built with Docker Hardened Images include:
@@ -229,22 +242,63 @@ docker run --rm -it --pid container:my-container \
   dhi.io/<image-name>:<tag> /dbg/bin/sh
 ```
 
+## FIPS workloads
+
+Before pulling a FIPS tag, check the [subscription and mirror requirements](#pull-fips-tags-from-an-entitled-mirror).
+
+The `-fips` and `-fips-dev` tags use the Go FIPS module for Prometheus and `promtool` and the OpenSSL FIPS provider for
+OpenSSL commands. The application is not itself FIPS certified. Use TLS with approved certificates and cipher suites for
+the web listener, scrapes, remote storage, and other HTTPS connections. The default quick start uses plain HTTP; see the
+[Prometheus HTTPS configuration](https://prometheus.io/docs/prometheus/latest/configuration/https/) to enable TLS.
+
+For workloads that require approved cryptography, leave `basic_auth_users` unset: its bcrypt password verification does
+not use the Go FIPS module. Use TLS client certificates or authenticate through a trusted proxy.
+
+- OVHcloud: do not use `ovhcloud_sd_configs` in approved workloads on either the stable or 3.5 LTS FIPS tags. The SDK
+  signs discovery API requests with a raw SHA-1 digest, not an approved MAC. Use `static_configs` or `file_sd_configs`
+  to supply targets, and scrape them over approved TLS.
+- Google: leave experimental S2A and enterprise certificate proxy integration disabled. These can use a separate TLS
+  record implementation or delegate signing outside the Go FIPS module.
+- Azure: do not use legacy PKCS#12 client credentials; their decoder can use RC2.
+- OCI discovery (stable): for `auth: api_key`, point `key_file` at an unencrypted RSA PEM private key of at least 2048
+  bits. Mount it read-only as a secret readable only by the Prometheus user, and leave `key_passphrase` and
+  `key_passphrase_file` unset. Do not use scrypt-encrypted PKCS#8 or any legacy PEM encryption: even an AES-encrypted
+  legacy PEM uses MD5 to derive the decryption key. The unencrypted-key path is tested against a local TLS endpoint that
+  verifies the RSA-SHA256 request signature; this does not cover live OCI or instance-principal authentication.
+
+The image does not enforce these configuration restrictions. Use static or file discovery for approved workloads if you
+cannot verify the cryptography used by your integration.
+
 ## Image variants
 
-Docker Hardened Images come in different variants depending on their intended use. The Prometheus image has only runtime
-variants. Runtime variants are designed to run your application in production. These images are intended to be used
-either directly or as the `FROM` image in the final stage of a multi-stage build. These images typically:
+Docker Hardened Images come in different variants depending on their intended use. Image variants are identified by
+their tag.
 
-- Run as the nonroot user
-- Do not include a shell or a package manager
-- Contain only the minimal set of libraries needed to run the app
+- Runtime variants are designed to run your application in production. These images are intended to be used either
+  directly or as the FROM image in the final stage of a multi-stage build. These images typically:
+
+  - Run as a nonroot user
+  - Do not include a shell or a package manager
+  - Contain only the minimal set of libraries needed to run the app
+
+- Build-time variants typically include `dev` in the tag name and are intended for use in the first stage of a
+  multi-stage Dockerfile. These images typically:
+
+  - Run as the root user
+  - Include a shell and package manager
+  - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
+
+To view the image variants and get more information about them, select the Tags tab for this repository, and then select
+a tag.
 
 ## Migrate to a Docker Hardened Image
 
-Switching to the hardened Prometheus image does not require any special changes. You can use it as a drop-in replacement
-for the standard Prometheus (`prom/prometheus`) image in your existing Docker deployments and configurations. Note that
-the data directory path differs from the standard image (`/var/prometheus` instead of `/prometheus`), so update your
-volume mounts accordingly.
+When migrating from `prom/prometheus`, update volume mounts for the new data directory (`/var/prometheus` instead of
+`/prometheus`). If selecting a FIPS tag, review the [FIPS workload restrictions](#fips-workloads) before migrating.
 
 ### Migration steps
 
