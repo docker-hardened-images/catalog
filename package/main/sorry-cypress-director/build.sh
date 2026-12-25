@@ -24,24 +24,17 @@ node -e '
   fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
 '
 
-# Root yarn resolutions pin vulnerable transitive dependencies. Each pin stays inside
-# the range its dependents declare, except axios (director declares ^0.21.3), qs
+# Root yarn resolutions pin vulnerable transitive dependencies. Each pin below stays inside
+# the range its dependents declare, except qs
 # (express declares ~6.15.1), the form-data 3.x copy under @types/node-fetch, and
 # decode-uri-component (query-string declares ^0.2.2; 0.5.1 keeps the single-function API).
-# uuid, fast-xml-parser, node-forge, typescript, mongodb, @types/node, semver and the Octokit packages
+# axios, uuid, fast-xml-parser, node-forge, typescript, mongodb, @types/node, semver and the Octokit packages
 # (@octokit/rest, auth-app, request, endpoint, request-error) are pinned by the yarn/bump@v2 step in
-# patch/yarn-bumps.json, which runs before this script. The reporter's @octokit/rest and auth-app are
-# workspace dependencies of packages/director, so they take a workspace-wide resolution rather than a direct yarn add.
+# patch/yarn-bumps.json, which runs before this script.
 node -e '
   const fs = require("fs");
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
   Object.assign(pkg.resolutions, {
-    // CVE-2023-45857, CVE-2025-27152, CVE-2025-62718, CVE-2026-25639, CVE-2026-40175,
-    // CVE-2026-42033, CVE-2026-42034, CVE-2026-42035, CVE-2026-42036, CVE-2026-42038,
-    // CVE-2026-42039, CVE-2026-42040, CVE-2026-42041, CVE-2026-42042, CVE-2026-42043,
-    // CVE-2026-44486, CVE-2026-44487, CVE-2026-44490, CVE-2026-44492, CVE-2026-44495,
-    // CVE-2026-44496, CVE-2026-67316, CVE-2026-67319, CVE-2026-101909, CVE-2026-101902
-    "axios": "0.34.0",
     // CVE-2024-29041, CVE-2024-43796 and, through its send, serve-static and cookie,
     // CVE-2024-43799, CVE-2024-43800, CVE-2024-47764
     "express": "4.22.2",
@@ -113,6 +106,7 @@ test -x node_modules/esbuild/bin/esbuild
 test "$(node -p 'require("typescript/package.json").version')" = 5.9.3
 test "$(node -p 'require("mongodb/package.json").version')" = 7.9.0
 test "$(node -p 'require("@types/node/package.json").version')" = 18.19.130
+test "$(node -p 'require("axios/package.json").version')" = 0.36.0
 
 # @octokit/rest 21 and @octokit/auth-app 7 are ESM-only, and so are their own @octokit/* and helper dependencies. Jest
 # 27 loads CommonJS by default, so the director's test suite runs these files through babel-jest with preset-env. The
@@ -162,7 +156,7 @@ for bad in bn.js@4.12.0 debug@4.2.0; do
   test -z "$(find . -path "*/node_modules/${n}/package.json" -exec node -p "require(process.argv[1]).version" {} \; | grep -x "${v}")"
 done
 
-for pin in axios@0.34.0 express@4.22.2 body-parser@1.20.9 path-to-regexp@0.1.13 qs@6.16.1 form-data@4.0.6 node-forge@1.4.4 lodash@4.18.1 fast-xml-parser@5.12.1 uuid@11.1.1 async@3.2.6 cipher-base@1.0.7 sha.js@2.4.12 pbkdf2@3.1.7 proxy-addr@2.0.8 elliptic@6.6.1 browserify-sign@4.2.6 follow-redirects@1.16.2 universal-github-app-jwt@2.2.2 jws@4.0.1 @octokit/rest@21.1.1 @octokit/auth-app@7.2.1 @octokit/request@9.2.4 @octokit/endpoint@10.1.4 @octokit/request-error@6.1.8 @octokit/plugin-paginate-rest@11.6.0 @tootallnate/once@2.0.1 decode-uri-component@0.5.1 semver@7.8.6; do
+for pin in axios@0.36.0 express@4.22.2 body-parser@1.20.9 path-to-regexp@0.1.13 qs@6.16.1 form-data@4.0.6 node-forge@1.4.4 lodash@4.18.1 fast-xml-parser@5.12.1 uuid@11.1.1 async@3.2.6 cipher-base@1.0.7 sha.js@2.4.12 pbkdf2@3.1.7 proxy-addr@2.0.8 elliptic@6.6.1 browserify-sign@4.2.6 follow-redirects@1.16.2 universal-github-app-jwt@2.2.2 jws@4.0.1 @octokit/rest@21.1.1 @octokit/auth-app@7.2.1 @octokit/request@9.2.4 @octokit/endpoint@10.1.4 @octokit/request-error@6.1.8 @octokit/plugin-paginate-rest@11.6.0 @tootallnate/once@2.0.1 decode-uri-component@0.5.1 semver@7.8.6; do
   name="${pin%@*}"
   want="${pin##*@}"
   found="$(find . -path "*/node_modules/${name}/package.json" -exec node -p "require(process.argv[1]).version" {} \; | sort -u | tr '\n' ' ')"
