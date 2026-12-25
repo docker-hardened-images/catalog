@@ -10,13 +10,14 @@ check out pull requests, on Debian 13 and Alpine 3.24 for `linux/amd64` and `lin
 65532 and include the minimal `/bin/sh` that git needs; dev variants run as root and add Bash and a package manager.
 With a read-only root filesystem, default batch operation needs writable `/var/tmp` and `/tmp`. Optional flags need more
 mounts writable by UID 65532: `/home/nonroot` for `--cookiefile`, the parent directory of a local `--history-uri` or
-`--status-path`, the directory given to `--cache-dir-base`, and `/tmp` for `--profile-memory-usage`. FIPS variants are
-Alpine 3.24 only: they build tide with the Go Cryptographic Module (CMVP #5247), which handles tide's own cryptography,
-and run git's HTTPS transport on OpenSSL with the OpenSSL FIPS Provider (CMVP #4985). Git's SHA-1 object hashing
-identifies content rather than protecting it, and is outside the FIPS claim. The Go module's security policy lists
-Alpine 3.24 as a vendor-affirmed, not tested, environment. The OpenSSL provider's certificate doesn't list it: its
-tested Linux environments are Ubuntu 22.04.1 and Debian 11.5 on x86_64. For more information, see the
-[Prow repository](https://github.com/kubernetes-sigs/prow) and the
+`--status-path`, the directory given to `--cache-dir-base`, and `/tmp` for `--profile-memory-usage`. FIPS variants on
+Debian 13 and Alpine 3.24 build tide with the Go Cryptographic Module (CMVP #5247), which handles tide's own
+cryptography, and run git's HTTPS transport on OpenSSL with the OpenSSL FIPS Provider (CMVP #4985). On Debian, git's
+libcurl can also answer HTTP Digest (MD5), NTLM and Kerberos authentication outside the provider, as in other Debian
+FIPS images with git. Git's SHA-1 object hashing identifies content rather than protecting it, and is outside the FIPS
+claim. The Go module's security policy lists Alpine 3.24 as a vendor-affirmed, not tested, environment. The OpenSSL
+provider's certificate lists neither Debian 13 nor Alpine 3.24: its tested Linux environments are Ubuntu 22.04.1 and
+Debian 11.5 on x86_64. For more information, see the [Prow repository](https://github.com/kubernetes-sigs/prow) and the
 [tide documentation](https://docs.prow.k8s.io/docs/components/core/tide/).
 
 ## About Docker Hardened Images

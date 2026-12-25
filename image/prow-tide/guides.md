@@ -16,14 +16,16 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 | ---------------------- | ----------- | ---------------------- |
 | `2026`                 | Debian 13   | Runtime                |
 | `2026-dev`             | Debian 13   | Build-time (dev)       |
+| `2026-fips`            | Debian 13   | Runtime, FIPS          |
+| `2026-fips-dev`        | Debian 13   | Build-time (dev), FIPS |
 | `2026-alpine`          | Alpine 3.24 | Runtime                |
 | `2026-alpine-dev`      | Alpine 3.24 | Build-time (dev)       |
 | `2026-alpine-fips`     | Alpine 3.24 | Runtime, FIPS          |
 | `2026-alpine-fips-dev` | Alpine 3.24 | Build-time (dev), FIPS |
 
-There is no Debian FIPS tag. Prow publishes no releases; upstream builds an image from every commit to `main`. Tags are
-the UTC date of the upstream commit, so `2026.12.14`, `2026.12`, and distro-qualified tags such as `2026.12.14-debian13`
-and `2026.12.14-alpine3.24` are also published. A date tag moves to the newest commit of that day.
+Prow publishes no releases; upstream builds an image from every commit to `main`. Tags are the UTC date of the upstream
+commit, so `2026.12.14`, `2026.12`, and distro-qualified tags such as `2026.12.14-debian13` and `2026.12.14-alpine3.24`
+are also published. A date tag moves to the newest commit of that day.
 
 ## Start a prow-tide image
 
@@ -304,24 +306,20 @@ Remove the container and the credential-bearing file with `docker rm -f tide && 
 
 ### Run the FIPS images
 
-The FIPS variants build tide with the Go Cryptographic Module v1.0.0 (FIPS 140-3, CMVP certificate #5247), with Go's
-FIPS 140-3 mode on by default. That module handles tide's own cryptography: TLS to the GitHub REST and GraphQL APIs, to
-the Kubernetes API server, and to GCS or S3, and the signing of GitHub App tokens. In this mode Go's TLS client
-negotiates only FIPS-approved protocol versions, cipher suites, and key exchanges, so a connection fails if the server
-offers none of them.
+The FIPS variants build tide with the Go Cryptographic Module v1.0.0 (FIPS 140-3, CMVP #5247), with Go's FIPS 140-3 mode
+on by default. It handles tide's own cryptography: TLS to the GitHub APIs, the Kubernetes API server and GCS or S3, and
+GitHub App token signing. Go's TLS client then negotiates only FIPS-approved versions, suites and key exchanges.
 
-Tide also runs `git` to fetch pull requests over HTTPS. In the FIPS variants, git's HTTPS transport uses OpenSSL with
-the OpenSSL FIPS Provider 3.1.2 (FIPS 140-3, CMVP certificate #4985), which is active by default. To check the
-providers:
+Git's HTTPS transport uses OpenSSL with the OpenSSL FIPS Provider 3.1.2 (FIPS 140-3, CMVP #4985), active by default:
 
 ```bash
-docker run --rm --entrypoint openssl <your-namespace>/dhi-prow-tide:2026-alpine-fips list -providers
+docker run --rm --entrypoint openssl <your-namespace>/dhi-prow-tide:2026-fips list -providers
 ```
 
-The output lists the `fips` provider with `status: active`. Git's SHA-1 object hashing identifies content rather than
-protecting it, and is outside the FIPS claim. The OpenSSL provider's certificate lists tested Linux environments of
-Ubuntu 22.04.1 and Debian 11.5 on x86_64, not Alpine 3.24; the Go module's security policy lists Alpine 3.24 on
-`linux/amd64` and `linux/arm64` as vendor-affirmed.
+The output lists the `fips` provider with `status: active`. Git's SHA-1 object hashing identifies content and is outside
+the FIPS claim. On Debian, git's libcurl can also answer Digest (MD5), NTLM and Kerberos logins outside the provider;
+use a token. The provider's certificate lists Ubuntu 22.04.1 and Debian 11.5 on x86_64 as tested, not Debian 13 or
+Alpine 3.24; the Go module's policy lists Alpine 3.24 as vendor-affirmed.
 
 FIPS tags aren't served from the public `dhi.io` registry. They need a Select or Enterprise mirror, such as
 `<your-namespace>/dhi-prow-tide:2026-alpine-fips`
@@ -352,9 +350,9 @@ docker run --rm --entrypoint bash dhi.io/prow-tide:2026-dev -c 'id -u; readlink 
 Upstream's Kubernetes manifests work with this image once the volumes for the writable paths are in place. The
 differences from `us-docker.pkg.dev/k8s-infra-prow/images/tide` are:
 
-- **User.** All runtime tags, including the FIPS runtime tag `2026-alpine-fips`, run as UID and GID 65532 with `HOME`
-  `/home/nonroot`. All dev tags, including the FIPS dev tag `2026-alpine-fips-dev`, run as root with `/root`, as
-  upstream does. For the paths UID 65532 must be able to write, see **Writable paths** above.
+- **User.** All runtime tags, including FIPS, run as UID and GID 65532 with `HOME` `/home/nonroot`. All dev tags,
+  including FIPS dev, run as root with `/root`, as upstream does. For the paths UID 65532 must be able to write, see
+  **Writable paths** above.
 - **Shell and package manager.** Upstream's Alpine base has BusyBox and `apk`. All runtime tags, including FIPS runtime,
   keep a `/bin/sh`, which git needs to run `git-upload-pack` when tide clones from its cache: BusyBox on Alpine, `dash`
   on Debian. They have no package manager. All dev tags, including FIPS dev, add Bash and a package manager (`apk` on
