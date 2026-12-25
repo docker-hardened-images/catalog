@@ -1,14 +1,14 @@
 ## Prerequisite
 
-All examples in this guide use the public image. If you've mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+Examples that reference `dhi.io` use non-FIPS images. If you mirror those images, substitute your mirrored reference.
+FIPS images require an entitled mirror; see [FIPS variants](#fips-variants) for setup and commands.
 
 For example:
 
 - Public image: `dhi.io/<repository>:<tag>`
 - Mirrored image: `<your-namespace>/dhi-<repository>:<tag>`
 
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+Before pulling a non-FIPS image from `dhi.io`, run `docker login dhi.io`.
 
 ## What's included in this OpenFGA Hardened image
 
@@ -53,7 +53,7 @@ $ curl http://localhost:8080/healthz
 {"status":"SERVING"}
 ```
 
-Or use the bundled `grpc_health_probe` binary inside the container:
+Or use the bundled `grpc_health_probe` binary inside the container. This command is for a plaintext listener:
 
 ```bash
 $ docker exec <container-name> grpc_health_probe -addr=localhost:8081
@@ -75,8 +75,8 @@ $ docker run --rm dhi.io/openfga:<tag> version
 
 ## Use Postgres as the datastore
 
-For persistent storage, configure OpenFGA to use a Postgres database. This is a two-step process: first run the
-`migrate` subcommand to apply the schema, then run the server.
+This plaintext quickstart (`sslmode=disable`) is for local development only. For a FIPS workload, use the
+[PostgreSQL TLS and SCRAM example](#postgresql-with-verified-tls-and-scram).
 
 **Step 1: Start a Postgres database** (or use an existing one):
 
@@ -128,8 +128,8 @@ The `validate-models` command exits cleanly on valid models and prints errors on
 
 ## Health checks for orchestration
 
-The bundled `grpc_health_probe` binary makes it easy to configure liveness and readiness probes in container
-orchestrators. For example, in a Kubernetes pod spec:
+The bundled `grpc_health_probe` binary supports liveness and readiness probes. This Kubernetes example is for a
+plaintext gRPC listener only. For a TLS listener, use the [TLS probe flags](#probe-a-tls-enabled-grpc-listener).
 
 ```yaml
 livenessProbe:
@@ -222,6 +222,75 @@ $ docker run --rm -it --pid container:openfga \
 For operational visibility without attaching a debugger, OpenFGA exposes a Prometheus metrics server on port `2112` by
 default, which reports request latencies, error rates, and datastore performance.
 
+## FIPS variants
+
+With a Docker Hardened Images subscription that includes FIPS,
+[mirror the OpenFGA repository](https://docs.docker.com/dhi/how-to/mirror/) and authenticate to the mirror before
+pulling. The FIPS tags aren't available from `dhi.io`. Replace `your-namespace` with your Docker Hub namespace, or use
+the full repository reference for your private registry:
+
+- Runtime: `your-namespace/dhi-openfga:1.23.1-debian13-fips`
+- Development: `your-namespace/dhi-openfga:1.23.1-debian13-fips-dev`
+
+The FIPS variants use the Go FIPS 140-3 cryptographic module for OpenFGA and `grpc_health_probe`. They also include the
+OpenSSL FIPS provider required by the image's STIG profile. OpenFGA's API, configuration, datastore options, entrypoint,
+ports, and default runtime UID (65532) are unchanged; no FIPS-specific OpenFGA flag is required.
+
+OpenFGA's HTTP and gRPC TLS listeners, OIDC token verification, preshared-key hashing, TLS datastore connections,
+telemetry exporters, and the TLS mode of `grpc_health_probe` use the Go module. Configure TLS peers with approved
+algorithms. In particular, peers that offer only ChaCha20-Poly1305 are rejected; use an AES-GCM cipher suite and a NIST
+curve such as P-256. OpenFGA's OIDC authentication already accepts only RS256 tokens.
+
+The verified TLS profile covers the HTTP and gRPC listeners, the PostgreSQL datastore client, and the
+`grpc_health_probe` TLS mode. With the shipped crypto settings, TLS 1.2 with ECDHE P-256 and AES-GCM succeeds and peers
+that offer only ChaCha20-Poly1305 are refused.
+
+MySQL and the health probe's `-alts` mode are outside this FIPS profile. MySQL can use legacy password authentication
+outside the TLS handshake, and ALTS uses its own record layer and GCP handshaker. The dev variant retains APT for build
+stages. Its repository signatures are verified by `gpgv` using libgcrypt, not by the OpenSSL FIPS provider; use the
+runtime variant for the FIPS workload.
+
+### PostgreSQL with verified TLS and SCRAM
+
+Use a TLS-enabled PostgreSQL server reachable from the Docker network `openfga-net` (create the network with
+`docker network create openfga-net` if needed). Replace `postgres.example.com` with the database hostname as it appears
+in the server certificate. Configure PostgreSQL to require SCRAM-SHA-256 for the `openfga` role, set a SCRAM password
+for that role, and grant it the permissions needed to apply migrations in the `openfga` database.
+
+Save the database's trusted CA certificate as `postgres-ca.pem` in the current directory and make it readable by UID
+65532 (for example, `chmod 0644 postgres-ca.pem` for a public CA certificate). Set `POSTGRES_PASSWORD_URLENCODED` to the
+role's URI-encoded password. Run the migration first, then start the server with the same DSN and read-only CA mount:
+
+```bash
+OPENFGA_IMAGE=your-namespace/dhi-openfga:1.23.1-debian13-fips
+export OPENFGA_DATASTORE_URI="postgres://openfga:${POSTGRES_PASSWORD_URLENCODED}@postgres.example.com:5432/openfga?sslmode=verify-full&sslrootcert=/tmp/postgres-ca.pem&require_auth=scram-sha-256"
+
+docker run --rm --network openfga-net \
+  --mount "type=bind,source=${PWD}/postgres-ca.pem,target=/tmp/postgres-ca.pem,readonly" \
+  -e OPENFGA_DATASTORE_ENGINE=postgres -e OPENFGA_DATASTORE_URI \
+  "$OPENFGA_IMAGE" migrate &&
+docker run -d --name openfga-fips --network openfga-net \
+  --mount "type=bind,source=${PWD}/postgres-ca.pem,target=/tmp/postgres-ca.pem,readonly" \
+  -e OPENFGA_DATASTORE_ENGINE=postgres -e OPENFGA_DATASTORE_URI \
+  "$OPENFGA_IMAGE" run
+```
+
+`sslmode=verify-full` verifies the certificate chain and hostname. `require_auth=scram-sha-256` rejects other
+authentication methods, including MD5 over TLS. These settings secure the database connection only. Before exposing the
+OpenFGA API, configure API authentication and TLS for its listeners separately.
+
+### Probe a TLS-enabled gRPC listener
+
+After enabling gRPC TLS, mount the CA that signed the gRPC server certificate at `/tmp/grpc-ca.pem`, readable by the
+container user. Set `-tls-server-name` to the DNS name in that certificate, even when dialing `localhost`:
+
+```bash
+docker exec openfga-fips grpc_health_probe -addr=localhost:8081 \
+  -tls -tls-ca-cert=/tmp/grpc-ca.pem -tls-server-name=openfga.example.com
+```
+
+For Kubernetes exec probes, add the same three TLS flags to both probe commands and mount the CA in the pod.
+
 ## Image variants
 
 Docker Hardened Images come in different variants depending on their intended use. Image variants are identified by
@@ -240,6 +309,10 @@ their tag.
   - Run as the root user
   - Include a shell and package manager
   - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
 
 To view the image variants and get more information about them, select the Tags tab for this repository, and then select
 a tag.
