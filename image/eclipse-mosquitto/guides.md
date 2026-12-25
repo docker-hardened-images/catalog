@@ -1,14 +1,21 @@
 ## Prerequisites
 
-All examples in this guide use the public image. If you've mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+The standard-image examples in this guide use the public image. If you've mirrored the repository for your own use (for
+example, to your Docker Hub namespace), update your commands to reference the mirrored image instead.
 
 For example:
 
 - Public image: `dhi.io/<repository>:<tag>`
 - Mirrored image: `<your-namespace>/dhi-<repository>:<tag>`
 
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+For the standard-image examples, use `docker login dhi.io` to authenticate before pulling the public image.
+
+The FIPS tags require a DHI Select or DHI Enterprise subscription and an entitled
+[mirrored repository](https://docs.docker.com/dhi/how-to/mirror/). For a Docker Hub mirror, use `docker login docker.io`
+with credentials that can pull from your namespace. Replace `<your-namespace>` in these references:
+
+- FIPS runtime: `<your-namespace>/dhi-eclipse-mosquitto:2-fips`
+- FIPS development: `<your-namespace>/dhi-eclipse-mosquitto:2-fips-dev`
 
 ## What's included in this eclipse-mosquitto image
 
@@ -82,29 +89,80 @@ docker run --rm --entrypoint /usr/bin/mosquitto_pub \
 
 ### Persistent broker with authentication and TLS
 
-1. Create a configuration directory with mosquitto.conf that enables persistence, listeners, and TLS settings. 2.
-   Generate TLS certificates and place them under the config directory (e.g., certs/). 3. Create a password file with
-   mosquitto_passwd and mount it into the config directory. 4. Start using Docker Compose example above, mapping ports
-   for MQTT and WebSockets as needed.
+This standalone FIPS example uses Docker Compose and OpenSSL on a Linux host. Start in an empty directory, and replace
+`<your-namespace>` with the Docker Hub namespace of your entitled mirror.
 
-Example mosquitto.conf snippets (place into ./config/mosquitto.conf):
+```bash
+export MOSQUITTO_FIPS_IMAGE='<your-namespace>/dhi-eclipse-mosquitto:2-fips'
+MQTT_PASSWORD='replace-this-demo-password'
+mkdir -p fips-config/certs
+openssl req -x509 -newkey rsa:2048 -sha256 -noenc -days 7 \
+  -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost' \
+  -keyout fips-config/certs/server.key -out fips-config/certs/server.crt
 
+docker run --rm --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD/fips-config,dst=/mosquitto/config" \
+  --entrypoint /usr/bin/mosquitto_passwd "$MOSQUITTO_FIPS_IMAGE" \
+  -c -b /mosquitto/config/passwordfile testuser "$MQTT_PASSWORD"
+chmod 0600 fips-config/passwordfile fips-config/certs/server.key
+sudo chown 65532:65532 fips-config/passwordfile fips-config/certs/server.key
 ```
-# listener for plaintext MQTT
-listener 1883
+
+The password-file command needs a writable bind mount. Use `-c` only to create a new file: it overwrites an existing
+file. To add or update users, return the file to your host user's ownership, run the same command with `-b` but without
+`-c`, and restore ownership to `65532:65532` before restarting the broker. This ownership lets the nonroot broker read
+the password file and private key without making them world-readable. For deployments, replace the self-signed test
+certificate with one for your broker's hostname issued by a trusted CA.
+
+Save this as `fips-config/mosquitto.conf`:
+
+```conf
+listener 8883
 allow_anonymous false
 password_file /mosquitto/config/passwordfile
-
-# TLS listener
-listener 8883
-cafile /mosquitto/config/certs/ca.crt
 certfile /mosquitto/config/certs/server.crt
 keyfile /mosquitto/config/certs/server.key
-
-# Websockets listener
-listener 9001
-protocol websockets
+persistence true
+persistence_location /mosquitto/data/
 ```
+
+Save this as `compose.fips.yaml`. It publishes the TLS listener and mounts the prepared configuration read-only:
+
+```yaml
+services:
+  mosquitto:
+    image: ${MOSQUITTO_FIPS_IMAGE}
+    ports:
+      - "8883:8883"
+    volumes:
+      - ./fips-config:/mosquitto/config:ro
+      - mosquitto-data:/mosquitto/data
+volumes:
+  mosquitto-data:
+```
+
+Start the broker, then use the image's MQTT client with Linux host networking to connect through the published port. A
+successful QoS 1 publish confirms that the broker accepted the credentials and acknowledged the message over TLS.
+
+```bash
+docker compose -f compose.fips.yaml up -d
+docker run --rm --network host \
+  --mount "type=bind,src=$PWD/fips-config/certs/server.crt,dst=/server.crt,readonly" \
+  --entrypoint /usr/bin/mosquitto_pub "$MOSQUITTO_FIPS_IMAGE" \
+  -h localhost -p 8883 --cafile /server.crt \
+  -u testuser -P "$MQTT_PASSWORD" -q 1 -t test/tls -m "hello over TLS"
+```
+
+Stop the example broker with `docker compose -f compose.fips.yaml down`.
+
+For FIPS variants, configure TLS listeners and bridges with FIPS-approved cipher suites. In particular, do not select
+ChaCha20-Poly1305 in `ciphers` or `ciphers_tls1.3`; the OpenSSL FIPS provider rejects those handshakes. The FIPS tags
+also reject other cryptographic operations that the provider does not approve.
+
+FIPS variants do not include Mosquitto's `protocol http_api` listener because its TLS implementation uses libmicrohttpd
+with GnuTLS and Nettle, outside the OpenSSL FIPS provider boundary. Mosquitto exits with
+`Error: HTTP API support not available.` if a FIPS configuration requests that protocol. Ordinary tags retain HTTP API
+support, and MQTT, MQTT over TLS, and WebSockets remain available in both ordinary and FIPS tags.
 
 ## Differences from upstream
 
@@ -144,13 +202,15 @@ Use mosquitto_passwd to create a password file. The DHI image runs the mosquitto
 you must override the entrypoint to run utilities like mosquitto_passwd:
 
 ```bash
-# create a password file with a user 'testuser'
-docker run --rm -v $(pwd)/config:/mosquitto/config \
+mkdir -p config
+docker run --rm --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD/config,dst=/mosquitto/config" \
   --entrypoint /usr/bin/mosquitto_passwd \
-  dhi.io/eclipse-mosquitto:<tag> -b /mosquitto/config/passwordfile testuser 's3cret'
+  dhi.io/eclipse-mosquitto:<tag> -c -b /mosquitto/config/passwordfile testuser 's3cret'
 ```
 
-After creating the passwordfile, restart the broker so it picks up the new file.
+Use `-b` without `-c` for subsequent updates. Make sure the broker's runtime user can read the file, then restart the
+broker so it picks up the change.
 
 ### Running mosquitto utilities
 
@@ -159,10 +219,6 @@ which uses a shell script entrypoint. To run mosquitto utilities (mosquitto_pass
 you must override the entrypoint:
 
 ```bash
-# Run mosquitto_passwd
-docker run --rm --entrypoint /usr/bin/mosquitto_passwd \
-  dhi.io/eclipse-mosquitto:<tag> -b /path/to/passwordfile username password
-
 # Run mosquitto_pub
 docker run --rm --entrypoint /usr/bin/mosquitto_pub \
   dhi.io/eclipse-mosquitto:<tag> -h broker-host -t topic -m "message"
@@ -245,6 +301,10 @@ their tag.
   - Run as the root user
   - Include a shell and package manager
   - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in runtime and build-time variants, use the
+  OpenSSL FIPS provider for Mosquitto MQTT TLS operations, omit the HTTP API protocol described above, and require an
+  active Docker Hardened Images subscription.
 
 To view the image variants and get more information about them, select the Tags tab for this repository, and then select
 a tag.

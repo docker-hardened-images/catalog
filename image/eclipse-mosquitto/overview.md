@@ -1,4 +1,4 @@
-## About mosquitto
+## About Eclipse Mosquitto
 
 Eclipse Mosquitto is an open-source MQTT message broker that implements MQTT 3.1, 3.1.1 and 5.0. This Docker Hardened
 Image packages the Mosquitto broker and client utilities (mosquitto_pub, mosquitto_sub, mosquitto_passwd, etc.) with a
