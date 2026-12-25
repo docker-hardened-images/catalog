@@ -1,7 +1,7 @@
 ## How to use this image
 
-All examples in this guide use the public image. If you've mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+The standalone example uses the standard image. If you've mirrored the repository for your own use (for example, to your
+Docker Hub namespace), update the command to reference the mirrored image.
 
 For example:
 
@@ -37,37 +37,146 @@ This image bundles the following tools on `PATH` at `/usr/bin`:
 - `vectorAdd` - the CUDA validation sample the validator runs on a GPU node
 - `kubectl` - Kubernetes CLI the operator uses to apply operand manifests
 
+## FIPS workload scope
+
+The FIPS variants use the Go Cryptographic Module for `gpu-operator`, `nvidia-validator`, `manage-crds`,
+`cleanup-gpuclusters`, `kubectl`, and `kubectl-convert`. They also configure the OpenSSL FIPS Provider for tools that
+use OpenSSL.
+
+Use a Kubernetes API endpoint that offers an approved TLS configuration. For example, the operator's default FIPS
+configuration accepts TLS 1.2 with AES-GCM but cannot connect to an endpoint that offers only ChaCha20-Poly1305.
+
+The `vectorAdd` CUDA sample does not perform cryptographic operations. This integration does not certify the GPU
+Operator application or cover the separate NVIDIA operand images it deploys.
+
+### Deploy the FIPS runtime with Helm
+
+FIPS images require a Docker Hardened Images entitlement and must be mirrored to a registry your cluster can pull from.
+Mirror `26.7.3-debian13-fips` for deployment. Use `26.7.3-debian13-fips-dev` only for build or development work. Create
+an image pull secret named `dhi-mirror` with credentials for the mirror in the `gpu-operator` namespace before
+installing.
+
+Save the following as `values.yaml`, replacing the registry, namespace, and image name with the location of your mirror:
+
+```yaml
+operator:
+  repository: registry.example.com/my-namespace
+  image: dhi-nvidia-gpu-operator
+  version: 26.7.3-debian13-fips
+  imagePullSecrets:
+    - dhi-mirror
+validator:
+  repository: registry.example.com/my-namespace
+  image: dhi-nvidia-gpu-operator
+  version: 26.7.3-debian13-fips
+  imagePullSecrets:
+    - dhi-mirror
+```
+
+Install or upgrade with the version-matched upstream chart:
+
+```console
+helm upgrade --install gpu-operator gpu-operator \
+  --repo https://helm.ngc.nvidia.com/nvidia --version v26.7.3 \
+  --namespace gpu-operator -f values.yaml
+```
+
+The `operator` settings also cover the chart's lifecycle hooks; the `validator` settings configure the validator
+DaemonSet and validation workloads. Leave separate operands such as the driver, container toolkit, device plugin, and
+DCGM on their existing NVIDIA images.
+
+## Migrate and troubleshoot GPU Operator deployments
+
+Replace `nvcr.io/nvidia/gpu-operator` with `dhi.io/nvidia-gpu-operator` or your mirror in your Helm values or Kubernetes
+manifests. When using Helm, set `repository`, `image`, `version`, and, for a private mirror, `imagePullSecrets` under
+both `operator` and `validator`.
+
+### Controller UID and mounts
+
+The upstream runtime defaults to `1000:1000`; the DHI runtime defaults to UID `65532`. The stock Helm chart leaves the
+controller UID to the image. Review any `runAsUser: 1000` override and adjust mounts accessible only to UID `1000` so
+the controller can access them. For example, UID `1000` cannot write to `/home/nonroot` in the DHI runtime.
+
+### Validator shell and troubleshooting
+
+The runtime includes a minimal `sh` (dash) because the validator runs commands via `sh -c`. It includes `sleep`, `rm`,
+`stat`, and `chroot` for the validator, and `grep` for the `toolkit-validation` init containers that check NVIDIA driver
+readiness. The runtime has no Bash or package manager. Use the `dev` variant for build stages or
+[Docker Debug](https://docs.docker.com/reference/cli/docker/debug/) for interactive debugging.
+
 ## Image variants
 
-Docker Hardened Images come in different variants depending on their intended use.
+Docker Hardened Images come in different variants depending on their intended use. Image variants are identified by
+their tag.
 
 - Runtime variants are designed to run your application in production. These images are intended to be used either
-  directly or as the `FROM` image in the final stage of a multi-stage build. These images typically:
+  directly or as the FROM image in the final stage of a multi-stage build. These images typically:
 
-  - Run as the nonroot user
-  - Do not include a package manager (this image's runtime keeps a minimal `sh` for the validation workloads)
+  - Run as a nonroot user
+  - Do not include a shell or a package manager
   - Contain only the minimal set of libraries needed to run the app
 
-- Build-time variants typically include `dev` in the variant name and are intended for use in the first stage of a
+- Build-time variants typically include `dev` in the tag name and are intended for use in the first stage of a
   multi-stage Dockerfile. These images typically:
 
   - Run as the root user
   - Include a shell and package manager
   - Are used to build or compile applications
 
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
+
+To view the image variants and get more information about them, select the Tags tab for this repository, and then select
+a tag.
+
 ## Migrate to a Docker Hardened Image
 
-To migrate to a Docker Hardened Image, update the image reference in your Helm values or Kubernetes manifests to the
-hardened `nvidia-gpu-operator` image. The GPU Operator Helm chart exposes the operator image via `operator.repository`,
-`operator.image`, and `operator.version`; point those at the mirrored hardened repository and tag.
+To migrate your application to a Docker Hardened Image, you must update your Dockerfile. At minimum, you must update the
+base image in your existing Dockerfile to a Docker Hardened Image. This and a few other common changes are listed in the
+following table of migration notes.
 
-| Item            | Migration note                                                                                                                                                                                |
-| :-------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Image reference | Replace `nvcr.io/nvidia/gpu-operator` with the hardened `dhi.io/nvidia-gpu-operator` (or your mirror) in the chart's `operator` and `validator` image fields.                                 |
-| Non-root user   | The runtime image runs as the nonroot user (uid 65532), matching the upstream image. Ensure any mounted paths are accessible to that user.                                                    |
-| Shell           | The runtime image ships a minimal `sh` (dash) because the validation workloads run via `sh -c`, but no bash and no package manager. Use the `dev` variant for build stages or Docker Debug.   |
-| Entry point     | The entry point is `/usr/bin/gpu-operator`. The bundled tools (`nvidia-validator`, `kubectl`, `vectorAdd`) are on `PATH` at `/usr/bin` and can be invoked by name.                            |
-| Operand images  | This image hardens the operator (and validator) only. The driver, container toolkit, device plugin, DCGM, and other operand images referenced by the chart remain the upstream NVIDIA images. |
+| Item               | Migration note                                                                                                                                                                                                                                                                                                               |
+| :----------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Base image         | Replace your base images in your Dockerfile with a Docker Hardened Image.                                                                                                                                                                                                                                                    |
+| Package management | Non-dev images, intended for runtime, don't contain package managers. Use package managers only in images with a `dev` tag.                                                                                                                                                                                                  |
+| Non-root user      | By default, non-dev images, intended for runtime, run as the nonroot user. Ensure that necessary files and directories are accessible to the nonroot user.                                                                                                                                                                   |
+| Multi-stage build  | Utilize images with a `dev` tag for build stages and non-dev images for runtime. For binary executables, use a `static` image for runtime.                                                                                                                                                                                   |
+| TLS certificates   | Docker Hardened Images contain standard TLS certificates by default. There is no need to install TLS certificates.                                                                                                                                                                                                           |
+| Ports              | Non-dev hardened images run as a nonroot user by default. As a result, applications in these images can't bind to privileged ports (below 1024) when running in Kubernetes or in Docker Engine versions older than 20.10. To avoid issues, configure your application to listen on port 1025 or higher inside the container. |
+| Entry point        | Docker Hardened Images may have different entry points than images such as Docker Official Images. Inspect entry points for Docker Hardened Images and update your Dockerfile if necessary.                                                                                                                                  |
+| No shell           | By default, non-dev images, intended for runtime, don't contain a shell. Use dev images in build stages to run shell commands and then copy artifacts to the runtime stage.                                                                                                                                                  |
+
+The following steps outline the general migration process.
+
+1. Find hardened images for your app.
+
+   A hardened image may have several variants. Inspect the image tags and find the image variant that meets your needs.
+
+1. Update the base image in your Dockerfile.
+
+   Update the base image in your application's Dockerfile to the hardened image you found in the previous step. For
+   framework images, this is typically going to be an image tagged as `dev` because it has the tools needed to install
+   packages and dependencies.
+
+1. For multi-stage Dockerfiles, update the runtime image in your Dockerfile.
+
+   To ensure that your final image is as minimal as possible, you should use a multi-stage build. All stages in your
+   Dockerfile should use a hardened image. While intermediary stages will typically use images tagged as `dev`, your
+   final runtime stage should use a non-dev image variant.
+
+1. Install additional packages
+
+   Docker Hardened Images contain minimal packages in order to reduce the potential attack surface. You may need to
+   install additional packages in your Dockerfile. Inspect the image variants to identify which packages are already
+   installed.
+
+   Only images tagged as `dev` typically have package managers. You should use a multi-stage Dockerfile to install the
+   packages. Install the packages in the build stage that uses a `dev` image. Then, if needed, copy any necessary
+   artifacts to the runtime stage that uses a non-dev image.
+
+   For Alpine-based images, you can use `apk` to install packages. For Debian-based images, you can use `apt-get` to
+   install packages.
 
 ## Troubleshooting migration
 
@@ -75,24 +184,33 @@ The following are common issues that you may encounter during migration.
 
 ### General debugging
 
-The hardened runtime image ships only a minimal `sh` (required by the validation workloads) and no debugging tools. The
-recommended method for debugging applications built with Docker Hardened Images is to use
+The hardened images intended for runtime don't contain a shell nor any tools for debugging. The recommended method for
+debugging applications built with Docker Hardened Images is to use
 [Docker Debug](https://docs.docker.com/reference/cli/docker/debug/) to attach to these containers. Docker Debug provides
 a shell, common debugging tools, and lets you install other tools in an ephemeral, writable layer that only exists
 during the debugging session.
 
 ### Permissions
 
-By default, image variants intended for runtime run as the nonroot user. Ensure that necessary files and directories are
-accessible to the nonroot user.
+By default image variants intended for runtime, run as the nonroot user. Ensure that necessary files and directories are
+accessible to the nonroot user. You may need to copy files to different directories or change permissions so your
+application running as the nonroot user can access them.
 
-### Minimal shell
+### Privileged ports
 
-The runtime variant keeps a minimal `sh` (dash) for the validation workloads but no other shell tooling or package
-manager. Use `dev` images in build stages to run shell commands and then copy any necessary artifacts into the runtime
-stage. In addition, use Docker Debug for interactive debugging.
+Non-dev hardened images run as a nonroot user by default. As a result, applications in these images can't bind to
+privileged ports (below 1024) when running in Kubernetes or in Docker Engine versions older than 20.10. To avoid issues,
+configure your application to listen on port 1025 or higher inside the container, even if you map it to a lower port on
+the host. For example, `docker run -p 80:8080 my-image` will work because the port inside the container is 8080, and
+`docker run -p 80:81 my-image` won't work because the port inside the container is 81.
+
+### No shell
+
+By default, image variants intended for runtime don't contain a shell. Use `dev` images in build stages to run shell
+commands and then copy any necessary artifacts into the runtime stage. In addition, use Docker Debug to debug containers
+with no shell.
 
 ### Entry point
 
 Docker Hardened Images may have different entry points than images such as Docker Official Images. Use `docker inspect`
-to inspect entry points for Docker Hardened Images and update your manifests if necessary.
+to inspect entry points for Docker Hardened Images and update your Dockerfile if necessary.
