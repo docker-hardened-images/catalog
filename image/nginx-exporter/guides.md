@@ -1,22 +1,18 @@
 ## How to use this image
 
-All examples in this guide use the public image. If you’ve mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+The standard examples use the public, non-FIPS image `dhi.io/nginx-exporter:1-debian13`. Run `docker login dhi.io`
+before pulling it. If you use a mirror, use your mirrored image reference instead.
 
-For example:
-
-- Public image: `dhi.io/<repository>:<tag>`
-- Mirrored image: `<your-namespace>/dhi-<repository>:<tag>`
-
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+FIPS tags require an entitled mirror. See [Run the FIPS variants](#run-the-fips-variants) for the Debian tags and
+Docker, Compose, and Kubernetes examples.
 
 ### Basic Nginx monitoring with stub_status
 
-The following command starts the NGINX Prometheus Exporter to monitor an Nginx server with stub_status enabled. Replace
-`<tag>` with the image variant you want to run.
+The following command starts the NGINX Prometheus Exporter to monitor an Nginx server with stub_status enabled. If the
+scrape hostname is another container's name, add `--network` with the user-defined network that both containers share.
 
 ```
-$ docker run --rm -p 9113:9113 dhi.io/nginx-exporter:<tag> --nginx.scrape-uri=http://nginx-server:80/nginx_status
+$ docker run --rm -p 9113:9113 dhi.io/nginx-exporter:1-debian13 --nginx.scrape-uri=http://nginx-server:80/nginx_status
 ```
 
 ### Monitor Nginx Plus with API
@@ -24,7 +20,7 @@ $ docker run --rm -p 9113:9113 dhi.io/nginx-exporter:<tag> --nginx.scrape-uri=ht
 For Nginx Plus monitoring using the API endpoint:
 
 ```
-$ docker run --rm -p 9113:9113 dhi.io/nginx-exporter:<tag> --nginx.scrape-uri=http://nginx-plus:8080/api --nginx.plus
+$ docker run --rm -p 9113:9113 dhi.io/nginx-exporter:1-debian13 --nginx.scrape-uri=http://nginx-plus:8080/api --nginx.plus
 ```
 
 ### Configuration options
@@ -34,41 +30,35 @@ $ docker run --rm -p 9113:9113 dhi.io/nginx-exporter:<tag> --nginx.scrape-uri=ht
 Set scrape URI:
 
 ```
-$ docker run --rm dhi.io/nginx-exporter:<tag> --nginx.scrape-uri=http://nginx:80/nginx_status
+$ docker run --rm dhi.io/nginx-exporter:1-debian13 --nginx.scrape-uri=http://nginx:80/nginx_status
 ```
 
 Enable Nginx Plus mode:
 
 ```
-$ docker run --rm dhi.io/nginx-exporter:<tag> --nginx.plus --nginx.scrape-uri=http://nginx-plus:8080/api
+$ docker run --rm dhi.io/nginx-exporter:1-debian13 --nginx.plus --nginx.scrape-uri=http://nginx-plus:8080/api
 ```
 
 Configure listen address and port:
 
 ```
-$ docker run --rm -p 8080:8080 dhi.io/nginx-exporter:<tag> --web.listen-address=:8080
+$ docker run --rm -p 8080:8080 dhi.io/nginx-exporter:1-debian13 --web.listen-address=:8080
 ```
 
 #### SSL/TLS configuration
 
-Monitor Nginx Plus with SSL:
+Monitor NGINX Plus over HTTPS with server certificate verification enabled. Mount the CA certificate that issued the
+server certificate and use a scrape hostname that matches that certificate. Include the two client certificate flags
+only if NGINX Plus requires mutual TLS. The mounted files must be readable by the exporter user (UID `65532`).
 
-```
-$ docker run --rm -v $(pwd)/certs:/certs dhi.io/nginx-exporter:<tag> \
+```bash
+docker run --rm -p 9113:9113 -v "$PWD/certs:/certs:ro" dhi.io/nginx-exporter:1-debian13 \
   --nginx.scrape-uri=https://nginx-plus:8443/api \
   --nginx.plus \
+  --nginx.ssl-verify \
   --nginx.ssl-ca-cert=/certs/ca.crt \
   --nginx.ssl-client-cert=/certs/client.crt \
   --nginx.ssl-client-key=/certs/client.key
-```
-
-Skip SSL verification (not recommended for production):
-
-```
-$ docker run --rm dhi.io/nginx-exporter:<tag> \
-  --nginx.scrape-uri=https://nginx-plus:8443/api \
-  --nginx.plus \
-  --nginx.ssl-skip-verify
 ```
 
 #### Advanced configuration
@@ -76,30 +66,20 @@ $ docker run --rm dhi.io/nginx-exporter:<tag> \
 Set custom scrape timeout:
 
 ```
-$ docker run --rm dhi.io/nginx-exporter:<tag> --nginx.timeout=10s
-```
-
-Configure retry attempts:
-
-```
-$ docker run --rm dhi.io/nginx-exporter:<tag> --nginx.retries=3
-```
-
-Set custom user agent:
-
-```
-$ docker run --rm dhi.io/nginx-exporter:<tag> --nginx.user-agent="Custom-Monitor/1.0"
+$ docker run --rm dhi.io/nginx-exporter:1-debian13 --nginx.timeout=10s
 ```
 
 Enable debug logging:
 
 ```
-$ docker run --rm dhi.io/nginx-exporter:<tag> --log.level=debug
+$ docker run --rm dhi.io/nginx-exporter:1-debian13 --log.level=debug
 ```
 
 ### Docker Compose setup
 
 #### Basic Nginx + Exporter
+
+Save the following as `compose.yaml`:
 
 ```yaml
 services:
@@ -111,10 +91,10 @@ services:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
 
   nginx-exporter:
-    image: dhi.io/nginx-exporter:<tag>
+    image: ${NGINX_EXPORTER_IMAGE:-dhi.io/nginx-exporter:1-debian13}
     ports:
       - "9113:9113"
-    command: ["-nginx.scrape-uri=http://nginx:80/nginx_status"]
+    command: ["--nginx.scrape-uri=http://nginx:80/nginx_status"]
     depends_on:
       - nginx
 
@@ -128,7 +108,7 @@ services:
       - nginx-exporter
 ```
 
-Required Nginx configuration (`nginx.conf`):
+Save the Nginx configuration as `nginx.conf` in the same directory:
 
 ```nginx
 events {
@@ -148,6 +128,25 @@ http {
 }
 ```
 
+Save the following as `prometheus.yml` alongside `compose.yaml` and `nginx.conf`:
+
+```yaml
+scrape_configs:
+  - job_name: nginx-exporter
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["nginx-exporter:9113"]
+```
+
+From that directory, start the stack:
+
+```bash
+docker compose up -d
+```
+
+After the first scrape, open [Prometheus](http://localhost:9090) and query `nginx_up`. A value of `1` means the exporter
+successfully scraped Nginx.
+
 #### Nginx Plus setup
 
 ```yaml
@@ -161,12 +160,12 @@ services:
       - ./nginx-plus.conf:/etc/nginx/nginx.conf:ro
 
   nginx-exporter:
-    image: dhi.io/nginx-exporter:<tag>
+    image: dhi.io/nginx-exporter:1-debian13
     ports:
       - "9113:9113"
     command:
-      - "-nginx.scrape-uri=http://nginx-plus:8080/api"
-      - "-nginx.plus"
+      - "--nginx.scrape-uri=http://nginx-plus:8080/api"
+      - "--nginx.plus"
     depends_on:
       - nginx-plus
 ```
@@ -194,9 +193,9 @@ spec:
     spec:
       containers:
       - name: nginx-exporter
-        image: dhi.io/nginx-exporter:<tag>
+        image: dhi.io/nginx-exporter:1-debian13
         args:
-          - "-nginx.scrape-uri=http://nginx-service:80/nginx_status"
+          - "--nginx.scrape-uri=http://nginx-service:80/nginx_status"
         ports:
         - containerPort: 9113
           name: metrics
@@ -272,7 +271,7 @@ spec:
     spec:
       containers:
       - name: nginx-exporter
-        image: dhi.io/nginx-exporter:<tag>
+        image: dhi.io/nginx-exporter:1-debian13
         args:
           - "--nginx.scrape-uri=http://127.0.0.1:10254/nginx_status"
         ports:
@@ -288,19 +287,13 @@ spec:
       - operator: Exists
 ```
 
-### Prometheus configuration
+#### Prometheus configuration for Kubernetes service discovery
 
-Add the following job to your `prometheus.yml`:
+For Prometheus running in Kubernetes, add this job under `scrape_configs` in its configuration. The Compose
+`prometheus.yml` above uses a static target and does not need this job.
 
 ```yaml
 scrape_configs:
-  - job_name: 'nginx-exporter'
-    static_configs:
-      - targets: ['nginx-exporter:9113']
-    scrape_interval: 30s
-    metrics_path: /metrics
-
-  # For Kubernetes service discovery
   - job_name: 'nginx-exporter-k8s'
     kubernetes_sd_configs:
       - role: endpoints
@@ -416,6 +409,71 @@ resources:
     memory: 64Mi
 ```
 
+### Run the FIPS variants
+
+FIPS tags are not available from the public `dhi.io` repository. With a Docker Hardened Images subscription that
+includes FIPS, [mirror `nginx-exporter`](https://docs.docker.com/dhi/how-to/mirror/) into your Docker Hub namespace.
+Replace `your-namespace` below with the namespace that owns the mirror. If you chose a different destination repository
+name, replace `dhi-nginx-exporter` as well.
+
+- Runtime: `your-namespace/dhi-nginx-exporter:1.5.5-debian13-fips`
+- Development: `your-namespace/dhi-nginx-exporter:1.5.5-debian13-fips-dev`
+
+The NGINX Exporter binary links the validated Go cryptographic module for outbound HTTPS scrapes and for HTTPS on its
+metrics listener when `--web.config.file` enables TLS. The image also loads the OpenSSL FIPS provider. The default TLS
+configuration rejects TLS 1.2 peers that offer only ChaCha20. `GODEBUG=fips140=only` is an optional stricter Go mode; it
+does not change the Basic authentication limitation below.
+
+> [!WARNING]
+>
+> Exporter-toolkit's `basic_auth_users` remains available, but verifies passwords with bcrypt outside the validated Go
+> module. For FIPS deployments, leave `basic_auth_users` unset and use TLS client authentication or an authenticating
+> proxy that meets your FIPS requirements.
+
+The FIPS dev variant keeps APT repository signature verification enabled. APT uses Debian's package-signature verifier,
+which is development tooling outside the validated workload cryptography boundary.
+
+Sign in to Docker Hub with `docker login` using credentials that can pull from the mirror. To run the runtime image
+directly, replace `nginx-network` with the Docker network where `nginx-server` serves its stub_status endpoint:
+
+```bash
+docker run --rm --network nginx-network -p 9113:9113 \
+  your-namespace/dhi-nginx-exporter:1.5.5-debian13-fips \
+  --nginx.scrape-uri=http://nginx-server:80/nginx_status
+```
+
+For the [basic Compose setup](#basic-nginx--exporter), use the same `compose.yaml`, `nginx.conf`, and `prometheus.yml`,
+and select the mirrored image:
+
+```bash
+NGINX_EXPORTER_IMAGE=your-namespace/dhi-nginx-exporter:1.5.5-debian13-fips docker compose up -d
+```
+
+For the [basic Kubernetes deployment](#basic-deployment), create a Docker Hub image pull secret in the same namespace as
+the Deployment. Replace `monitoring` with that namespace and set `DOCKER_HUB_USERNAME` and `DOCKER_HUB_TOKEN` to
+credentials with pull access to the mirror:
+
+```bash
+kubectl -n monitoring create secret docker-registry nginx-exporter-mirror \
+  --docker-server=https://index.docker.io/v1/ \
+  --docker-username="$DOCKER_HUB_USERNAME" \
+  --docker-password="$DOCKER_HUB_TOKEN"
+```
+
+Use the mirrored image and reference the secret under `spec.template.spec` in the Deployment:
+
+```yaml
+    spec:
+      imagePullSecrets:
+        - name: nginx-exporter-mirror
+      containers:
+      - name: nginx-exporter
+        image: your-namespace/dhi-nginx-exporter:1.5.5-debian13-fips
+        args:
+          - "--nginx.scrape-uri=http://nginx-service:80/nginx_status"
+        # Keep the ports, probes, and resources from the basic deployment.
+```
+
 ## Image variants
 
 Docker Hardened Images come in different variants depending on their intended use.
@@ -433,6 +491,10 @@ Docker Hardened Images come in different variants depending on their intended us
   - Run as the root user
   - Include a shell and package manager
   - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
 
 ## Migrate to a Docker Hardened Image
 
@@ -543,14 +605,12 @@ curl http://nginx-server:80/nginx_status
 
 #### SSL certificate issues
 
-For NGINX Plus with SSL:
+For NGINX Plus over HTTPS, check that UID `65532` can read the mounted CA certificate and, if used, the client
+certificate and key. To test a mutual TLS connection from a host that can reach NGINX Plus:
 
 ```bash
-# Verify certificates are readable
-docker run --rm -v $(pwd)/certs:/certs dhi.io/nginx-exporter:<tag> ls -la /certs
-
-# Test SSL connection manually
-openssl s_client -connect nginx-plus:8443 -cert client.crt -key client.key -CAfile ca.crt
+openssl s_client -connect nginx-plus:8443 -verify_hostname nginx-plus -verify_return_error \
+  -cert certs/client.crt -key certs/client.key -CAfile certs/ca.crt
 ```
 
 #### Metrics not appearing
@@ -558,6 +618,6 @@ openssl s_client -connect nginx-plus:8443 -cert client.crt -key client.key -CAfi
 Common issues and solutions:
 
 1. **Wrong scrape URI**: Ensure the URI matches your NGINX configuration
-1. **NGINX Plus flag**: Use `-nginx.plus` flag when monitoring NGINX Plus
+1. **NGINX Plus flag**: Use `--nginx.plus` when monitoring NGINX Plus
 1. **Network connectivity**: Verify network access between exporter and NGINX
 1. **Permissions**: Check that the status/API endpoint allows connections from the exporter
