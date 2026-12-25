@@ -1,16 +1,17 @@
 ## How to use this image
 
-All examples in this guide use the public image. If you've mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+The standalone examples below use the public image. If you've mirrored the repository for your own use (for example, to
+your Docker Hub namespace), update those commands to reference the mirrored image instead of the public one. FIPS tags
+must be pulled from an entitled mirror, as shown in the Helm example.
 
 For example:
 
 - Public image: `dhi.io/<repository>:<tag>`
 - Mirrored image: `<your-namespace>/dhi-<repository>:<tag>`
 
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+To pull the public image, first authenticate with `docker login dhi.io`.
 
-Replace `<version>` in all commands with the desired image version (for example, `4.4.0`).
+Replace `<version>` in the standalone commands with the desired image version (for example, `4.5.0`).
 
 This image provides the JupyterLab single-user notebook server used by
 [Zero to JupyterHub on Kubernetes](https://z2jh.jupyter.org/) (Z2JH). When JupyterHub spawns a session for a user, it
@@ -41,22 +42,71 @@ docker run --rm -p 8888:8888 dhi.io/jupyterhub-k8s-singleuser-sample:<version>-d
 
 ### Use with Zero to JupyterHub on Kubernetes
 
-Configure the Z2JH Helm chart to use this image for single-user pods:
+With a
+[Docker Hardened Images subscription that includes FIPS variants](https://docs.docker.com/dhi/explore/security-concepts/fips/#use-a-fips-variant),
+[mirror this repository](https://docs.docker.com/dhi/how-to/mirror/) into your Docker Hub namespace. Before deploying,
+create a [registry pull secret](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/)
+named `dhi-registry` in the Helm release namespace (`jupyterhub` below), using credentials that can pull from the
+mirror. Replace `<your-namespace>` with the Docker Hub namespace that owns the mirror.
+
+Save these values as `singleuser-fips.yaml` for the upstream Z2JH Helm chart version `4.5.0`:
 
 ```yaml
 singleuser:
+  uid: 1000
+  fsGid: 100
+  extraEnv:
+    HOME: /home/jovyan
   image:
-    name: dhi.io/jupyterhub-k8s-singleuser-sample
-    tag: <version>-debian13
-  podSecurityContext:
-    fsGroup: 100
-  containerSecurityContext:
-    runAsUser: 1000
-    runAsGroup: 100
+    name: docker.io/<your-namespace>/dhi-jupyterhub-k8s-singleuser-sample
+    tag: "4.5.0-debian13-compat-fips"
+    pullSecrets:
+      - dhi-registry
 ```
 
-The chart default targets the upstream image which also runs as UID 1000 (jovyan), so the security context values above
-match the upstream convention.
+These settings preserve the chart's notebook UID and volume group and point `HOME` to the notebook volume mounted at
+`/home/jovyan`. The Hub uses the image and pull secret when it spawns a notebook pod.
+
+Render the chart before deploying:
+
+```console
+helm template jupyterhub jupyterhub --repo https://jupyterhub.github.io/helm-chart/ \
+  --version 4.5.0 --namespace jupyterhub --values singleuser-fips.yaml
+```
+
+In the rendered hook and continuous image-puller DaemonSets, the relevant pod spec fields are:
+
+```yaml
+imagePullSecrets: [{name: dhi-registry}]
+initContainers:
+  - name: image-pull-singleuser
+    image: docker.io/<your-namespace>/dhi-jupyterhub-k8s-singleuser-sample:4.5.0-debian13-compat-fips
+    command:
+      - /bin/sh
+      - -c
+      - echo "Pulling complete"
+```
+
+Both pullers run `/bin/sh` in the selected single-user image. The `-compat-fips` runtime provides it, so the defaults
+work. If you choose the shell-free `4.5.0-debian13-fips` tag instead, disable both pullers in your values:
+
+```yaml
+prePuller:
+  hook:
+    enabled: false
+  continuous:
+    enabled: false
+```
+
+The notebook pods still use the configured pull secret and pull the image when scheduled. Use the dev variant from the
+same mirror as a Dockerfile build-stage base when you need build tools:
+
+```dockerfile
+FROM docker.io/<your-namespace>/dhi-jupyterhub-k8s-singleuser-sample:4.5.0-debian13-compat-fips-dev AS build
+```
+
+Deploy the runtime tag (or your derived runtime image) in the chart. These values select the FIPS image for notebook
+pods only; they do not change the Hub or proxy images.
 
 ### Verify the image
 
@@ -83,14 +133,51 @@ docker run --rm \
 | `/opt/singleuser/.venv` | Python virtual environment with JupyterLab and extensions. |
 | `8888/tcp`              | Default JupyterLab listen port.                            |
 
+### Use a FIPS variant
+
+FIPS tags provide Good/Light coverage for TLS in the built-in Jupyter HTTPS server, Tornado HTTPS client, and Git HTTPS
+transport used by `nbgitpuller`. These paths use the system OpenSSL FIPS provider. Configure TLS peers to offer a NIST
+P-curve (P-256, P-384, or P-521) or an FFDHE group. X25519-only peers cannot connect, and TLS 1.2 peers must support
+Extended Master Secret (EMS). Use JupyterHub token or OAuth authentication with these tags.
+
+For `nbgitpuller`, use an unauthenticated HTTPS repository or a repository that offers only HTTP Basic authentication
+over HTTPS. Use a proxy without Git HTTP authentication if one is needed. Do not use endpoints that offer Negotiate
+(SPNEGO/GSSAPI with Kerberos) or other authentication schemes, even if they also offer Basic. Git's libcurl can still
+negotiate Kerberos through a separate backend that is not covered by the OpenSSL FIPS provider; the image does not
+disable it.
+
+On the shell-free runtime tags (`<version>-debian13` and `<version>-debian13-fips`), Git cannot launch a credential
+helper. Mount a read-only Git config from a Kubernetes Secret and set `GIT_CONFIG_GLOBAL` in the single-user pod to that
+file's path. Use the exact repository HTTPS URL in the config, and use that same URL without credentials in the
+`nbgitpuller` link:
+
+```gitconfig
+[http "https://git.example.com/team/notebooks.git"]
+    extraHeader = Authorization: Basic <base64 of username:token>
+    followRedirects = false
+```
+
+Use the repository's final URL; redirects are disabled for this entry. Base64 is not encryption: protect the file as you
+would the token and make it readable only by the single-user process. On shell-equipped `-compat` and `-dev` tags,
+including their FIPS equivalents, you can instead configure a Git credential helper such as
+`store --file=<mounted-credentials-file>`, with the credential file mounted as a read-only Secret.
+
+The following optional workload modes are outside that coverage and must not be enabled in a FIPS deployment:
+
+- Local Jupyter password authentication, including `PasswordIdentityProvider.hashed_password` or the legacy
+  `ServerApp.password`, because the shipped `argon2-cffi` password-hashing implementation is not an OpenSSL-provider
+  path.
+- CurveZMQ/libsodium cryptography exposed through `pyzmq`.
+- User-installed notebook packages or extensions that implement cryptography outside the image's OpenSSL FIPS provider.
+
 ## Official Docker image (DOI) vs Docker Hardened Image (DHI)
 
-| Topic | `quay.io/jupyterhub/k8s-singleuser-sample` (upstream) | This image                                                                 |
-| ----- | ----------------------------------------------------- | -------------------------------------------------------------------------- |
-| Base  | Upstream-built image                                  | Minimal Debian-based hardened runtime                                      |
-| User  | jovyan (UID 1000, GID 100)                            | jovyan (UID **1000**, GID **100**); same as upstream                       |
-| Shell | Includes bash and system tools                        | Runtime image has no shell; use **Docker Debug** for inspection            |
-| Entry | `tini` plus `jupyter lab`                             | `tini` plus `jupyter lab --ip 0.0.0.0` (see **Start the notebook server**) |
+| Topic | `quay.io/jupyterhub/k8s-singleuser-sample` (upstream) | This image                                                                  |
+| ----- | ----------------------------------------------------- | --------------------------------------------------------------------------- |
+| Base  | Upstream-built image                                  | Minimal Debian-based hardened runtime                                       |
+| User  | jovyan (UID 1000, GID 100)                            | Runtime defaults to UID 65532; the chart sets UID 1000 and volume group 100 |
+| Shell | Includes bash and system tools                        | Minimal runtime has no shell; `-compat` and `-dev` variants provide one     |
+| Entry | `tini` plus `jupyter lab`                             | `tini` plus `jupyter lab --ip 0.0.0.0` (see **Start the notebook server**)  |
 
 ## Image variants
 
@@ -122,14 +209,14 @@ a tag.
 
 To migrate your application to a Docker Hardened Image, update your Kubernetes manifests to reference this image.
 
-| Item               | Migration note                                                                                                                                                |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Base image         | Replace upstream image references with the Docker Hardened Image tag.                                                                                         |
-| Package management | Runtime images don't contain package managers. Use dev-tagged images for build stages.                                                                        |
-| Non-root user      | Runtime images run as `nonroot` (UID 65532) by default. This image uses jovyan (UID 1000) matching upstream; adjust `podSecurityContext` accordingly.         |
-| TLS certificates   | Docker Hardened Images contain standard TLS certificates by default.                                                                                          |
-| Entry point        | Docker Hardened Images may have different entry points than upstream images. Inspect entry points and update your deployment if necessary.                    |
-| No shell           | Runtime images don't contain a shell. Use [Docker Debug](https://docs.docker.com/reference/cli/docker/debug/) to attach to running containers for inspection. |
+| Item               | Migration note                                                                                                                             |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Base image         | Replace upstream image references with the Docker Hardened Image tag.                                                                      |
+| Package management | Runtime images don't contain package managers. Use dev-tagged images for build stages.                                                     |
+| Non-root user      | The runtime defaults to UID 65532. With the Z2JH chart, use `singleuser.uid` and `singleuser.fsGid` as shown above.                        |
+| TLS certificates   | Docker Hardened Images contain standard TLS certificates by default.                                                                       |
+| Entry point        | Docker Hardened Images may have different entry points than upstream images. Inspect entry points and update your deployment if necessary. |
+| No shell           | Minimal runtime tags don't contain a shell. Use [Docker Debug](https://docs.docker.com/reference/cli/docker/debug/) for inspection.        |
 
 ## Troubleshoot migration
 
