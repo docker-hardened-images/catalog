@@ -14,6 +14,14 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 
 | Tag                    | Base        | Variant                |
 | ---------------------- | ----------- | ---------------------- |
+| `0.22`                 | Debian 13   | Runtime                |
+| `0.22-dev`             | Debian 13   | Build-time (dev)       |
+| `0.22-fips`            | Debian 13   | Runtime, FIPS          |
+| `0.22-fips-dev`        | Debian 13   | Build-time (dev), FIPS |
+| `0.22-alpine`          | Alpine 3.24 | Runtime                |
+| `0.22-alpine-dev`      | Alpine 3.24 | Build-time (dev)       |
+| `0.22-alpine-fips`     | Alpine 3.24 | Runtime, FIPS          |
+| `0.22-alpine-fips-dev` | Alpine 3.24 | Build-time (dev), FIPS |
 | `0.19`                 | Debian 13   | Runtime                |
 | `0.19-dev`             | Debian 13   | Build-time (dev)       |
 | `0.19-fips`            | Debian 13   | Runtime, FIPS          |
@@ -23,8 +31,8 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 | `0.19-alpine-fips`     | Alpine 3.24 | Runtime, FIPS          |
 | `0.19-alpine-fips-dev` | Alpine 3.24 | Build-time (dev), FIPS |
 
-The `0.18`, `0.16`, `0.14`, and `0.12` release lines use the same tag pattern, for example `0.14-alpine-fips`. Full
-versions such as `0.19.1` are also published, and `0` points to the same Debian 13 runtime image as `0.19`.
+The `0.19`, `0.18`, `0.16`, `0.14`, and `0.12` release lines use the same tag pattern, for example `0.14-alpine-fips`.
+Full versions such as `0.22.0` are also published, and `0` points to the same Debian 13 runtime image as `0.22`.
 
 ## Start a kai-scheduler-scheduler image
 
@@ -240,7 +248,7 @@ docker run --rm --entrypoint bash dhi.io/kai-scheduler-scheduler:<tag>-dev -c 'i
 ## Non-hardened images vs. Docker Hardened Images
 
 - **Image and tags.** The image is `dhi.io/kai-scheduler-scheduler` rather than
-  `ghcr.io/kai-scheduler/kai-scheduler/scheduler`, and its tags have no `v` prefix: use `0.19.1`, not `v0.19.1`. Set it
+  `ghcr.io/kai-scheduler/kai-scheduler/scheduler`, and its tags have no `v` prefix: use `0.22.0`, not `v0.22.0`. Set it
   through `kai-config`, as shown in [Deploy with KAI Scheduler](#deploy-with-kai-scheduler).
 - **Entrypoint and user.** The entrypoint (`/workspace/app`), working directory, and the arguments the operator passes
   are unchanged. Runtime variants run as UID 65532, as upstream does.
