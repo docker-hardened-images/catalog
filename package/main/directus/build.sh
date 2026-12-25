@@ -55,9 +55,8 @@ DHI_LIBC=$(node -p "process.report.getReport().header.glibcVersionRuntime ? 'gli
 export DHI_LIBC
 PNPM_STORE_DIR="/root/.local/share/pnpm/store/${DHI_LIBC}-$(uname -m)"
 
-# Manifest edits before the install. CVE pins land in the workspace overrides
-# map below, or on the catalog line when the dependents use a catalog:
-# specifier, which an override with a version selector does not match.
+# Manifest edits before the install. Keep the overrides already applied by
+# pnpm/bump; the overrides and catalog edits below are existing exceptions.
 # tsdown and tsx move to the api devDependencies: upstream lists these build
 # tools under dependencies although nothing in api/src imports
 # them, so pnpm deploy --prod would ship them with a second rolldown and an
@@ -69,11 +68,10 @@ node -e '
   let ws = fs.readFileSync(wsFile, "utf8");
   const overrides = {
     "fast-uri@3": "3.1.9", // CVE-2026-75899, CVE-2026-75931, CVE-2026-75975, CVE-2026-76172, GHSA-qw65-cvwx-89v3, GHSA-58mr-gqgx-xq4g, GHSA-hrr3-gc8f-f4qj, CVE-2026-110095, CVE-2026-110180, CVE-2026-110306, CVE-2026-110725
-    "axios": "1.20.0", // CVE-2026-101898, CVE-2026-101899, CVE-2026-101900, CVE-2026-101901, CVE-2026-101902, CVE-2026-101903, CVE-2026-101904, CVE-2026-101905, CVE-2026-101906, CVE-2026-101907, CVE-2026-101908, CVE-2026-101909
     "basic-ftp": "6.2.4", // CVE-2026-102990, CVE-2026-126345, CVE-2026-126346
     // fast-xml-parser stays at the 5.12.1 that the pinned upstream lockfile
     // resolves for both of its importers, so it needs no override here.
-    "axios-cache-interceptor": "1.12.3", // typed against axios 1.19+, needed to compile update-check with axios 1.20
+    "axios-cache-interceptor": "1.12.3", // typed against axios 1.19+, needed to compile update-check with the bumped axios
     "@types/node": "26.2.0", // pnpm deploy requires one peer graph; match the upstream catalog version
     "brace-expansion@5": "5.0.12", // CVE-2026-102276, CVE-2026-102277, CVE-2026-102278
     "ip-address@10": "10.7.4", // CVE-2026-101911, CVE-2026-101912, CVE-2026-111997
@@ -83,7 +81,6 @@ node -e '
     "simple-git": "4.0.1", // CVE-2026-102828, CVE-2026-102826, CVE-2026-102827
     "source-map-js": "1.2.2", // CVE-2026-93749
     "@hono/node-server@1": "2.1.6", // CVE-2026-118663, CVE-2026-126210, CVE-2026-126343
-    "hono@4": "4.13.16", // CVE-2026-126355, CVE-2026-126356, CVE-2026-126357, CVE-2026-126358, CVE-2026-126359
     "follow-redirects": "1.16.2", // CVE-2026-116689
     "joi": "18.3.1", // CVE-2026-118772
     // minimatch (10.x copies and the 11.x catalog copies) is pinned by
