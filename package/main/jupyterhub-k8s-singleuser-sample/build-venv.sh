@@ -195,3 +195,9 @@ for f in "${VENV}"/bin/[Aa]ctivate*; do
   fi
 done
 test "${activate_count}" -gt 0
+
+# Wheels ship files such as pexpect/FSM.py as 0644, so pip leaves them non-executable. The image contract sets mode
+# 0755 on the whole venv (image/jupyterhub-k8s-singleuser-sample outputs), and direct execution of those files works
+# on the published image. Match it, then fail if any regular file is left without the full 0755 mode.
+find "${VENV}" -type f -exec chmod 0755 {} +
+test -z "$(find "${VENV}" -type f ! -perm -0755 -print -quit)"
