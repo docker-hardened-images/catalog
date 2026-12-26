@@ -3,8 +3,8 @@ const {createRequire} = require('node:module');
 
 const [npm, beforePath, afterPath, phase] = process.argv.slice(2);
 const semver = createRequire(realpathSync(npm))('semver');
-if (!['angular-19', 'strict'].includes(phase)) {
-  throw new Error('Expected lock check phase angular-19 or strict');
+if (!['angular-20', 'strict'].includes(phase)) {
+  throw new Error('Expected lock check phase angular-20 or strict');
 }
 
 function readLock(file) {
@@ -60,11 +60,10 @@ function resolveEdge(entries, from, name, {peer, optional}) {
   if (!optional) throw new Error(`Unresolved npm dependency: ${from || '<root>'} -> ${name}`);
 }
 
-// Exact exceptions for the coordinated Angular 19 migration only. The first
-// two are build-tool pins; the last two are Babel's preset-env variants.
+// Exact exceptions for the coordinated Angular 20 migration only. The first
+// is the build tool's exact autoprefixer pin; the last two are Babel's preset-env variants.
 const allowed = new Map([
-  ['node_modules/@angular-devkit/build-angular/node_modules/autoprefixer', ['autoprefixer', '10.4.22', '10.4.20']],
-  ['node_modules/@angular-devkit/build-angular/node_modules/watchpack', ['watchpack', '2.4.4', '2.4.2']],
+  ['node_modules/@angular-devkit/build-angular/node_modules/autoprefixer', ['autoprefixer', '10.4.22', '10.4.21']],
   ['node_modules/@babel/plugin-proposal-private-property-in-object',
     ['@babel/plugin-proposal-private-property-in-object', '7.21.11', '7.21.0-placeholder-for-preset-env.2']],
   ['node_modules/@babel/preset-modules', ['@babel/preset-modules', '0.1.6', '0.1.6-no-external-plugins']],
@@ -86,7 +85,7 @@ function checkVersion(path, {name, version}, floor, edge = '') {
   const key = JSON.stringify([path, floor, version]);
   if (reported.has(key)) return;
   reported.add(key);
-  const exception = phase === 'angular-19' && allowed.get(path);
+  const exception = phase === 'angular-20' && allowed.get(path);
   if (exception && exception[0] === name && exception[1] === floor && exception[2] === version) {
     console.log(`Known Angular migration pin: ${path} ${floor} -> ${version}`);
   } else {

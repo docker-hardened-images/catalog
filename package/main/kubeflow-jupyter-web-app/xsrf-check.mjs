@@ -10,7 +10,7 @@ import {
   withXsrfConfiguration,
   ɵREQUESTS_CONTRIBUTE_TO_STABILITY,
 } from '@angular/common/http';
-import {createEnvironmentInjector, PLATFORM_ID, ɵPendingTasksInternal} from '@angular/core';
+import {createEnvironmentInjector, PLATFORM_ID, PendingTasks} from '@angular/core';
 import {firstValueFrom, of} from 'rxjs';
 
 // Exercise the installed HttpClient and interceptor without issuing network requests.
@@ -33,7 +33,7 @@ const injector = createEnvironmentInjector([
       },
     },
   },
-  {provide: ɵPendingTasksInternal, useValue: {}},
+  {provide: PendingTasks, useValue: {}},
   {provide: ɵREQUESTS_CONTRIBUTE_TO_STABILITY, useValue: false},
   {
     provide: HttpBackend,

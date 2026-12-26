@@ -142,14 +142,14 @@ phase_npm_locks() {
     case "${phase}" in
       prepare)
         cp "${root}/package-lock.json" "${snapshot}/${id}-upstream.json"
-        jq -e '[.[] | select(.group == "angular-19")] | select(length > 0)' "${bumps}" \
+        jq -e '[.[] | select(.group == "angular-20")] | select(length > 0)' "${bumps}" \
           > "${snapshot}/${id}-migration-bumps.json"
-        jq -e '[.[] | select(.group != "angular-19")] | select(length > 0)' "${bumps}" \
+        jq -e '[.[] | select(.group != "angular-20")] | select(length > 0)' "${bumps}" \
           > "${snapshot}/${id}-remaining-bumps.json"
         ;;
       migrated)
         node "${SOURCE_DIR}/check-npm-lock.cjs" "${npm}" \
-          "${snapshot}/${id}-upstream.json" "${root}/package-lock.json" angular-19
+          "${snapshot}/${id}-upstream.json" "${root}/package-lock.json" angular-20
         cp "${root}/package-lock.json" "${snapshot}/${id}-migrated.json"
         ;;
       check)
@@ -165,9 +165,10 @@ phase_frontend_deps() {
   for root in "${LIB}" "${FE}"; do
     cd "${root}"
     npm ci --fund=false --audit=false
-    # CVE-2025-66035 is fixed in 19.2.16. The follow-up backport below is
-    # verified against the 19.2.25 tarball and must not silently drift.
-    node -e 'require("node:assert/strict").equal(require("@angular/common/package.json").version, "19.2.25")'
+    # Angular 20.3.34 is the first release line whose releases fix every
+    # advisory the 19.2 line is tracked against (README.md, Angular 20
+    # frontend). The floor is checked here and in the shipped SBOM by the tests.
+    node -e 'const [a, b, c] = require("@angular/common/package.json").version.split(".").map(Number); if (a !== 20 || b !== 3 || c < 34) { throw new Error("@angular/common " + a + "." + b + "." + c + " is below 20.3.34") }'
   done
 }
 
