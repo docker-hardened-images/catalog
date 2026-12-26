@@ -1,0 +1,256 @@
+Subject: Migrate Portainer's uuid imports to the uuid 11 named API
+Origin: DHI-internal (DHI package dependency pins)
+Base-Tree: git https://github.com/portainer/portainer 1036679ff41d5899c7ea7bbb86ec2c2fbbb901a9
+Forwarded: not-needed (DHI package dependency pins)
+Verify: test app/react/docker/stacks/ItemView/StackEditorTab/StackEditorTab.webhook.test.tsx
+Drop-When: never: the upstream Portainer release that imports v4 from uuid 11 supersedes this migration; re-check on each version bump
+Regenerate: `pnpm install --no-frozen-lockfile` after `uuid` is 11.1.1, then rebuild the import diff from the upstream tree
+
+uuid 11 removed the default export and the `uuid/v4` deep path. These imports
+now use the named `v4` export. The webhook tests mock `v4` with a sentinel that
+differs from every provided id, so a generated id cannot pass as a provided one.
+SwitchField takes its toggle id from the same export on mount, so those tests
+count the toggle ids in the DOM and assert exact call totals rather than a
+bare `toHaveBeenCalled()`. StackEditorTab mocks the notifications module because
+its toast ids use the same export.
+
+diff --git a/app/kubernetes/models/volume/PersistentVolumeClaim.ts b/app/kubernetes/models/volume/PersistentVolumeClaim.ts
+index 5db4e0a..d8c960f 100644
+--- a/app/kubernetes/models/volume/PersistentVolumeClaim.ts
++++ b/app/kubernetes/models/volume/PersistentVolumeClaim.ts
+@@ -1,4 +1,4 @@
+-import uuidv4 from 'uuid/v4';
++import { v4 as uuidv4 } from 'uuid';
+ 
+ import { StorageClass } from '../storage-class/StorageClass';
+ 
+diff --git a/app/portainer/helpers/webhookHelper.ts b/app/portainer/helpers/webhookHelper.ts
+index b0ff5f6..50d9c64 100644
+--- a/app/portainer/helpers/webhookHelper.ts
++++ b/app/portainer/helpers/webhookHelper.ts
+@@ -1,4 +1,4 @@
+-import uuid from 'uuid';
++import { v4 as uuid } from 'uuid';
+ 
+ import {
+   API_ENDPOINT_EDGE_STACKS,
+diff --git a/app/portainer/views/auth/authController.js b/app/portainer/views/auth/authController.js
+index b127941..fd3c037 100644
+--- a/app/portainer/views/auth/authController.js
++++ b/app/portainer/views/auth/authController.js
+@@ -1,5 +1,5 @@
+ import angular from 'angular';
+-import uuidv4 from 'uuid/v4';
++import { v4 as uuidv4 } from 'uuid';
+ import { getEnvironments } from '@/react/portainer/environments/environment.service';
+ import { dispatchCacheRefreshEvent } from '@/portainer/services/http-request.helper';
+ import { isSameDocumentUrl, isValidReturnUrl } from '@/portainer/helpers/url-utils';
+diff --git a/app/react/components/form-components/SwitchField/SwitchField.tsx b/app/react/components/form-components/SwitchField/SwitchField.tsx
+index 935a651..8823f3a 100644
+--- a/app/react/components/form-components/SwitchField/SwitchField.tsx
++++ b/app/react/components/form-components/SwitchField/SwitchField.tsx
+@@ -1,5 +1,5 @@
+ import clsx from 'clsx';
+-import uuid from 'uuid';
++import { v4 as uuid } from 'uuid';
+ import { ComponentProps, PropsWithChildren, ReactNode, useState } from 'react';
+ 
+ import { FeatureId } from '@/react/portainer/feature-flags/enums';
+diff --git a/app/react/docker/stacks/CreateView/CreateStackForm/CreateStackForm.tsx b/app/react/docker/stacks/CreateView/CreateStackForm/CreateStackForm.tsx
+index 1412768..bc7bb9b 100644
+--- a/app/react/docker/stacks/CreateView/CreateStackForm/CreateStackForm.tsx
++++ b/app/react/docker/stacks/CreateView/CreateStackForm/CreateStackForm.tsx
+@@ -1,7 +1,7 @@
+ import { Formik } from 'formik';
+ import { useCurrentStateAndParams, useRouter } from '@uirouter/react';
+ import { useState } from 'react';
+-import uuidv4 from 'uuid/v4';
++import { v4 as uuidv4 } from 'uuid';
+ 
+ import { EnvironmentId } from '@/react/portainer/environments/types';
+ import {
+diff --git a/app/react/docker/stacks/CreateView/CreateStackForm/CreateStackForm.webhook.test.tsx b/app/react/docker/stacks/CreateView/CreateStackForm/CreateStackForm.webhook.test.tsx
+index b5558c5..be7bcb3 100644
+--- a/app/react/docker/stacks/CreateView/CreateStackForm/CreateStackForm.webhook.test.tsx
++++ b/app/react/docker/stacks/CreateView/CreateStackForm/CreateStackForm.webhook.test.tsx
+@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
+ import { render, screen, waitFor } from '@testing-library/react';
+ import userEvent from '@testing-library/user-event';
+ import { DefaultBodyType, http, HttpResponse } from 'msw';
+-import uuidv4 from 'uuid/v4';
++import { v4 as uuidv4 } from 'uuid';
+ import { Formik } from 'formik';
+ 
+ import { server } from '@/setup-tests/server';
+@@ -20,10 +20,22 @@ import { mockFormValues } from './test-utils';
+ import { CreateStackInnerForm } from './CreateStackInnerForm';
+ import { CreateStackForm } from './CreateStackForm';
+ 
+-vi.mock('uuid/v4', () => ({
+-  default: vi.fn(() => 'test-webhook-id-1234'),
++// The generated sentinel differs from every provided id used below, so a
++// generated id cannot pass as a provided one.
++const { GENERATED_WEBHOOK_ID } = vi.hoisted(() => ({
++  GENERATED_WEBHOOK_ID: 'generated-webhook-id-sentinel',
+ }));
+ 
++vi.mock('uuid', () => ({
++  v4: vi.fn(() => GENERATED_WEBHOOK_ID),
++}));
++
++// SwitchField takes its toggle id from uuid() on mount, so every rendered switch
++// adds exactly one call to the shared mock. Counting them keeps webhook asserts exact.
++function countSwitchToggles() {
++  return document.querySelectorAll('[id^="toggle_"]').length;
++}
++
+ vi.mock('@uirouter/react', async (importOriginal: () => Promise<object>) => ({
+   ...(await importOriginal()),
+   useCurrentStateAndParams: vi.fn(() => ({
+@@ -74,8 +86,10 @@ describe('CreateStackForm - Webhook ID Integration', () => {
+       expect(webhookDisplay).toBeInTheDocument();
+       expect(webhookDisplay).toHaveTextContent(webhookId);
+     });
+-
+-    expect(vi.mocked(uuidv4)).not.toHaveBeenCalled();
++    // A provided id must never be replaced by a generated one, and uuid is
++    // called only for SwitchField toggle ids.
++    expect(document.body).not.toHaveTextContent(GENERATED_WEBHOOK_ID);
++    expect(vi.mocked(uuidv4)).toHaveBeenCalledTimes(countSwitchToggles());
+   });
+ 
+   it('should display webhook ID in git repository method with auto-update', async () => {
+@@ -151,7 +165,7 @@ describe('CreateStackForm - Webhook ID Integration', () => {
+     expect(webhookDisplay).not.toBeInTheDocument();
+   });
+ 
+-  it('should call uuid exactly once when CreateStackForm mounts', async () => {
++  it('should generate the webhook id with uuid when none is provided', async () => {
+     vi.clearAllMocks();
+ 
+     renderFullComponent({
+@@ -164,7 +178,8 @@ describe('CreateStackForm - Webhook ID Integration', () => {
+       expect(screen.getByTestId('stack-name-input')).toBeInTheDocument();
+     });
+ 
+-    expect(vi.mocked(uuidv4)).toHaveBeenCalledOnce();
++    // One call is the webhook fallback (useState initializer); the rest are toggle ids.
++    expect(vi.mocked(uuidv4)).toHaveBeenCalledTimes(countSwitchToggles() + 1);
+   });
+ 
+   it('should send webhook ID in API request when editor webhook is enabled', async () => {
+@@ -220,7 +235,7 @@ describe('CreateStackForm - Webhook ID Integration', () => {
+     );
+     assert(capturedRequestBody && typeof capturedRequestBody === 'object');
+ 
+-    expect(capturedRequestBody?.webhook).toBe('test-webhook-id-1234');
++    expect(capturedRequestBody?.webhook).toBe(GENERATED_WEBHOOK_ID);
+   });
+ 
+   it('should not send webhook ID in API request when editor webhook is disabled', async () => {
+diff --git a/app/react/docker/stacks/ItemView/StackEditorTab/StackEditorTab.tsx b/app/react/docker/stacks/ItemView/StackEditorTab/StackEditorTab.tsx
+index 3331415..318b4f3 100644
+--- a/app/react/docker/stacks/ItemView/StackEditorTab/StackEditorTab.tsx
++++ b/app/react/docker/stacks/ItemView/StackEditorTab/StackEditorTab.tsx
+@@ -2,7 +2,7 @@ import { Formik } from 'formik';
+ import { useRouter } from '@uirouter/react';
+ import _ from 'lodash';
+ import { useState } from 'react';
+-import uuidv4 from 'uuid/v4';
++import { v4 as uuidv4 } from 'uuid';
+ 
+ import { Stack, StackType } from '@/react/common/stacks/types';
+ import { useDockerComposeSchema } from '@/react/hooks/useDockerComposeSchema/useDockerComposeSchema';
+diff --git a/app/react/docker/stacks/ItemView/StackEditorTab/StackEditorTab.webhook.test.tsx b/app/react/docker/stacks/ItemView/StackEditorTab/StackEditorTab.webhook.test.tsx
+index a370b0a..2b20d4d 100644
+--- a/app/react/docker/stacks/ItemView/StackEditorTab/StackEditorTab.webhook.test.tsx
++++ b/app/react/docker/stacks/ItemView/StackEditorTab/StackEditorTab.webhook.test.tsx
+@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
+ import { render, screen, waitFor } from '@testing-library/react';
+ import userEvent from '@testing-library/user-event';
+ import { DefaultBodyType, http, HttpResponse } from 'msw';
+-import uuidv4 from 'uuid/v4';
++import { v4 as uuidv4 } from 'uuid';
+ 
+ import { server } from '@/setup-tests/server';
+ import { Stack } from '@/react/common/stacks/types';
+@@ -20,8 +20,27 @@ import { suppressConsoleLogs } from '@/setup-tests/suppress-console';
+ 
+ import { StackEditorTab } from './StackEditorTab';
+ 
+-vi.mock('uuid/v4', () => ({
+-  default: vi.fn(() => 'test-webhook-id-1234'),
++// The generated sentinel differs from every provided id used below, so a
++// generated id cannot pass as a provided one.
++const { GENERATED_WEBHOOK_ID } = vi.hoisted(() => ({
++  GENERATED_WEBHOOK_ID: 'generated-webhook-id-sentinel',
++}));
++
++vi.mock('uuid', () => ({
++  v4: vi.fn(() => GENERATED_WEBHOOK_ID),
++}));
++
++// SwitchField takes its toggle id from uuid() on mount, so every rendered switch
++// adds exactly one call to the shared mock. Counting them keeps webhook asserts exact.
++function countSwitchToggles() {
++  return document.querySelectorAll('[id^="toggle_"]').length;
++}
++
++// notifyError and notifySuccess draw a toast id from the same uuid mock; they are
++// mocked so the call counts below stay exact.
++vi.mock('@/portainer/services/notifications', () => ({
++  notifyError: vi.fn(),
++  notifySuccess: vi.fn(),
+ }));
+ 
+ vi.mock('@uirouter/react', async (importOriginal: () => Promise<object>) => ({
+@@ -77,12 +96,15 @@ describe('StackEditorTab - Webhook ID Handling', () => {
+         expect(webhookDisplay).toHaveTextContent(existingWebhookId);
+       });
+ 
+-      expect(vi.mocked(uuidv4)).not.toHaveBeenCalled();
++      // The generated id must never replace the stored one, and uuid is called
++      // only for SwitchField toggle ids.
++      expect(document.body).not.toHaveTextContent(GENERATED_WEBHOOK_ID);
++      expect(vi.mocked(uuidv4)).toHaveBeenCalledTimes(countSwitchToggles());
+     });
+   });
+ 
+   describe('Editor stack without webhook', () => {
+-    it('should not display webhook ID and should call uuid once for fallback', async () => {
++    it('should not display webhook ID and should generate one id for fallback', async () => {
+       vi.clearAllMocks();
+ 
+       const stack = createMockStack({
+@@ -101,7 +123,8 @@ describe('StackEditorTab - Webhook ID Handling', () => {
+       });
+       expect(webhookDisplay).not.toBeInTheDocument();
+ 
+-      expect(vi.mocked(uuidv4)).toHaveBeenCalledOnce();
++      // One call is the webhook fallback; the rest are SwitchField toggle ids.
++      expect(vi.mocked(uuidv4)).toHaveBeenCalledTimes(countSwitchToggles() + 1);
+     });
+   });
+ 
+diff --git a/app/react/kubernetes/applications/components/PersistedFoldersFormSection/PersistedFoldersFormSection.tsx b/app/react/kubernetes/applications/components/PersistedFoldersFormSection/PersistedFoldersFormSection.tsx
+index 5581ed4..935da74 100644
+--- a/app/react/kubernetes/applications/components/PersistedFoldersFormSection/PersistedFoldersFormSection.tsx
++++ b/app/react/kubernetes/applications/components/PersistedFoldersFormSection/PersistedFoldersFormSection.tsx
+@@ -1,6 +1,6 @@
+ import { FormikErrors } from 'formik';
+ import { useMemo } from 'react';
+-import uuidv4 from 'uuid/v4';
++import { v4 as uuidv4 } from 'uuid';
+ 
+ import { useCurrentEnvironment } from '@/react/hooks/useCurrentEnvironment';
+ import { StorageClass } from '@/react/portainer/environments/types';
+diff --git a/app/react/kubernetes/volumes/utils.ts b/app/react/kubernetes/volumes/utils.ts
+index 0502688..90e3cb6 100644
+--- a/app/react/kubernetes/volumes/utils.ts
++++ b/app/react/kubernetes/volumes/utils.ts
+@@ -1,4 +1,4 @@
+-import uuidv4 from 'uuid/v4';
++import { v4 as uuidv4 } from 'uuid';
+ 
+ import { PersistentVolume, VolumeViewModel } from './ListView/types';
+ 
