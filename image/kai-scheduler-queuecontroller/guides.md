@@ -12,22 +12,23 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 
 ### Image tags
 
-The tags below are for the 0.19 line, which matches KAI Scheduler v0.19.0.
+The tags below are for the 0.22 line, which matches KAI Scheduler v0.22.0.
 
 | Tag                    | Base        | Variant                |
 | ---------------------- | ----------- | ---------------------- |
-| `0.19`                 | Debian 13   | Runtime                |
-| `0.19-dev`             | Debian 13   | Build-time (dev)       |
-| `0.19-fips`            | Debian 13   | Runtime, FIPS          |
-| `0.19-fips-dev`        | Debian 13   | Build-time (dev), FIPS |
-| `0.19-alpine`          | Alpine 3.24 | Runtime                |
-| `0.19-alpine-dev`      | Alpine 3.24 | Build-time (dev)       |
-| `0.19-alpine-fips`     | Alpine 3.24 | Runtime, FIPS          |
-| `0.19-alpine-fips-dev` | Alpine 3.24 | Build-time (dev), FIPS |
+| `0.22`                 | Debian 13   | Runtime                |
+| `0.22-dev`             | Debian 13   | Build-time (dev)       |
+| `0.22-fips`            | Debian 13   | Runtime, FIPS          |
+| `0.22-fips-dev`        | Debian 13   | Build-time (dev), FIPS |
+| `0.22-alpine`          | Alpine 3.24 | Runtime                |
+| `0.22-alpine-dev`      | Alpine 3.24 | Build-time (dev)       |
+| `0.22-alpine-fips`     | Alpine 3.24 | Runtime, FIPS          |
+| `0.22-alpine-fips-dev` | Alpine 3.24 | Build-time (dev), FIPS |
 
-Patch version tags such as `0.19.0` and `0.19.0-fips` point to the same images. The 0.18, 0.16, 0.14 and 0.12 lines
-publish the same variants, for example `0.18`, `0.16.18-fips` or `0.12-alpine`. Only the 0.19 line also publishes the
-`0` tags. Use the line that matches the KAI Scheduler release you run.
+Patch version tags such as `0.22.0` and `0.22.0-fips` point to the same images. The 0.19, 0.18, 0.16, 0.14 and 0.12
+lines publish the same variants, for example `0.19`, `0.18-fips` or `0.12-alpine`. Only the 0.22 line also publishes the
+`0` tags. Use the line that matches the KAI Scheduler release you run; the examples below use `0.19`, which matches KAI
+Scheduler v0.19.0.
 
 ## Start a KAI Scheduler queue controller image
 
