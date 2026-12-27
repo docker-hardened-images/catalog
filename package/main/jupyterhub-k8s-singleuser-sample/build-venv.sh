@@ -24,8 +24,29 @@ VENV_PY="${VENV}/bin/$(basename "${PYTHON_BIN}")"
 "${PYTHON_BIN}" -m pip --python "${VENV_PY}" install --no-cache-dir --require-hashes \
   -r "${SOURCE_DIR}/patch/venv-bootstrap-requirements.txt"
 
-"${PYTHON_BIN}" -m pip --python "${VENV_PY}" install --no-cache-dir \
+# CRYPTOGRAPHY_SYSTEM_OPENSSL=1 (debian-13 leaf) builds cryptography from source against the system OpenSSL. A manylinux
+# wheel bundles its own OpenSSL and bypasses the OpenSSL module the image provides. Same recipe as the image in
+# image/jupyterhub-k8s-singleuser-sample/debian-13/.jupyterhub-k8s-singleuser-sample.inc.yaml.
+crypto_args=()
+if [ "${CRYPTOGRAPHY_SYSTEM_OPENSSL:-0}" = 1 ]; then
+  export OPENSSL_NO_VENDOR=1 OPENSSL_STATIC=0
+  crypto_args=(--no-binary=cryptography)
+fi
+"${PYTHON_BIN}" -m pip --python "${VENV_PY}" install --no-cache-dir "${crypto_args[@]}" \
   -r requirements.txt
+
+if [ "${CRYPTOGRAPHY_SYSTEM_OPENSSL:-0}" = 1 ]; then
+  so=$(find "${VENV}" -path '*/cryptography/hazmat/bindings/_rust*.so' -print -quit)
+  test -n "${so}"
+  # Capture readelf to a file first. grep -q exits on the first hit and SIGPIPEs readelf, which pipefail turns into a
+  # failed build.
+  dynamic=$(mktemp)
+  readelf -d "${so}" > "${dynamic}"
+  grep -F -q 'Shared library: [libssl.so.3]' "${dynamic}"
+  grep -F -q 'Shared library: [libcrypto.so.3]' "${dynamic}"
+  rm -f "${dynamic}"
+  "${VENV_PY}" -c 'import ssl; from cryptography.hazmat.backends.openssl.backend import backend; assert ssl.OPENSSL_VERSION == backend.openssl_version_text(), (ssl.OPENSSL_VERSION, backend.openssl_version_text())'
+fi
 
 "${VENV_PY}" - <<'PY'
 from importlib.metadata import version
