@@ -1,20 +1,144 @@
-Subject: Widen GitLab 19 gem constraints and drop the devise 4.x password length monkey patch
-Origin: DHI-internal (GitLab 19 constraint widenings and devise 5 initializer removal)
+Subject: Widen GitLab 19 gem constraints, move carrierwave to 2.2, and drop the devise 4.x password length monkey patch
+Origin: DHI-internal (GitLab 19 constraint widenings, carrierwave 2.2 boot guard removal, and devise 5 initializer removal)
 CVE: CVE-2026-63435
 CVE: CVE-2026-63183
 CVE: CVE-2026-40295
-Description: Relax the GitLab 19 omniauth pin from ~> 2.1.0 to ~> 2.2.0 so bundle lock can resolve omniauth 2.2.0 (CVE-2026-63183), and move the mail pin to 2.9.1 so the mail lockfile floor holds (CVE-2026-63435). Move the devise pin from ~> 4.9.3 to ~> 5.0 so bundle lock can resolve devise 5.0.4, the only release that fixes CVE-2026-40295 (no 4.9 backport exists per the advisory GHSA-jp94-3292-c3xv). The vendored devise-pbkdf2-encryptable gemspec widens its devise runtime dependency from ~> 4.0 to >= 4.0, < 6 so it resolves against devise 5; devise-two-factor 6.4.1 already allows devise < 6. The patch also deletes config/initializers/devise_dynamic_password_length_validation.rb: that GitLab initializer raises on devise >= 5 ("Devise now supports dynamic length checks, please remove the monkey patch"), because devise 5.0.0 adopted the same runtime minimum/maximum procs for the password length validator (devise changelog, PR #5734). Lockfile bumps run in the package build pipeline.
-Base-Tree: git https://gitlab.com/gitlab-org/gitlab-foss.git 1d622aeef067af01274e9569ac3760c8c15c7e1d
-Verify: sbom pkg:gem/devise@5.0.4
-Adaptation: Constraint-only edits to the GitLab 19.6.2 Gemfile and vendor gemspec, plus removal of the one initializer described above; no other Ruby code changes. devise 5.0.0 removed deprecated APIs (Devise::TestHelpers, devise_error_messages!, the sign_in :bypass option, SecretKeyFinder); a grep of app/, lib/, config/ and ee/ at v19.6.2 finds no use of them. The initializer's job (dynamic password length from User#password_length) is now done by devise's own validator, so the User model needs no change. GitLab's spec suite is not run in this build.
-Regenerate: `sed -i -e "s/^gem 'omniauth', '~> 2.1.0',/gem 'omniauth', '~> 2.2.0',/" -e "s/^gem 'mail', '= 2.9.0',/gem 'mail', '= 2.9.1',/" -e "s/^gem 'devise', '~> 4.9.3',/gem 'devise', '~> 5.0',/" Gemfile` and `sed -i "s/^  spec.add_runtime_dependency 'devise', '~> 4.0'$/  spec.add_runtime_dependency 'devise', '>= 4.0', '< 6'/" vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec` and `rm -f config/initializers/devise_dynamic_password_length_validation.rb`
+CVE: CVE-2024-29034
+CVE: CVE-2026-44587
+Description: Relax the GitLab 19 omniauth pin from ~> 2.1.0 to ~> 2.2.0 so bundle lock can resolve omniauth 2.2.0 (CVE-2026-63183), and move the mail pin to 2.9.1 so the mail lockfile floor holds (CVE-2026-63435). Move the devise pin from ~> 4.9.3 to ~> 5.0 so bundle lock can resolve devise 5.0.4, the only release that fixes CVE-2026-40295 (no 4.9 backport exists per the advisory GHSA-jp94-3292-c3xv). The vendored devise-pbkdf2-encryptable gemspec widens its devise runtime dependency from ~> 4.0 to >= 4.0, < 6 so it resolves against devise 5; devise-two-factor 6.4.1 already allows devise < 6. The patch also deletes config/initializers/devise_dynamic_password_length_validation.rb: that GitLab initializer raises on devise >= 5 ("Devise now supports dynamic length checks, please remove the monkey patch"), because devise 5.0.0 adopted the same runtime minimum/maximum procs for the password length validator (devise changelog, PR #5734). Move the carrierwave pin from ~> 1.3 to ~> 2.2 with a >= 2.2.7 floor so bundle lock can resolve carrierwave 2.2.7 (CVE-2024-29034 is fixed in 2.2.6; CVE-2026-44587 in 2.2.7). GitLab's config/initializers/carrierwave_performance_patch.rb raises ScriptError when CarrierWave >= 2.0 is loaded, which would stop Rails from booting, so the patch deletes it. carrierwave 2.x requires ssrf_filter ~> 1.0 without the 1.1.0 cap that 1.3.4 imposed, so bundle lock would resolve ssrf_filter 1.2 and trip config/initializers/ssrf_filter_patch.rb; the patch pins ssrf_filter to ~> 1.0, < 1.1.0 (the resolved 1.0.8 it had before). CarrierWave 2.x also moves the store callback from after_save to after_commit. GitLab's FileStoreMounter and its skip_callback(:save, :after) sites were written for after_save (the object store is recorded in an after_save hook that must run after the store), so the patch adds config/initializers/carrierwave_store_after_save_patch.rb, which restores that timing. Lockfile bumps run in the package build pipeline.
+Base-Tree: git https://gitlab.com/gitlab-org/gitlab-foss.git cbde02dd50b62359386c1c56de7b53d3ca9570e7
+Verify: sbom pkg:gem/devise@5.0.4 and pkg:gem/carrierwave@2.2.7
+Adaptation: Against GitLab 19.7.0, update constraints in Gemfile and the vendored devise-pbkdf2-encryptable gemspec, remove the two version-guarded initializers, and add the same CarrierWave after-save shim as gem-constraints-18.patch. The shim registers storage before FileStoreMounter's metadata update and lets models skip the default store callback. GitLab's MIME-check override delegates to CarrierWave when no allowlist is configured. For configured allowlists it keeps magic-header inspection and calls CarrierWave's matcher directly. Devise's validator now handles dynamic password length, so the User model needs no change. The fog ACL initializer keeps its backports. GitLab's spec suite is not run in this build.
+Regenerate: From the GitLab 19.7.0 source root, run `sed -i -e "s/^gem 'omniauth', '~> 2.1.0',/gem 'omniauth', '~> 2.2.0',/" -e "s/^gem 'mail', '= 2.9.0',/gem 'mail', '= 2.9.1',/" -e "s/^gem 'devise', '~> 4.9.3',/gem 'devise', '~> 5.0',/" -e "s/^gem 'carrierwave', '~> 1.3', feature_category: :shared/gem 'carrierwave', '~> 2.2', '>= 2.2.7', feature_category: :shared/" Gemfile`. Insert `gem 'ssrf_filter', '~> 1.0', '< 1.1.0', feature_category: :shared # carrierwave 2.x allows ssrf_filter 1.2+, which trips config/initializers/ssrf_filter_patch.rb` immediately after the carrierwave line. Run `sed -i "s/^  spec.add_runtime_dependency 'devise', '~> 4.0'$/  spec.add_runtime_dependency 'devise', '>= 4.0', '< 6'/" vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec` and `rm -f config/initializers/devise_dynamic_password_length_validation.rb config/initializers/carrierwave_performance_patch.rb`. Recreate the initializer using `git apply --include=config/initializers/carrierwave_store_after_save_patch.rb "$DEFINITIONS/package/main/gitlab-rails/patch/gem-constraints-18.patch"`, where DEFINITIONS is the absolute path to the definitions checkout. In app/uploaders/content_type_whitelist.rb retain the magic-header helper and replace the old cache callback with the same implementation as GitLab 18. Remove the local matcher so the callback uses CarrierWave's `whitelisted_content_type?`.
+  Complete regeneration by renaming `content_type_whitelist` to `content_type_allowlist` in AvatarUploader, FaviconUploader, DesignV432x230Uploader, and the MIME spec fixture, and `extension_whitelist` to `extension_allowlist` in FaviconUploader and ImportExportUploader. Keep the lists unchanged so uploads use CarrierWave's current API without invoking its incompatible ActiveSupport deprecation adapters.
 Forwarded: not-needed (security rebuild on published GitLab 19 line)
 Drop-When: never: widenings track the maintained GitLab 19.x line in this package
 
+diff --git a/app/uploaders/content_type_whitelist.rb b/app/uploaders/content_type_whitelist.rb
+--- a/app/uploaders/content_type_whitelist.rb
++++ b/app/uploaders/content_type_whitelist.rb
+@@ -1,45 +1,24 @@
+ # frozen_string_literal: true
+ 
+-# Currently we run CarrierWave 1.3.1 which means we can not whitelist files
+-# by their content type through magic header parsing.
+-#
+-# This is a patch to hold us over until we get to CarrierWave 2 :) It's a mashup of
+-# CarrierWave's lib/carrierwave/uploader/content_type_whitelist.rb and
+-# lib/carrierwave/sanitized_file.rb
+-#
+-# Include this concern and add a content_type_whitelist method to get the same
+-# behavior as you would with CarrierWave 2.
+-#
+-# This is not an exact replacement as we don't override
+-# SanitizedFile#content_type but we do set the content_type attribute when we
+-# check the whitelist.
+-#
+-# Remove this after moving to CarrierWave 2, though on practical terms it shouldn't
+-# break anything if left for a while.
++# Inspect magic headers for configured upload allowlists while using
++# CarrierWave's content-type matching rules.
+ module ContentTypeWhitelist
+   module Concern
+     extend ActiveSupport::Concern
+ 
+     private
+ 
+-    # CarrierWave calls this method as part of it's before :cache callbacks.
+-    # Here we override and extend CarrierWave's method that does not parse the
+-    # magic headers.
+     def check_content_type_whitelist!(new_file)
++      allowed_types = content_type_allowlist
++      return super unless allowed_types
++
+-      return unless content_type_whitelist
+-
+       content_type = mime_magic_content_type(new_file.path)
++      return if whitelisted_content_type?(content_type)
+ 
+-      return if whitelisted_content_type?(content_type)
+-
+-      message = I18n.t(:"errors.messages.content_type_whitelist_error", allowed_types: Array(content_type_whitelist).join(", "))
++      message = I18n.t(:"errors.messages.content_type_whitelist_error", allowed_types: Array(allowed_types).join(", "))
+       raise CarrierWave::IntegrityError, message
+-    end
+-
+-    def whitelisted_content_type?(content_type)
+-      Array(content_type_whitelist).any? { |item| content_type =~ /#{item}/ }
+     end
+ 
+     def mime_magic_content_type(path)
+       if path
+         File.open(path) do |file|
+diff --git a/app/uploaders/avatar_uploader.rb b/app/uploaders/avatar_uploader.rb
+--- a/app/uploaders/avatar_uploader.rb
++++ b/app/uploaders/avatar_uploader.rb
+@@ -40,7 +40,7 @@
+     super || 'avatar'
+   end
+ 
+-  def content_type_whitelist
++  def content_type_allowlist
+     MIME_ALLOWLIST
+   end
+ 
+diff --git a/app/uploaders/design_management/design_v432x230_uploader.rb b/app/uploaders/design_management/design_v432x230_uploader.rb
+--- a/app/uploaders/design_management/design_v432x230_uploader.rb
++++ b/app/uploaders/design_management/design_v432x230_uploader.rb
+@@ -25,7 +25,7 @@
+     process resize_to_fit: [432, 230]
+ 
+     # Allow CarrierWave to reject files without correct mimetypes.
+-    def content_type_whitelist
++    def content_type_allowlist
+       MIME_TYPE_ALLOWLIST
+     end
+ 
+diff --git a/app/uploaders/favicon_uploader.rb b/app/uploaders/favicon_uploader.rb
+--- a/app/uploaders/favicon_uploader.rb
++++ b/app/uploaders/favicon_uploader.rb
+@@ -4,11 +4,11 @@
+   EXTENSION_ALLOWLIST = %w[png ico].freeze
+   MIME_ALLOWLIST = %w[image/png image/vnd.microsoft.icon].freeze
+ 
+-  def extension_whitelist
++  def extension_allowlist
+     EXTENSION_ALLOWLIST
+   end
+ 
+-  def content_type_whitelist
++  def content_type_allowlist
+     MIME_ALLOWLIST
+   end
+ 
+diff --git a/app/uploaders/import_export_uploader.rb b/app/uploaders/import_export_uploader.rb
+--- a/app/uploaders/import_export_uploader.rb
++++ b/app/uploaders/import_export_uploader.rb
+@@ -7,7 +7,7 @@
+     File.join(options.storage_path, 'uploads', TMP_UPLOAD_PATH)
+   end
+ 
+-  def extension_whitelist
++  def extension_allowlist
+     EXTENSION_ALLOWLIST
+   end
+ 
+diff --git a/spec/uploaders/content_type_whitelist_spec.rb b/spec/uploaders/content_type_whitelist_spec.rb
+--- a/spec/uploaders/content_type_whitelist_spec.rb
++++ b/spec/uploaders/content_type_whitelist_spec.rb
+@@ -11,7 +11,7 @@
+     DummyUploader.class_eval do
+       include ContentTypeWhitelist::Concern
+ 
+-      def content_type_whitelist
++      def content_type_allowlist
+         %w[image/png image/jpeg]
+       end
+     end
 diff --git a/Gemfile b/Gemfile
 --- a/Gemfile
 +++ b/Gemfile
-@@ -90,7 +90,7 @@
+@@ -97,7 +97,7 @@ gem 'gitlab-glaz', '~> 2.3.0', feature_category: :permissions
  gem 'coverband', '6.2.2', require: false, feature_category: :shared # rubocop:todo Gemfile/MissingFeatureCategory -- https://gitlab.com/gitlab-org/gitlab/-/issues/581839
  
  # Authentication libraries
@@ -23,7 +147,7 @@ diff --git a/Gemfile b/Gemfile
  gem 'devise-pbkdf2-encryptable', '~> 0.0.0', path: 'vendor/gems/devise-pbkdf2-encryptable',
    feature_category: :system_access
  gem 'bcrypt', '~> 3.1', '>= 3.1.14', feature_category: :system_access
-@@ -100,7 +100,7 @@
+@@ -107,7 +107,7 @@ gem 'doorkeeper-device_authorization_grant', '~> 1.0.0', feature_category: :syst
  gem 'rexml', '~> 3.4.0', feature_category: :shared # rubocop:todo Gemfile/MissingFeatureCategory -- https://gitlab.com/gitlab-org/gitlab/-/issues/581839
  gem 'ruby-saml', '~> 1.18', feature_category: :system_access
  gem 'omniauth-saml', '~> 2.2.1', feature_category: :system_access
@@ -32,7 +156,17 @@ diff --git a/Gemfile b/Gemfile
  gem 'omniauth-auth0', '~> 3.1', feature_category: :system_access
  # Require the strategy directly to skip the gem's top-level entry file, which emits a
  # load-time deprecation warning about the upcoming rename to omniauth-entra-id.
-@@ -729,7 +729,7 @@
+@@ -214,7 +214,8 @@ gem 'kaminari', '~> 1.2.2', feature_category: :shared # rubocop:todo Gemfile/Mis
+ gem 'hamlit', '~> 3.0.0', feature_category: :shared # rubocop:todo Gemfile/MissingFeatureCategory -- https://gitlab.com/gitlab-org/gitlab/-/issues/581839
+ 
+ # Files attachments
+-gem 'carrierwave', '~> 1.3', feature_category: :shared # rubocop:todo Gemfile/MissingFeatureCategory -- https://gitlab.com/gitlab-org/gitlab/-/issues/581839
++gem 'carrierwave', '~> 2.2', '>= 2.2.7', feature_category: :shared # rubocop:todo Gemfile/MissingFeatureCategory -- https://gitlab.com/gitlab-org/gitlab/-/issues/581839
++gem 'ssrf_filter', '~> 1.0', '< 1.1.0', feature_category: :shared # carrierwave 2.x allows ssrf_filter 1.2+, which trips config/initializers/ssrf_filter_patch.rb
+ gem 'mini_magick', '~> 4.12', feature_category: :shared # rubocop:todo Gemfile/MissingFeatureCategory -- https://gitlab.com/gitlab-org/gitlab/-/issues/581839
+ gem 'marcel', '~> 1.0.4', feature_category: :shared # rubocop:todo Gemfile/MissingFeatureCategory -- https://gitlab.com/gitlab-org/gitlab/-/issues/581839
+ 
+@@ -740,7 +741,7 @@ gem 'lru_redux', feature_category: :importers
  # `config/initializers/mail_starttls_patch.rb` has also been patched to
  # fix STARTTLS handling until https://github.com/mikel/mail/pull/1536 is
  # released.
@@ -41,18 +175,91 @@ diff --git a/Gemfile b/Gemfile
  gem 'mail-smtp_pool', '~> 0.1.0', path: 'gems/mail-smtp_pool', require: false, feature_category: :notifications
  
  gem 'microsoft_graph_mailer', '~> 0.1.0', path: 'vendor/gems/microsoft_graph_mailer',
-diff --git a/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec b/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
---- a/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
-+++ b/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
-@@ -18,7 +18,7 @@
- 
-   spec.version = '0.0.0'
- 
--  spec.add_runtime_dependency 'devise', '~> 4.0'
-+  spec.add_runtime_dependency 'devise', '>= 4.0', '< 6'
-   spec.add_runtime_dependency 'devise-two-factor', '~> 6.4.0'
- 
-   spec.add_development_dependency 'activemodel', '~> 7.0', '< 8'
+diff --git a/config/initializers/carrierwave_performance_patch.rb b/config/initializers/carrierwave_performance_patch.rb
+deleted file mode 100644
+--- a/config/initializers/carrierwave_performance_patch.rb
++++ /dev/null
+@@ -1,47 +0,0 @@
+-# frozen_string_literal: true
+-
+-require "carrierwave/uploader/url"
+-
+-if Gem::Version.create(CarrierWave::VERSION) >= Gem::Version.create('2.0')
+-  raise ScriptError,
+-    "CarrierWave was upgraded to #{CarrierWave::VERSION} and this patch is not required anymore"
+-end
+-
+-# rubocop: disable Style/GuardClause
+-module CarrierWave
+-  module Uploader
+-    module Url
+-      ##
+-      # === Parameters
+-      #
+-      # [Hash] optional, the query params (only AWS)
+-      #
+-      # === Returns
+-      #
+-      # [String] the location where this file is accessible via a url
+-      #
+-      def url(options = {})
+-        if file.respond_to?(:url)
+-          tmp_url = file.method(:url).arity == 0 ? file.url : file.url(options)
+-
+-          return tmp_url if tmp_url.present?
+-        end
+-
+-        if file.respond_to?(:path)
+-          path = encode_path(file.path.sub(File.expand_path(root), ''))
+-
+-          if host = asset_host
+-            if host.respond_to? :call
+-              "#{host.call(file)}#{path}"
+-            else
+-              "#{host}#{path}"
+-            end
+-          else
+-            (base_path || "") + path
+-          end
+-        end
+-      end
+-    end
+-  end
+-end
+-# rubocop: enable Style/GuardClause
+diff --git a/config/initializers/carrierwave_store_after_save_patch.rb b/config/initializers/carrierwave_store_after_save_patch.rb
+new file mode 100644
+--- /dev/null
++++ b/config/initializers/carrierwave_store_after_save_patch.rb
+@@ -0,0 +1,28 @@
++# frozen_string_literal: true
++
++# CarrierWave 2.x runs the store callback from after_commit. CarrierWave 1.3.4, which
++# GitLab's models and FileStoreMounter were written against, ran it from after_save:
++# they skip the :save, :after store callback, and the default path records the object
++# store in an after_save hook that runs after the store. Restore the 1.3.4 timing so
++# those callbacks and that ordering keep working. Remove once GitLab's models are
++# ported to after_commit store.
++module CarrierWaveStoreAfterSavePatch
++  def mount_uploader(column, uploader = nil, options = {}, &block)
++    super
++    restore_store_after_save(column)
++  end
++
++  def mount_uploaders(column, uploader = nil, options = {}, &block)
++    super
++    restore_store_after_save(column)
++  end
++
++  private
++
++  def restore_store_after_save(column)
++    skip_callback :commit, :after, :"store_#{column}!"
++    after_save :"store_#{column}!"
++  end
++end
++
++ActiveRecord::Base.singleton_class.prepend(CarrierWaveStoreAfterSavePatch)
 diff --git a/config/initializers/devise_dynamic_password_length_validation.rb b/config/initializers/devise_dynamic_password_length_validation.rb
 deleted file mode 100644
 --- a/config/initializers/devise_dynamic_password_length_validation.rb
@@ -97,3 +304,15 @@ deleted file mode 100644
 -    validates :password, length: { maximum: proc { password_length.max }, minimum: proc { password_length.min } }, allow_blank: true
 -  end
 -end
+diff --git a/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec b/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
+--- a/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
++++ b/vendor/gems/devise-pbkdf2-encryptable/devise-pbkdf2-encryptable.gemspec
+@@ -18,7 +18,7 @@ Gem::Specification.new do |spec|
+ 
+   spec.version = '0.0.0'
+ 
+-  spec.add_runtime_dependency 'devise', '~> 4.0'
++  spec.add_runtime_dependency 'devise', '>= 4.0', '< 6'
+   spec.add_runtime_dependency 'devise-two-factor', '~> 6.4.0'
+ 
+   spec.add_development_dependency 'activemodel', '~> 7.0', '< 8'
