@@ -43,8 +43,9 @@ The operator exposes three subcommands, each corresponding to a component:
 
 ### Deploy to Kubernetes using Helm
 
-First follow the
-[authentication instructions for DHI in Kubernetes](https://docs.docker.com/dhi/how-to/k8s/#authentication).
+First create the `external-secrets` namespace and follow the
+[authentication instructions for DHI in Kubernetes](https://docs.docker.com/dhi/how-to/use/#create-an-image-pull-secret)
+to create the `registry-credentials` pull secret in that namespace.
 
 Add the official External Secrets Operator Helm chart repo:
 
@@ -52,16 +53,21 @@ Add the official External Secrets Operator Helm chart repo:
 $ helm repo add external-secrets https://charts.external-secrets.io
 ```
 
-The External Secrets Operator deploys three components (controller, webhook, and cert-controller), so all three image
-references must point to the DHI image:
+This example installs chart `3.0.0`. Set the DHI tag explicitly for the controller, webhook, and cert-controller: the
+chart defaults to `v3.0.0`, but the DHI tag is `3.0.0`. Both Helm examples use the DHI image's nonroot UID, `65532`.
 
 ```
-$ helm upgrade --install external-secrets external-secrets/external-secrets \
-   -n external-secrets --create-namespace \
+$ helm install external-secrets external-secrets/external-secrets \
+   -n external-secrets \
+   --version 3.0.0 \
    --set image.repository=dhi.io/external-secrets \
+   --set-string image.tag=3.0.0 \
    --set webhook.image.repository=dhi.io/external-secrets \
+   --set-string webhook.image.tag=3.0.0 \
    --set certController.image.repository=dhi.io/external-secrets \
-   --set "imagePullSecrets[0].name=registry-credentials"
+   --set-string certController.image.tag=3.0.0 \
+   --set securityContext.runAsUser=65532,webhook.securityContext.runAsUser=65532,certController.securityContext.runAsUser=65532 \
+   --set "global.imagePullSecrets[0].name=registry-credentials"
 ```
 
 Verify the deployment:
@@ -74,16 +80,31 @@ You should see three pods running: the controller, the webhook, and the cert-con
 
 ### Upgrade an existing Helm deployment to DHI
 
-If you already have the External Secrets Operator deployed with the upstream image, update your Helm values to use the
-DHI image. All three components must be updated:
+To swap images without upgrading the operator, look up the installed chart version:
 
 ```
+$ helm list -n external-secrets --filter '^external-secrets$'
+```
+
+Set `chart_version` to the installed chart version and `dhi_tag` to a published DHI tag matching the running operator
+version. For example, use `2.15.0` for both on a default chart `2.15.0` release, or `3.0.0` for both on a default chart
+`3.0.0` release. If your existing values set `global.repository` or a component's `image.flavour`, clear those overrides
+as part of the swap so they don't override the DHI repository or add a suffix to the tag.
+
+```
+$ chart_version='<installed-chart-version>'
+$ dhi_tag='<matching-dhi-image-tag>'
 $ helm upgrade external-secrets external-secrets/external-secrets \
    -n external-secrets \
+   --version "$chart_version" --reuse-values \
    --set image.repository=dhi.io/external-secrets \
+   --set-string "image.tag=$dhi_tag" \
    --set webhook.image.repository=dhi.io/external-secrets \
+   --set-string "webhook.image.tag=$dhi_tag" \
    --set certController.image.repository=dhi.io/external-secrets \
-   --set "imagePullSecrets[0].name=registry-credentials"
+   --set-string "certController.image.tag=$dhi_tag" \
+   --set securityContext.runAsUser=65532,webhook.securityContext.runAsUser=65532,certController.securityContext.runAsUser=65532 \
+   --set "global.imagePullSecrets[0].name=registry-credentials"
 ```
 
 Verify all three components are using the DHI image:
@@ -91,6 +112,10 @@ Verify all three components are using the DHI image:
 ```
 $ kubectl get deployment -n external-secrets -o jsonpath='{range .items[*]}{.metadata.name}: {.spec.template.spec.containers[0].image}{"\n"}{end}'
 ```
+
+Plan any upgrade from 2.x to 3.x separately. Follow the
+[upstream 3.0 migration guide](https://external-secrets.io/latest/guides/migration-3.0/) first: Kubernetes rejects the
+3.0 CRD update if `v1beta1` is still recorded in `status.storedVersions`.
 
 ## Common External Secrets Operator use cases
 
