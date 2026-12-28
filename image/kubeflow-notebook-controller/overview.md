@@ -1,9 +1,14 @@
 ## About Kubeflow Notebook Controller
 
-The Kubeflow Notebook Controller is a Kubernetes controller that reconciles `kubeflow.org/v1` `Notebook` custom
-resources into a StatefulSet and a Service for each notebook server. This image packages the controller from the
-upstream [kubeflow/notebooks](https://github.com/kubeflow/notebooks) project, release v1.11.1, as a Docker Hardened
-Image. It ships runtime, dev, and FIPS variants.
+This image packages controller managers from the upstream [kubeflow/notebooks](https://github.com/kubeflow/notebooks)
+project as Docker Hardened Images. It publishes two major lines under the same image name:
+
+- **1.x** (release v1.11.1) is the Notebook controller. It reconciles `kubeflow.org/v1` `Notebook` custom resources into
+  a StatefulSet and a Service for each notebook server.
+- **2.x** (release v2.0.0) is the Workspaces controller. It reconciles `kubeflow.org` `Workspace` custom resources,
+  which use `WorkspaceKind` definitions, into a StatefulSet and a Service for each workspace.
+
+Each line ships runtime, dev, FIPS, and FIPS dev variants.
 
 ## About Docker Hardened Images
 

@@ -12,6 +12,10 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 
 ## Start a Kubeflow Notebook Controller image
 
+The examples from here through
+[Non-hardened images vs. Docker Hardened Images](#non-hardened-images-vs-docker-hardened-images) use the 1.x Notebook
+controller. For the 2.x Workspaces controller, see [Workspaces controller (2.x)](#workspaces-controller-2x).
+
 The controller runs as a controller-manager. The entrypoint is `/manager`, the image has no default command, and the
 working directory is `/`. The controller needs a Kubernetes cluster with the `Notebook` CRD and RBAC rules before it can
 reconcile anything, so the local check below prints the available flags with `--help`:
@@ -144,6 +148,30 @@ configMapGenerator:
 The `-fips` and `-fips-dev` tags, such as `1.11.1-debian13-fips` and `1.11.1-alpine3.24-fips`, are FIPS builds. They use
 the Go FIPS 140-3 module and an OpenSSL FIPS provider on the operating system. The image metadata declares
 `fips-compliant: true` and `stig-certified: true`. Use these tags when your environment requires FIPS-compliant builds.
+
+## Workspaces controller (2.x)
+
+The `2.x` tags run the upstream Workspaces controller. Use them only if you run Kubeflow Workspaces, which is defined by
+the `kubeflow.org` `Workspace` and `WorkspaceKind` custom resources. Follow the
+[upstream deployment guide](https://www.kubeflow.org/docs/components/workspaces/operator-guides/deployment-guide/) to
+configure the cluster.
+
+Examples:
+
+- Runtime, Debian: `dhi.io/kubeflow-notebook-controller:2.0.0-debian13`
+- Runtime, Alpine: `dhi.io/kubeflow-notebook-controller:2.0.0-alpine3.24`
+
+The floating `2` tag points to the Debian 13 image.
+
+Before you start the controller, install the `workspaces.kubeflow.org` and `workspacekinds.kubeflow.org` CRDs from the
+upstream `workspaces/controller/manifests/kustomize/base/crd` directory at the `v2.0.0` tag. The controller also needs
+RBAC rules for Workspaces, StatefulSets, and Services, as the upstream manifests provide.
+
+The controller runs as `/manager`, the same entrypoint as the 1.x line, with uid and gid 65532. It exposes `8080/tcp`
+for metrics and `8081/tcp` for health probes.
+
+The controller serves validating webhooks on `9443/tcp` by default. Provision serving certificates through the upstream
+cert-manager configuration before starting the controller.
 
 ## Image variants
 
