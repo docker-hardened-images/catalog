@@ -15,9 +15,9 @@ request a fraction of a GPU. The KAI Scheduler operator deploys it when cluster 
 run this image as part of a KAI Scheduler installation rather than on its own. Upstream documentation is at
 https://github.com/kai-scheduler/KAI-scheduler.
 
-Use the image line that matches your KAI Scheduler release: `0.19`, `0.18`, `0.16`, `0.14`, or `0.12`. The tags
-`0.19.0`, `0.19`, and `0` are the Debian 13 runtime image. Alpine 3.24 tags carry `-alpine3.24`, for example
-`0.19.0-alpine3.24`.
+Use the image line that matches your KAI Scheduler release: `0.22`, `0.19`, `0.18`, `0.16`, `0.14`, or `0.12`. The tags
+`0.22.0`, `0.22`, and `0` are the Debian 13 runtime image. Alpine 3.24 tags carry `-alpine3.24`, for example
+`0.22.0-alpine3.24`.
 
 ## Start a kai-scheduler-nodescaleadjuster image
 
@@ -60,7 +60,7 @@ The `kai-scale-adjust` namespace and the scaling pod service account (`--scaling
 | `--scaling-pod-service-account`  | Service account for scaling pods. Default `scaling-pod`.                                     |
 | `--gpu-memory-to-fraction-ratio` | Ratio used to convert GPU memory requests to GPU fractions. Default `0.1`.                   |
 | `--leader-elect`                 | Enables leader election when you run more than one replica.                                  |
-| `--fips-only`                    | Sets `GODEBUG=fips140=only` on scaling pods. Available on `0.18` and `0.19` only.            |
+| `--fips-only`                    | Sets `GODEBUG=fips140=only` on scaling pods. Available on `0.18`, `0.19`, and `0.22` only.   |
 
 ## Common kai-scheduler-nodescaleadjuster use cases
 
@@ -181,8 +181,9 @@ kubectl apply -f gpu-fraction-demo.yaml
 kubectl -n kai-scale-adjust get pods
 ```
 
-The scaling pod is named `<namespace>-<pod>`, here `default-gpu-fraction-demo`, and requests one whole `nvidia.com/gpu`
-so the cluster autoscaler adds a GPU node. The controller deletes it when the original pod is scheduled or deleted.
+On `0.22`, the scaling pod is named `scaling.<namespace>.<pod>`, here `scaling.default.gpu-fraction-demo` (on earlier
+lines, `<namespace>-<pod>`, such as `default-gpu-fraction-demo`). It requests one whole `nvidia.com/gpu` so the cluster
+autoscaler adds a GPU node. The controller deletes it when the original pod is scheduled or deleted.
 
 ### Read the metrics
 
