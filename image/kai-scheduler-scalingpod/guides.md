@@ -15,9 +15,9 @@ fraction of a GPU. The scaling pod requests whole `nvidia.com/gpu` devices so th
 node, and the node scale adjuster deletes it when it's no longer needed. You don't run this image yourself: you point
 KAI Scheduler at it. Upstream documentation is at https://github.com/kai-scheduler/KAI-scheduler.
 
-Use the image line that matches your KAI Scheduler release: `0.19`, `0.18`, `0.16`, `0.14`, or `0.12`. For example, use
-`0.19.2` with chart `v0.19.2`. The tags `0.19.2`, `0.19`, and `0` are the Debian 13 runtime image. Alpine 3.24 tags
-carry `-alpine3.24`, for example `0.19.2-alpine3.24`.
+Use the image line that matches your KAI Scheduler release: `0.22`, `0.19`, `0.18`, `0.16`, `0.14`, or `0.12`. For
+example, use `0.22.0` with chart `v0.22.0`. The tags `0.22.0`, `0.22`, and `0` are the Debian 13 runtime image. Alpine
+3.24 tags carry `-alpine3.24`, for example `0.22.0-alpine3.24`.
 
 ## Start a kai-scheduler-scalingpod image
 
@@ -25,7 +25,7 @@ The program reads no flags, environment variables, files, or network, prints not
 entrypoint is `/workspace/app`, the same as upstream, and the image sets no command.
 
 ```bash
-docker run --rm dhi.io/kai-scheduler-scalingpod:0.19.2
+docker run --rm dhi.io/kai-scheduler-scalingpod:0.22.0
 echo $?
 ```
 
@@ -41,7 +41,7 @@ filesystem policies. The `-dev` tags run as root. Use a runtime tag for scaling 
 The KAI Scheduler operator reads the scaling pod image from the `kai-config` Config resource (`configs.kai.scheduler`),
 in `spec.nodeScaleAdjuster.args.scalingPodImage`. The chart renders that image's `repository` from `global.registry`,
 the registry of every KAI component, so chart values alone can't point only the scaling pod at `dhi.io`. Patch
-`kai-config` after you install. These steps use chart `v0.19.2`.
+`kai-config` after you install. These steps use chart `v0.22.0`.
 
 1. Create the scaling pod namespace and a pull secret for `dhi.io` in it. Scaling pods have no pull secret of their own.
    The operator adds the secrets named in `global.imagePullSecrets` to the `kai-scale-adjust` service account that the
@@ -59,7 +59,7 @@ the registry of every KAI component, so chart values alone can't point only the 
 
    ```bash
    helm upgrade -i kai-scheduler oci://ghcr.io/kai-scheduler/kai-scheduler/kai-scheduler \
-     --version v0.19.2 --namespace kai-scheduler --create-namespace \
+     --version v0.22.0 --namespace kai-scheduler --create-namespace \
      --set global.clusterAutoscaling=true \
      --set 'global.imagePullSecrets[0].name=dhi-pull-secret'
    ```
@@ -68,7 +68,7 @@ the registry of every KAI component, so chart values alone can't point only the 
 
    ```bash
    kubectl patch configs.kai.scheduler kai-config --type merge \
-     -p '{"spec":{"nodeScaleAdjuster":{"args":{"scalingPodImage":{"repository":"dhi.io","name":"kai-scheduler-scalingpod","tag":"0.19.2"}}}}}'
+     -p '{"spec":{"nodeScaleAdjuster":{"args":{"scalingPodImage":{"repository":"dhi.io","name":"kai-scheduler-scalingpod","tag":"0.22.0"}}}}}'
    ```
 
 1. Check that the operator passes the image to the node scale adjuster:
@@ -78,7 +78,7 @@ the registry of every KAI component, so chart values alone can't point only the 
      -o jsonpath='{.spec.template.spec.containers[0].args}'
    ```
 
-   The output includes `"--scaling-pod-image","dhi.io/kai-scheduler-scalingpod:0.19.2"`. Scaling pods created after this
+   The output includes `"--scaling-pod-image","dhi.io/kai-scheduler-scalingpod:0.22.0"`. Scaling pods created after this
    use the new image.
 
 Every `helm upgrade` re-applies the chart's settings to `kai-config` and switches the scaling pods back to the upstream
@@ -97,7 +97,7 @@ not a pullable image, so always set it:
 ```yaml
 args:
   - --scaling-pod-image
-  - dhi.io/kai-scheduler-scalingpod:0.19.2
+  - dhi.io/kai-scheduler-scalingpod:0.22.0
 ```
 
 Scaling pods use the service account named by `--scaling-pod-service-account` (default `scaling-pod`) in the
@@ -112,9 +112,9 @@ kubectl -n kai-scale-adjust patch serviceaccount scaling-pod \
 ### Match the FIPS mode
 
 Patching `kai-config` sets the tag exactly as written, and `--scaling-pod-image` takes a full image reference. When KAI
-Scheduler runs with FIPS images, use the `-fips` tag, for example `0.19.2-fips` or `0.19.2-alpine3.24-fips`. FIPS images
-are selected by `global.fipsMode` set to `on` or `only` on charts `0.18` and `0.19`, and by `global.fips=true` on chart
-`0.16`.
+Scheduler runs with FIPS images, use the `-fips` tag, for example `0.22.0-fips` or `0.22.0-alpine3.24-fips`. FIPS images
+are selected by `global.fipsMode` set to `on` or `only` on charts `0.18`, `0.19`, and `0.22`, and by `global.fips=true`
+on chart `0.16`.
 
 With `global.fipsMode=only`, the operator runs the node scale adjuster with `--fips-only`, which sets
 `GODEBUG=fips140=only,tlsmlkem=0` on each scaling pod. The program performs no cryptography and exits with status `0` in
