@@ -5,9 +5,9 @@ image: dhi.io/pkg-vllm-openai
 variant: runtime
 tags:
   - vllm-openai-0.34-cuda13.0-python3.12-0.34.0
-  - vllm-openai-0.34-cuda13.0-python3.12-0.34.0-r21
+  - vllm-openai-0.34-cuda13.0-python3.12-0.34.0-r22
   - vllm-openai-0.34-cuda13.0-python3.12-0.34.0-debian13
-  - vllm-openai-0.34-cuda13.0-python3.12-0.34.0-r21-debian13
+  - vllm-openai-0.34-cuda13.0-python3.12-0.34.0-r22-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -31,7 +31,8 @@ vars:
   PYTORCH_PACKAGE_NAME: pytorch-2.14-cuda13.0-python3.12
   PYTORCH_PACKAGE_VERSION: 2.14.0-3
   PYTORCH_VERSION: 2.14.0
-  REL: "21"
+  REL: "22"
+  RUNAI_MODEL_STREAMER_REQUIREMENT: runai-model-streamer[s3,gcs,azure]>=0.15.7
   SEMVER_MAJOR_MINOR_VERSION: "0.34"
   SEMVER_MAJOR_VERSION: "0"
   SEMVER_VERSION: 0.34.0
@@ -68,6 +69,7 @@ contents:
           - coreutils
           - findutils
           - gawk
+          - grep
           - gzip
           - libffi8
           - libpython-3.12-dev=3.12.16-11
@@ -120,6 +122,9 @@ contents:
             torch
             torchaudio
             torchvision
+            triton
+            nvidia-cuda-runtime
+            nvidia-cuda-nvrtc
             EOF
         - name: build vllm environment
           privileged: true
@@ -146,6 +151,76 @@ contents:
             uv pip install --python "${VENV}/bin/python" \
               'pillow==13.0.0' \
               'urllib3==2.8.0' # CVE-2026-97687 CVE-2026-97688 CVE-2026-97689; pillow CVE-2026-112390 through CVE-2026-112902, CVE-2026-96636 through CVE-2026-96778, GHSA-78g4-xqwv-q3g8
+        - name: bump python dependencies
+          uses: python/bump@v1
+          work-dir: ${source.dir}
+          privileged: true
+          with:
+            bumps: patch/python-bumps.json
+            mode: env
+            python: ${target.dir}/usr/lib/vllm-openai
+            verify: none
+        - name: check resolved python dependencies
+          runs: |
+            set -eux -o pipefail
+
+            "${target.dir}/usr/lib/vllm-openai/bin/python" -I - "runai-model-streamer[s3,gcs,azure]>=0.15.7" << 'PY'
+            from collections import deque
+            from importlib.metadata import distributions
+            from sys import argv
+
+            from packaging.requirements import Requirement
+            from packaging.specifiers import SpecifierSet
+            from packaging.utils import canonicalize_name
+
+            installed = {}
+            for dist in distributions():
+                installed.setdefault(canonicalize_name(dist.metadata["Name"]), dist)
+
+            vllm_exceptions = {
+                Requirement("transformers>=5.16.1,<5.23.0"): SpecifierSet(">=5.25.0"),
+                Requirement("setuptools>=78.1.1,<81.0.0; python_version > '3.11'"): SpecifierSet(">=83.0.0"),
+            }
+            errors = []
+            pending = deque((name, "") for name in installed)
+            contexts = set(pending)
+            checked = set()
+
+            def check_requirement(name, requirement):
+                dependency_name = canonicalize_name(requirement.name)
+                dependency = installed.get(dependency_name)
+                if dependency is None:
+                    errors.append(f"{name} requires {requirement}, but it is not installed")
+                    return
+                if not requirement.specifier.contains(dependency.version, prereleases=True):
+                    allowed = vllm_exceptions.get(requirement) if name == "vllm" else None
+                    message = f"{name} requires {requirement}, but {dependency.version} is installed"
+                    if allowed is not None and allowed.contains(dependency.version):
+                        print(f"Documented exception: {message}")
+                    else:
+                        errors.append(message)
+                for extra in sorted(requirement.extras):
+                    context = (dependency_name, canonicalize_name(extra))
+                    if context not in contexts:
+                        contexts.add(context)
+                        pending.append(context)
+
+            check_requirement("package definition", Requirement(argv[1]))
+            while pending:
+                name, extra = pending.popleft()
+                for text in installed[name].requires or ():
+                    requirement = Requirement(text)
+                    if requirement.marker and not requirement.marker.evaluate({"extra": extra}):
+                        continue
+                    key = (name, requirement)
+                    if key not in checked:
+                        checked.add(key)
+                        check_requirement(name, requirement)
+
+            if errors:
+                raise SystemExit("\n".join(sorted(errors)))
+            print(f"Checked Python dependencies for {len(installed)} visible distributions")
+            PY
         - name: verify vllm dependency contract
           work-dir: ${source.dir}
           runs: |
@@ -243,9 +318,16 @@ contents:
               - deb
             license: Apache-2.0
             name: vllm-openai-0.34-cuda13.0-python3.12
-            rel: 21
+            rel: 22
             url: https://docs.vllm.ai/
             version: 0.34.0
+      paths:
+        - type: file
+          path: ${source.dir}/patch/python-bumps.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/vllm-openai/patch/python-bumps.json
 os-release:
   name: Docker Hardened Images (Debian)
   id: debian
