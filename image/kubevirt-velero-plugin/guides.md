@@ -26,13 +26,14 @@ plugin as a separate Deployment.
 
 Each plugin release line is built and tested against one Velero minor version. Use the matching line:
 
-| Velero version | Hardened Velero image | KubeVirt Velero Plugin image        | Velero plugin for AWS image         |
-| -------------- | --------------------- | ----------------------------------- | ----------------------------------- |
-| 1.18.x         | `dhi.io/velero:1.18`  | `dhi.io/kubevirt-velero-plugin:0.9` | `dhi.io/velero-plugin-for-aws:1.14` |
-| 1.16.x         | `dhi.io/velero:1.16`  | `dhi.io/kubevirt-velero-plugin:0.8` | `dhi.io/velero-plugin-for-aws:1.12` |
+| Velero version | Hardened Velero image | KubeVirt Velero Plugin image         | Velero plugin for AWS image         |
+| -------------- | --------------------- | ------------------------------------ | ----------------------------------- |
+| 1.19.x         | `dhi.io/velero:1.19`  | `dhi.io/kubevirt-velero-plugin:0.10` | `dhi.io/velero-plugin-for-aws:1.15` |
+| 1.18.x         | `dhi.io/velero:1.18`  | `dhi.io/kubevirt-velero-plugin:0.9`  | `dhi.io/velero-plugin-for-aws:1.14` |
+| 1.16.x         | `dhi.io/velero:1.16`  | `dhi.io/kubevirt-velero-plugin:0.8`  | `dhi.io/velero-plugin-for-aws:1.12` |
 
-The bare `0` tag follows the newest plugin line (0.9). Pin `0.9` or `0.8` so that a new plugin line doesn't replace the
-one that matches your Velero server.
+The bare `0` tag follows the newest plugin line (0.10). Pin `0.10`, `0.9` or `0.8` so that a new plugin line doesn't
+replace the one that matches your Velero server.
 
 Velero also needs an object storage plugin, such as the AWS plugin in the table. The KubeVirt plugin only handles
 KubeVirt resources.
@@ -45,13 +46,13 @@ Your cluster must be able to pull images from `dhi.io` or from your mirror. See
 ### Install with the Velero CLI
 
 Pass the plugin image to `velero install` with `--plugins`, next to your object storage plugin. The following example
-installs the hardened Velero 1.18 server with the AWS plugin and the KubeVirt plugin. Replace the bucket, credentials
+installs the hardened Velero 1.19 server with the AWS plugin and the KubeVirt plugin. Replace the bucket, credentials
 file, and backup location settings with your own:
 
 ```bash
 velero install \
-  --image dhi.io/velero:1.18 \
-  --plugins dhi.io/velero-plugin-for-aws:1.14,dhi.io/kubevirt-velero-plugin:0.9 \
+  --image dhi.io/velero:1.19 \
+  --plugins dhi.io/velero-plugin-for-aws:1.15,dhi.io/kubevirt-velero-plugin:0.10 \
   --provider aws \
   --bucket velero-backups \
   --secret-file ./credentials-velero \
@@ -59,13 +60,13 @@ velero install \
 ```
 
 The `dhi.io/velero` image contains the `velero` CLI, so you can also run that command with
-`docker run --rm dhi.io/velero:1.18 velero install ...`. Mount your kubeconfig and credentials file into the container
+`docker run --rm dhi.io/velero:1.19 velero install ...`. Mount your kubeconfig and credentials file into the container
 when you do.
 
 To add the plugin to a Velero server that's already installed, run:
 
 ```bash
-velero plugin add dhi.io/kubevirt-velero-plugin:0.9
+velero plugin add dhi.io/kubevirt-velero-plugin:0.10
 ```
 
 Adding a plugin restarts the Velero server pod, so the command asks for confirmation. Add `--confirm` to skip the
@@ -79,12 +80,12 @@ chart's `plugins` volume mounted at `/target`. Add the KubeVirt plugin next to y
 ```yaml
 initContainers:
   - name: velero-plugin-for-aws
-    image: dhi.io/velero-plugin-for-aws:1.14
+    image: dhi.io/velero-plugin-for-aws:1.15
     volumeMounts:
       - mountPath: /target
         name: plugins
   - name: kubevirt-velero-plugin
-    image: dhi.io/kubevirt-velero-plugin:0.9
+    image: dhi.io/kubevirt-velero-plugin:0.10
     volumeMounts:
       - mountPath: /target
         name: plugins
@@ -103,9 +104,12 @@ velero plugin get
 ```
 
 The output lists the KubeVirt actions under names that start with `kubevirt-velero-plugin/`, such as
-`kubevirt-velero-plugin/backup-virtualmachine-action` and `kubevirt-velero-plugin/restore-vm-action`. The 0.9 line
-registers 12 actions and the 0.8 line registers 9. The 0.9 line adds `backup-pvc-action`,
-`backup-volumesnapshot-action`, and `restore-volumesnapshot-action`.
+`kubevirt-velero-plugin/backup-virtualmachine-action` and `kubevirt-velero-plugin/restore-vm-action`. The 0.10 line
+registers 19 actions, the 0.9 line registers 12, and the 0.8 line registers 9. The 0.9 line adds `backup-pvc-action`,
+`backup-volumesnapshot-action`, and `restore-volumesnapshot-action` to the 0.8 set. The 0.10 line keeps all 12 of the
+0.9 actions and adds seven: `backup-datasource-action`, `backup-virtualmachinetemplate-action`,
+`block-virtualmachinetemplate-action`, `restore-datasource-action`, `restore-virtualmachinebackup-action`,
+`restore-virtualmachinetemplate-action`, and `restore-virtualmachinetemplaterequest-action`.
 
 No other configuration is needed. With the plugin registered, Velero applies its actions to every backup and restore
 that includes KubeVirt resources. For example, the plugin skips virt-launcher pods on restore, and it backs up a running
@@ -140,7 +144,7 @@ that you own, run the container as your own user:
 
 ```bash
 mkdir plugins
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/plugins:/target" dhi.io/kubevirt-velero-plugin:0.9
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/plugins:/target" dhi.io/kubevirt-velero-plugin:0.10
 ```
 
 The command exits with status `0` and leaves an executable `plugins/kubevirt-velero-plugin`. If nothing is mounted at
@@ -166,17 +170,17 @@ The initContainer writes only to `/target`, so it also works with `readOnlyRootF
 
 ### Dev variants
 
-Dev variants, such as `dhi.io/kubevirt-velero-plugin:0.9-dev`, run as root and add `bash` and the distribution's package
-manager (`apt` on Debian, `apk` on Alpine). They keep the same `cp-plugin` entrypoint. Use them to inspect the image
-with a shell, not in your Velero deployment:
+Dev variants, such as `dhi.io/kubevirt-velero-plugin:0.10-dev`, run as root and add `bash` and the distribution's
+package manager (`apt` on Debian, `apk` on Alpine). They keep the same `cp-plugin` entrypoint. Use them to inspect the
+image with a shell, not in your Velero deployment:
 
 ```bash
-docker run --rm --entrypoint bash dhi.io/kubevirt-velero-plugin:0.9-dev -c 'ls -l /plugins/'
+docker run --rm --entrypoint bash dhi.io/kubevirt-velero-plugin:0.10-dev -c 'ls -l /plugins/'
 ```
 
 ### FIPS variants
 
-The `-fips` variants, such as `dhi.io/kubevirt-velero-plugin:0.9-fips`, ship a plugin binary built with the Go FIPS
+The `-fips` variants, such as `dhi.io/kubevirt-velero-plugin:0.10-fips`, ship a plugin binary built with the Go FIPS
 140-3 module, with FIPS mode on by default. The module is compiled into the plugin binary, so it moves with the binary
 into the Velero server container. The plugin's TLS connections to the Kubernetes API use the Go FIPS module, no matter
 which Velero server image runs the plugin. No extra configuration is needed.
