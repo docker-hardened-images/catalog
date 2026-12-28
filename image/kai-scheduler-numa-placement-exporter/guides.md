@@ -17,14 +17,15 @@ runs as a DaemonSet, reads the kubelet podresources socket and the node's sysfs 
 pod's exclusive CPUs landed on into the pod annotation `kai.scheduler/numa-placement-observed`. KAI's NUMA plugin reads
 that annotation. The exporter opens no ports and logs to stderr.
 
-Use the tag line of your KAI Scheduler release: `0.19` for KAI v0.19.x, `0.18` for v0.18.x, and `0.16` for v0.16.x.
+Use the tag line of your KAI Scheduler release: `0.22` for KAI v0.22.x, `0.19` for v0.19.x, `0.18` for v0.18.x, and
+`0.16` for v0.16.x.
 
-- Debian 13 tags: `0.19`, `0.19.0` and `0.19.0-debian13`. Only the 0.19 line also publishes `0`.
-- Alpine 3.24 tags: `0.19-alpine3.24` and `0.19.0-alpine3.24`.
-- Variants append `-dev`, `-fips` or `-fips-dev`, for example `0.19-fips` or `0.19.0-alpine3.24-fips-dev`.
-- The Debian 13 tags also come in KAI's own tag form, such as `v0.19.0`, `v0.19.0-dev`, `v0.19.0-fips` and
-  `v0.19.0-fips-dev` (and `v0.18.8`, `v0.16.18` for the other lines). These match the tag KAI's Helm chart resolves, so
-  you can keep that tag and change only where the image comes from. Alpine tags have no `v` form.
+- Debian 13 tags: `0.22`, `0.22.0` and `0.22.0-debian13`. Only the 0.22 line also publishes `0`.
+- Alpine 3.24 tags: `0.22-alpine3.24` and `0.22.0-alpine3.24`.
+- Variants append `-dev`, `-fips` or `-fips-dev`, for example `0.22-fips` or `0.22.0-alpine3.24-fips-dev`.
+- The Debian 13 tags also come in KAI's own tag form, such as `v0.22.0`, `v0.22.0-dev`, `v0.22.0-fips` and
+  `v0.22.0-fips-dev` (and `v0.19.0`, `v0.18.8`, `v0.16.18` for the other lines). These match the tag KAI's Helm chart
+  resolves, so you can keep that tag and change only where the image comes from. Alpine tags have no `v` form.
 
 Outside a cluster the exporter has nothing to read, so it only prints its flags:
 
