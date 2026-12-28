@@ -12,22 +12,23 @@ For the examples, you must first use `docker login dhi.io` to authenticate to th
 
 ### Image tags
 
-The tags below are for the 0.19 line, which matches KAI Resource Management v0.19.1.
+The tags below are for the 0.22 line, which matches KAI Resource Management v0.22.0.
 
 | Tag                    | Base        | Variant                |
 | ---------------------- | ----------- | ---------------------- |
-| `0.19`                 | Debian 13   | Runtime                |
-| `0.19-dev`             | Debian 13   | Build-time (dev)       |
-| `0.19-fips`            | Debian 13   | Runtime, FIPS          |
-| `0.19-fips-dev`        | Debian 13   | Build-time (dev), FIPS |
-| `0.19-alpine`          | Alpine 3.24 | Runtime                |
-| `0.19-alpine-dev`      | Alpine 3.24 | Build-time (dev)       |
-| `0.19-alpine-fips`     | Alpine 3.24 | Runtime, FIPS          |
-| `0.19-alpine-fips-dev` | Alpine 3.24 | Build-time (dev), FIPS |
+| `0.22`                 | Debian 13   | Runtime                |
+| `0.22-dev`             | Debian 13   | Build-time (dev)       |
+| `0.22-fips`            | Debian 13   | Runtime, FIPS          |
+| `0.22-fips-dev`        | Debian 13   | Build-time (dev), FIPS |
+| `0.22-alpine`          | Alpine 3.24 | Runtime                |
+| `0.22-alpine-dev`      | Alpine 3.24 | Build-time (dev)       |
+| `0.22-alpine-fips`     | Alpine 3.24 | Runtime, FIPS          |
+| `0.22-alpine-fips-dev` | Alpine 3.24 | Build-time (dev), FIPS |
 
-Patch version tags such as `0.19.1` and `0.19.1-fips` point to the same images. The 0.18 line publishes the same
-variants under the `0.18` prefix, for example `0.18`, `0.18.10-fips` or `0.18-alpine`. Only the 0.19 line also publishes
-the `0` tags. Use the line that matches the KAI Resource Management release you run.
+Patch version tags such as `0.22.0` and `0.22.0-fips` point to the same images. The major tags `0`, `0-alpine` and their
+variants also point to the 0.22 line. The 0.19 and 0.18 lines publish the same variants under the `0.19` and `0.18`
+prefixes, for example `0.19`, `0.19.3-fips` or `0.18-alpine`. Use the line that matches the KAI Resource Management
+release you run.
 
 ## Start a KAI Resource Management project controller image
 
@@ -56,10 +57,11 @@ mounts them.
 
 ### Use the image in a KAI Resource Management installation
 
-The chart's `projectController.image` values select the image the operator deploys for the project controller. Use Helm
-3 for a fresh install of either chart line (verified with Helm 3.19.0). On Helm 4, creating the default NodePool fails
-with a `service "nodepool-controller" not found` webhook error before the project controller rolls out. Create a pull
-secret for `dhi.io`, then install the chart with the image overrides:
+The examples in this section install the 0.19 line: chart version `0.19.1` and image tag `0.19`. The chart's
+`projectController.image` values select the image the operator deploys for the project controller. Use Helm 3 for a
+fresh install of either chart line (verified with Helm 3.19.0). On Helm 4, creating the default NodePool fails with a
+`service "nodepool-controller" not found` webhook error before the project controller rolls out. Create a pull secret
+for `dhi.io`, then install the chart with the image overrides:
 
 ```bash
 kubectl create namespace kai-resource-management
@@ -198,7 +200,7 @@ image or debug a problem, not to run the controller:
 docker run --rm --entrypoint bash dhi.io/kai-resource-management-project-controller:0.19-dev -c 'id; ls -l /workspace'
 ```
 
-Use a runtime tag, such as `0.19`, `0.19-fips` or `0.19-alpine`, in the cluster.
+Use a runtime tag, such as `0.22`, `0.22-fips` or `0.22-alpine`, in the cluster.
 
 ## Non-hardened images vs. Docker Hardened Images
 
