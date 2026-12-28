@@ -103,7 +103,12 @@ HADOOP_ROOTS="$H/com/fasterxml/jackson/annotation $H/com/fasterxml/jackson/core
     $H/com/fasterxml/jackson/databind $H/com/google/common $H/com/google/thirdparty
     $T/com/google/common $T/com/google/thirdparty $H/org/apache/commons/configuration2
     $H/org/apache/commons/io $H/org/apache/commons/lang3 $H/org/apache/commons/text
-    $H/org/apache/kerby"
+    $H/org/apache/kerby $H/org/jline"
+# The JLine 3.9.0 bundle's metadata for the uber jar and the jna and jansi
+# terminals, which are not relocated (see reshade/pom.xml) and so have no
+# classes left to describe.
+JLINE_DROPS="META-INF/maven/org.jline/jline META-INF/maven/org.jline/jline-terminal-jna
+    META-INF/maven/org.jline/jline-terminal-jansi"
 
 # hadoop-client-runtime, checked against the hadoop-client-api of the same
 # release (Hadoop's own classes, the callers of everything shaded here).
@@ -112,7 +117,7 @@ HADOOP_ROOTS="$H/com/fasterxml/jackson/annotation $H/com/fasterxml/jackson/core
 #          with the commons-io, lang3 and text releases it is built against,
 #          and kerby 2.0.3. Its jackson-core multi-release entries were never
 #          relocated and the manifest is not Multi-Release, so they are dead
-#          2.18.6 classes; drop them.
+#          2.18.6 classes; drop them. JLine 3.9.0 becomes 3.30.15.
 #   3.3.6: the same set at older releases, plus jetty 9.4.51, beanutils 1.9.4,
 #          nimbus-jose-jwt 9.8.1 (its shaded tree holds the json-smart 1.3.2
 #          classes, so json-smart's metadata goes with it), commons-compress
@@ -132,14 +137,14 @@ spec_hadoop_client_runtime() {
             patch_one "$jar" "${RESHADE}/reshade-1-hadoop.jar" "$H/ $T/" "$HADOOP_ROOTS" \
                 "META-INF/versions/11/com/fasterxml/jackson/core
                  META-INF/versions/17/com/fasterxml/jackson/core
-                 META-INF/versions/21/com/fasterxml/jackson/core" \
+                 META-INF/versions/21/com/fasterxml/jackson/core $JLINE_DROPS" \
                 "$api"
             ;;
         3.3.6)
             patch_one "$jar" "${RESHADE}/reshade-1-hadoop336.jar" "$H/ $T/" \
                 "$HADOOP_ROOTS $H/org/eclipse/jetty $H/org/apache/commons/beanutils $H/com/nimbusds
                  $H/org/apache/commons/compress $H/org/apache/avro" \
-                "META-INF/maven/net.minidev" \
+                "META-INF/maven/net.minidev $JLINE_DROPS" \
                 "$api"
             ;;
         *)
