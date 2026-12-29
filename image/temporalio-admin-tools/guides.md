@@ -369,7 +369,7 @@ POSTGRES_USER=temporal
 
 TEMPORAL_VERSION=1.32
 TEMPORAL_UI_VERSION=2.61
-TEMPORAL_ADMIN_TOOLS_VERSION=1.32
+TEMPORAL_ADMIN_TOOLS_VERSION=1.33
 ```
 
 **For hardened images that are FIPS and STIG compliant (env-dhi-fips):**
@@ -389,7 +389,7 @@ POSTGRES_USER=temporal
 
 TEMPORAL_VERSION=1.32-fips
 TEMPORAL_UI_VERSION=2.61-fips
-TEMPORAL_ADMIN_TOOLS_VERSION=1.32-fips
+TEMPORAL_ADMIN_TOOLS_VERSION=1.33-fips
 
 # Used by the image tests for the FIPS admin tools
 GODEBUG=fips140=on,tlsmlkem=0
@@ -490,7 +490,7 @@ spec:
     spec:
       containers:
       - name: admin-tools
-        image: dhi.io/temporalio-admin-tools:1.32
+        image: dhi.io/temporalio-admin-tools:1.33
         env:
         - name: TEMPORAL_ADDRESS
           value: "temporal-frontend:7233"
