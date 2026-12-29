@@ -1,40 +1,29 @@
-Description: Return the http.Head error from HttpFileExists instead of reading a nil response.
-Origin: DHI-internal (helmfile v1.9.0 reads head.StatusCode before checking err)
-Base-Tree: git https://github.com/helmfile/helmfile.git 5e73b9c886cac5edcf134cedae113b2d0f48689c
-Forwarded: no (opening the upstream issue is a maintainer follow-up, see the package README)
-Verify: test argocd_lovely_plugin_test.go::TestHelmfileRemoteHeadErrorIsReported
-Drop-When: never: no released helmfile version handles the http.Head error in HttpFileExists; recheck on each helmfile bump
+Subject: Close Helmfile HEAD response bodies on non-2xx responses
+Origin: DHI-internal (remaining cleanup from the Helmfile v1.9.0 patch)
+Base-Tree: git https://github.com/helmfile/helmfile.git d1ee2c6d5ad1ccc96dd9b0d31c9c9cb1aeb9d010
+Forwarded: no (the earlier upstream change covers only the request error)
+Verify: test testdata/helmfile_remote_head_test.go::TestDHIHTTPFileExistsClosesNonSuccessResponse
+Drop-When: never: no known release closes the body before rejecting non-2xx; recheck on each Helmfile bump
 
-HttpFileExists runs before every plain https:// remote values, bases or state
-file download. At the base tree it dereferences the response before looking at
-the error, so any transport failure (DNS, refused connection, rejected TLS
-handshake) panics with a nil pointer dereference instead of reporting the
-error. The change returns the error http.Head already produced and only then
-defers the body close. The 2xx check and its message are unchanged, so the
-success path and the non-2xx error text are what upstream returns; the body of
-a non-2xx response is now also closed.
+Helmfile v1.10.0 already returns the HEAD request error before reading the
+response. Defer the close immediately after that guard so both the 2xx and
+non-2xx paths release the response body without changing the status check or
+its error message.
 
 --- a/pkg/remote/remote.go
 +++ b/pkg/remote/remote.go
-@@ -734,14 +734,17 @@
- 
- func HttpFileExists(path string) error {
- 	head, err := http.Head(path)
--	statusOK := head.StatusCode >= 200 && head.StatusCode < 300
--	if !statusOK {
--		return fmt.Errorf("%s is not exists: head request get http code %d", path, head.StatusCode)
-+	if err != nil {
-+		return err
+@@ -760,11 +760,11 @@ func HttpFileExists(path string) error {
+ 		return err
  	}
- 	defer func() {
- 		_ = head.Body.Close()
- 	}()
--	return err
-+	statusOK := head.StatusCode >= 200 && head.StatusCode < 300
-+	if !statusOK {
-+		return fmt.Errorf("%s is not exists: head request get http code %d", path, head.StatusCode)
-+	}
-+	return nil
++	defer func() {
++		_ = head.Body.Close()
++	}()
+ 	statusOK := head.StatusCode >= 200 && head.StatusCode < 300
+ 	if !statusOK {
+ 		return fmt.Errorf("%s is not exists: head request get http code %d", path, head.StatusCode)
+ 	}
+-	defer func() {
+-		_ = head.Body.Close()
+-	}()
+ 	return err
  }
- 
- // stripSubdirSelector removes the helmfile "@<file>" selector from a remote
