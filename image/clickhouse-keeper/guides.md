@@ -80,6 +80,25 @@ Use the `mntr` four-letter-word command to get detailed cluster health metrics:
 echo mntr | nc localhost 2181
 ```
 
+## Upgrade to ClickHouse Keeper 26.12
+
+The packaged `/etc/clickhouse-keeper/keeper_config.xml` in 26.12 reads Raft logs, snapshots, and data from
+`/var/lib/clickhouse-keeper/coordination` instead of `/var/lib/clickhouse/coordination`. With the 26.12 packaged config,
+Keeper can start with empty state if the volume is still mounted only at the old path.
+
+If you use the packaged config, stop Keeper and back up the existing coordination directory before upgrading. Choose one
+of these options before starting 26.12:
+
+- Keep the existing volume mounted at its old path. Mount an explicit config that keeps the old `log_storage_path`,
+  `snapshot_storage_path`, and `data_storage_path` values, and pass it with `--config-file`.
+- Use the 26.12 packaged config. Move the entire existing `coordination` directory to
+  `/var/lib/clickhouse-keeper/coordination` on persistent storage, or remount the existing volume at
+  `/var/lib/clickhouse-keeper` if `coordination` is at the volume root. Make sure the Keeper user can write to the
+  migrated directory and files, and select the packaged config with
+  `--config-file=/etc/clickhouse-keeper/keeper_config.xml`.
+
+If you already use the custom config shown above, keep that config and its volume mount unchanged.
+
 ## Non-hardened images vs Docker Hardened Images
 
 ### Key differences
