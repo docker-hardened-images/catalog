@@ -1,0 +1,67 @@
+Subject: frontend: use the locked fflate browser module for Three.js loaders
+Origin: DHI-internal (DHI dependency alignment)
+CVE: CVE-2026-45820
+Base-Tree: git https://github.com/go-gitea/gitea e6ebf1e5bc01b3221743a1cd0615cf37d7dc8f03
+Verify: cmd `corepack pnpm exec vite build` expect "Verified Three.js loaders bundle fflate 0.8.3"
+Forwarded: not-needed (the redirect uses the DHI pnpm override)
+Drop-When: never: remove once the viewer's Three.js no longer bundles an affected vendored fflate
+
+The viewer's pnpm override updates its npm dependency, but Three.js imports its own vendored copy by relative path.
+Resolve that import to the same locked browser entry without modifying the installed dependency tree.
+
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -3,6 +3,7 @@
+ import {sharedPlugins, vueDefines} from './tools/shared.ts';
+ import {licensePlugin, wrap} from 'rolldown-license-plugin';
+ import {readFileSync, writeFileSync, mkdirSync, unlinkSync, globSync} from 'node:fs';
++import {createRequire} from 'node:module';
+ import path, {basename, join, parse} from 'node:path';
+ import {env} from 'node:process';
+ import tailwindcss from 'tailwindcss';
+@@ -191,3 +192,37 @@
++function threeFflatePlugin(): Plugin {
++  const loaders = new Set(['3MFLoader.js', 'AMFLoader.js']);
++  const redirected = new Set<string>();
++  const threeAddons = '/node_modules/three/examples/jsm/';
++  let fixedModule: string | undefined;
++  return {
++    name: 'dhi-three-fflate',
++    enforce: 'pre',
++    apply: 'build',
++    async resolveId(source, importer) {
++      if (!importer?.includes(threeAddons) || !source.endsWith('/libs/fflate.module.js')) return null;
++      const viewer = createRequire(import.meta.url).resolve('online-3d-viewer');
++      const {version} = createRequire(viewer)('fflate/package.json');
++      if (version !== '0.8.3') this.error(`Recheck Three.js fflate redirect for ${version}`);
++      const resolved = await this.resolve('fflate/browser', viewer, {skipSelf: true});
++      if (!resolved || resolved.external) this.error('Cannot resolve the locked fflate browser module');
++      fixedModule = resolved.id;
++      redirected.add(basename(importer));
++      return resolved;
++    },
++    generateBundle(_, bundle) {
++      const bundled = new Set(Object.values(bundle).flatMap((output) =>
++        output.type === 'chunk' ? Object.keys(output.modules) : []));
++      if (!fixedModule || !bundled.has(fixedModule) ||
++          [...loaders].some((loader) => !redirected.has(loader) ||
++            ![...bundled].some((id) => id.endsWith(`${threeAddons}loaders/${loader}`))) ||
++          [...bundled].some((id) => id.endsWith(`${threeAddons}libs/fflate.module.js`))) {
++        this.error('Expected 3MF and AMF loaders to use the locked fflate browser module, not the vendored copy');
++      }
++      console.log('Verified Three.js loaders bundle fflate 0.8.3');
++    },
++  };
++}
++
+ // Filter out legacy font formats from CSS, keeping only woff2
+ function filterCssUrlPlugin(): Plugin {
+   return {
+@@ -298,6 +333,7 @@
+   },
+   define: vueDefines,
+   plugins: [
++    threeFflatePlugin(),
+     iifePlugin('iife.ts'),
+     iifePlugin('external-render-helper.ts'),
+     viteDevServerPortPlugin(),
