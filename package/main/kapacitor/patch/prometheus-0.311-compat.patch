@@ -1,0 +1,481 @@
+Subject: Port kapacitor scraper and static discovery to the prometheus v0.311 API
+Origin: DHI-internal (build compatibility shim for the kapacitor package)
+Description: Adapt services/scraper and services/static_discovery to prometheus v0.311.3 so the go/bump pin that carries the CVE fixes compiles against kapacitor v1.8.9 sources.
+Base-Tree: tarball https://proxy.golang.org/github.com/influxdata/kapacitor/@v/v1.8.9.zip sha256:376af8f93a9c415d1a60f1ef7d05717da0892ec274dc60ba292ce1eafe2da429 path=.
+Verify: test services/scraper/service_test.go::TestService_ScrapeDefaultPortsAndBlacklist
+Forwarded: not-needed (DHI build environment shim only)
+Drop-When: never: kapacitor v1.8.9 source is written against the prometheus v0.52.1 API and the package pins v0.311.3; the patch goes away only with a kapacitor version that targets the v0.311 API
+CVE: CVE-2026-42151
+
+kapacitor v1.8.9 was written against prometheus v0.52.1. The v0.311 line changed the storage appender interface, moved the scrape and discovery managers to *slog.Logger, and removed discovery.StaticProvider. The patch keeps kapacitor's Diagnostic logger by adapting it to slog, makes the new appender methods no-ops like the existing ones, and runs the static discovery test through discovery.StaticConfig. The v0.311 scrape manager also reads scrape configs only from a config that config.Load validated, so the scraper builds its config by loading an empty config and validating each scrape config against its global config, which fills the defaults the manager needs. Earlier prometheus versions read a scrape target that sent no Content-Type as text, so the scraper sets the text fallback protocol to keep that behaviour. The scraper also explicitly negotiates underscore escaping, the exporter default when the old scraper did not request an escaping scheme, to preserve measurement names used by TICKscripts.
+
+The adapter checks job-name uniqueness before assigning the generated configs. Prometheus v0.311 checks names while loading YAML, so it does not see jobs added programmatically after loading the empty config. A live update validates and queues the candidate scrape config before publishing the scraper configs that Append uses for blacklist filtering.
+
+Prometheus v0.311 no longer adds default HTTP and HTTPS ports to discovery addresses. Add the ports through target relabeling before Prometheus derives the default instance label, so literal blacklist entries and TICKscript tag matches keep working. Explicit ports and explicit instance labels are unchanged.
+
+--- a/services/scraper/config.go
++++ b/services/scraper/config.go
+@@ -103,6 +103,12 @@
+ 		// Match the behavior of earlier prometheus versions, which always
+ 		// requested gzip compressed responses.
+ 		EnableCompression: true,
++		// Earlier prometheus versions read a scrape target that sent no
++		// Content-Type as text. v0.311 rejects it unless a fallback is set.
++		ScrapeFallbackProtocol: config.PrometheusText0_0_4,
++		// Preserve the exporter default before the scraper negotiated escaping.
++		// Kapacitor uses the exported metric name as the measurement name.
++		MetricNameEscapingScheme: model.EscapeUnderscores,
+ 		HTTPClientConfig: config2.HTTPClientConfig{
+ 			BasicAuth: &config2.BasicAuth{
+ 				Username: c.Username,
+--- a/services/scraper/discoverer.go
++++ b/services/scraper/discoverer.go
+@@ -1,7 +1,9 @@
+ package scraper
+ 
+ import (
++	"context"
+ 	"fmt"
++	"log/slog"
+ 
+ 	"github.com/go-kit/log"
+ 	"github.com/prometheus/client_golang/prometheus"
+@@ -9,6 +11,46 @@
+ 	"github.com/prometheus/prometheus/discovery"
+ )
+ 
++// slogFromKit adapts a go-kit style logger, such as the scraper Diagnostic, to
++// the *slog.Logger that Prometheus now requires. A nil logger discards output.
++func slogFromKit(l log.Logger) *slog.Logger {
++	if l == nil {
++		return slog.New(slog.DiscardHandler)
++	}
++	return slog.New(kitHandler{l: l})
++}
++
++// kitHandler forwards slog records as key/value pairs to a go-kit logger.
++type kitHandler struct {
++	l     log.Logger
++	attrs []interface{}
++}
++
++func (h kitHandler) Enabled(context.Context, slog.Level) bool { return true }
++
++func (h kitHandler) Handle(_ context.Context, r slog.Record) error {
++	kv := make([]interface{}, 0, len(h.attrs)+4+2*r.NumAttrs())
++	kv = append(kv, "level", r.Level.String(), "msg", r.Message)
++	kv = append(kv, h.attrs...)
++	r.Attrs(func(a slog.Attr) bool {
++		kv = append(kv, a.Key, a.Value.Any())
++		return true
++	})
++	return h.l.Log(kv...)
++}
++
++func (h kitHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
++	kv := make([]interface{}, 0, len(h.attrs)+2*len(attrs))
++	kv = append(kv, h.attrs...)
++	for _, a := range attrs {
++		kv = append(kv, a.Key, a.Value.Any())
++	}
++	return kitHandler{l: h.l, attrs: kv}
++}
++
++// WithGroup is a no-op: group names are not flattened into keys.
++func (h kitHandler) WithGroup(string) slog.Handler { return h }
++
+ // Discoverer represents a service that discovers hosts to scrape
+ type Discoverer interface {
+ 	// Service returns the service type of the Discoverer
+@@ -34,7 +76,7 @@
+ 		return nil, nil, fmt.Errorf("failed to register %s discovery metrics: %w", sd.Name(), err)
+ 	}
+ 	d, err := sd.NewDiscoverer(discovery.DiscovererOptions{
+-		Logger:  logger,
++		Logger:  slogFromKit(logger),
+ 		Metrics: metrics,
+ 	})
+ 	if err != nil {
+--- a/services/scraper/service.go
++++ b/services/scraper/service.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"fmt"
++	"log/slog"
+ 	"math"
+ 	"sync"
+ 	"sync/atomic"
+@@ -18,6 +19,7 @@
+ 	"github.com/prometheus/prometheus/model/histogram"
+ 	"github.com/prometheus/prometheus/model/labels"
+ 	"github.com/prometheus/prometheus/model/metadata"
++	"github.com/prometheus/prometheus/model/relabel"
+ 	"github.com/prometheus/prometheus/scrape"
+ 	"github.com/prometheus/prometheus/storage"
+ )
+@@ -118,13 +120,13 @@
+ 
+ 	var ctxScrape context.Context
+ 	ctxScrape, s.cancelScrape = context.WithCancel(context.Background())
+-	s.discoveryManager = discovery.NewManager(ctxScrape, d, reg, sdMetrics, discovery.Name("discoveryScrapeManager"))
++	s.discoveryManager = discovery.NewManager(ctxScrape, slogFromKit(d), reg, sdMetrics, discovery.Name("discoveryScrapeManager"))
+ 	if s.discoveryManager == nil {
+ 		s.cancelScrape()
+ 		return nil, fmt.Errorf("failed to create discovery manager")
+ 	}
+ 	scrapemanagerLock.Lock()
+-	s.scrapeManager, err = scrape.NewManager(nil, d, &appendable{&ServiceAppenderAdapter{s}}, reg)
++	s.scrapeManager, err = scrape.NewManager(nil, slogFromKit(d), nil, &appendable{&ServiceAppenderAdapter{s}}, nil, reg)
+ 	scrapemanagerLock.Unlock()
+ 	if err != nil {
+ 		s.cancelScrape()
+@@ -146,9 +148,12 @@
+ 	s.updating = make(chan *config.Config, 100)
+ 	s.closing = make(chan struct{})
+ 
+-	pairs := s.pairs()
+-	conf := s.prom(pairs)
+-	err := s.scrapeManager.ApplyConfig(conf)
++	pairs := s.pairs(s.loadConfigs())
++	conf, err := s.prom(pairs)
++	if err != nil {
++		return err
++	}
++	err = s.scrapeManager.ApplyConfig(conf)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -309,11 +314,22 @@
+ }
+ 
+ // conforms to Appender interface
+-func (s *ServiceAppenderAdapter) AppendCTZeroSample(storage.SeriesRef, labels.Labels, int64, int64) (storage.SeriesRef, error) {
+-	// We don't support created timestamps
++func (s *ServiceAppenderAdapter) AppendSTZeroSample(storage.SeriesRef, labels.Labels, int64, int64) (storage.SeriesRef, error) {
++	// We don't support start timestamps
++	return 0, nil
++}
++
++// conforms to Appender interface
++func (s *ServiceAppenderAdapter) AppendHistogramSTZeroSample(storage.SeriesRef, labels.Labels, int64, int64, *histogram.Histogram, *histogram.FloatHistogram) (storage.SeriesRef, error) {
++	// We don't support start timestamps for native histograms
+ 	return 0, nil
+ }
+ 
++// conforms to Appender interface
++func (s *ServiceAppenderAdapter) SetOptions(*storage.AppendOptions) {
++	// We don't support append options
++}
++
+ // conforms to Appender interface, but we don't support transactions
+ func (s *ServiceAppenderAdapter) Rollback() error {
+ 	return nil
+@@ -358,32 +374,77 @@
+ 		}
+ 	}
+ 
+-	s.storeConfigs(configs)
+ 	if s.open {
+-		pairs := s.pairs()
+-		conf := s.prom(pairs)
++		pairs := s.pairs(configs)
++		conf, err := s.prom(pairs)
++		if err != nil {
++			return err
++		}
+ 		select {
+ 		case <-s.closing:
+ 			return fmt.Errorf("error writing configuration to closed scraper")
+ 		case s.updating <- conf:
+ 		}
+ 	}
++	s.storeConfigs(configs)
+ 	return nil
+ }
+ 
+-// prom assumes service is locked
+-func (s *Service) prom(pairs []Pair) *config.Config {
+-	conf := &config.Config{
+-		GlobalConfig:  config.DefaultGlobalConfig,
+-		ScrapeConfigs: make([]*config.ScrapeConfig, len(pairs)),
+-	}
++var defaultScrapePortRelabels = []relabel.Config{
++	defaultScrapePortRelabel("(?:http)?", "80"),
++	defaultScrapePortRelabel("https", "443"),
++}
++
++func defaultScrapePortRelabel(scheme, port string) relabel.Config {
++	rule := relabel.DefaultRelabelConfig
++	rule.SourceLabels = model.LabelNames{model.SchemeLabel, model.AddressLabel}
++	rule.Regex = relabel.MustNewRegexp(scheme + `;([^:\[\]]+|\[[^\[\]]+\])`)
++	rule.TargetLabel = model.AddressLabel
++	rule.Replacement = "${1}:" + port
++	return rule
++}
+ 
++// prom assumes service is locked
++func (s *Service) prom(pairs []Pair) (*config.Config, error) {
++	scfgs := make([]*config.ScrapeConfig, len(pairs))
+ 	for i, pair := range pairs {
+ 		sc := pair.Scraper.Prom()
+ 		pair.Discoverer.Prom(sc)
+-		conf.ScrapeConfigs[i] = sc
++		// Restore the old default-port handling after discovery's rules and
++		// before Prometheus derives instance from __address__. Leave any
++		// explicit instance alone, as well as addresses that already have a port.
++		for _, rule := range defaultScrapePortRelabels {
++			// Each scrape config needs its own copy: validation mutates the rule.
++			sc.RelabelConfigs = append(sc.RelabelConfigs, &rule)
++		}
++		scfgs[i] = sc
+ 	}
+-	return conf
++	return loadedConfig(scfgs)
++}
++
++// loadedConfig returns a prometheus config holding scfgs that the scrape
++// manager accepts. The manager reads scrape configs only from a config that
++// config.Load validated, and scrape configs built in code get their defaults
++// only from Validate, so the config is loaded from empty and each scrape
++// config is validated against its global config.
++func loadedConfig(scfgs []*config.ScrapeConfig) (*config.Config, error) {
++	conf, err := config.Load("", slog.New(slog.DiscardHandler))
++	if err != nil {
++		return nil, fmt.Errorf("failed to load prometheus defaults: %w", err)
++	}
++	// The YAML loader checked only the empty config, not these jobs.
++	jobNames := make(map[string]struct{}, len(scfgs))
++	for _, sc := range scfgs {
++		if err := sc.Validate(conf.GlobalConfig); err != nil {
++			return nil, fmt.Errorf("invalid scrape config %q: %w", sc.JobName, err)
++		}
++		if _, exists := jobNames[sc.JobName]; exists {
++			return nil, fmt.Errorf("found multiple scrape configs with job name %q", sc.JobName)
++		}
++		jobNames[sc.JobName] = struct{}{}
++	}
++	conf.ScrapeConfigs = scfgs
++	return conf, nil
+ }
+ 
+ // Commit applies the configuration to the scraper
+@@ -394,8 +455,11 @@
+ 		return nil
+ 	}
+ 
+-	pairs := s.pairs()
+-	conf := s.prom(pairs)
++	pairs := s.pairs(s.loadConfigs())
++	conf, err := s.prom(pairs)
++	if err != nil {
++		return err
++	}
+ 	select {
+ 	case <-s.closing:
+ 		return fmt.Errorf("error writing configuration to closed registry")
+@@ -466,9 +530,9 @@
+ }
+ 
+ // pairs returns all named pairs of scrapers and discoverers from registry must be locked
+-func (s *Service) pairs() []Pair {
++func (s *Service) pairs(configs []Config) []Pair {
+ 	pairs := []Pair{}
+-	for _, scr := range s.loadConfigs() {
++	for _, scr := range configs {
+ 		if !scr.Enabled {
+ 			continue
+ 		}
+@@ -489,5 +553,5 @@
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 
+-	return s.pairs()
++	return s.pairs(s.loadConfigs())
+ }
+--- a/services/scraper/service_test.go
++++ b/services/scraper/service_test.go
+@@ -10,16 +10,18 @@
+ 	"github.com/prometheus/common/model"
+ 	"github.com/prometheus/prometheus/config"
+ 	"github.com/prometheus/prometheus/discovery/file"
++	"github.com/prometheus/prometheus/discovery/targetgroup"
+ 	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/scrape"
+ )
+ 
+-type fileDiscoverer struct{}
++type fileDiscoverer string
+ 
+-func (fileDiscoverer) Service() string   { return "file-discovery" }
+-func (fileDiscoverer) ServiceID() string { return "id" }
+-func (fileDiscoverer) Prom(c *config.ScrapeConfig) {
++func (fileDiscoverer) Service() string     { return "file-discovery" }
++func (d fileDiscoverer) ServiceID() string { return string(d) }
++func (d fileDiscoverer) Prom(c *config.ScrapeConfig) {
+ 	sd := file.DefaultSDConfig
+-	sd.Files = []string{"/nonexistent/*.json"}
++	sd.Files = []string{"/nonexistent/" + string(d) + "/*.json"}
+ 	c.ServiceDiscoveryConfigs = append(c.ServiceDiscoveryConfigs, &sd)
+ }
+ 
+@@ -44,7 +46,10 @@
+ 
+ func TestService_PromIsValid(t *testing.T) {
+ 	s := &Service{}
+-	conf := s.prom([]Pair{{Discoverer: fileDiscoverer{}, Scraper: newConfig("a")}})
++	conf, err := s.prom([]Pair{{Discoverer: fileDiscoverer("id"), Scraper: newConfig("a")}})
++	if err != nil {
++		t.Fatal(err)
++	}
+ 
+ 	// The scrape manager rejects the whole config if this fails.
+ 	scfgs, err := conf.GetScrapeConfigs()
+@@ -66,6 +71,127 @@
+ 	}
+ }
+ 
++func TestService_ScrapeDefaultPortsAndBlacklist(t *testing.T) {
++	for _, tt := range []struct {
++		name, address, scheme, instance, wantHost, wantInstance string
++	}{
++		{name: "http", address: "metrics.example", wantHost: "metrics.example:80", wantInstance: "metrics.example:80"},
++		{name: "https via discovery", address: "metrics.example", scheme: "https", wantHost: "metrics.example:443", wantInstance: "metrics.example:443"},
++		{name: "explicit port", address: "metrics.example:9100", wantHost: "metrics.example:9100", wantInstance: "metrics.example:9100"},
++		{name: "explicit instance", address: "metrics.example", instance: "custom", wantHost: "metrics.example:80", wantInstance: "custom"},
++		{name: "IPv6", address: "[2001:db8::1]", wantHost: "[2001:db8::1]:80", wantInstance: "[2001:db8::1]:80"},
++		{name: "IPv6 explicit port", address: "[2001:db8::1]:9100", wantHost: "[2001:db8::1]:9100", wantInstance: "[2001:db8::1]:9100"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			w := &pointsWriter{}
++			s := &Service{PointsWriter: w}
++			c := newConfig("job")
++			s.storeConfigs([]Config{c})
++			conf, err := s.prom([]Pair{{Discoverer: fileDiscoverer("id"), Scraper: c}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			targetLabels := model.LabelSet{model.AddressLabel: model.LabelValue(tt.address)}
++			if tt.scheme != "" {
++				targetLabels[model.SchemeLabel] = model.LabelValue(tt.scheme)
++			}
++			if tt.instance != "" {
++				targetLabels[model.InstanceLabel] = model.LabelValue(tt.instance)
++			}
++			b := labels.NewBuilder(labels.EmptyLabels())
++			targets, failures := scrape.TargetsFromGroup(&targetgroup.Group{
++				Targets: []model.LabelSet{targetLabels},
++			}, conf.ScrapeConfigs[0], nil, b)
++			if len(failures) != 0 || len(targets) != 1 {
++				t.Fatalf("got %d scrape targets and errors %v, want one target without errors", len(targets), failures)
++			}
++			if got := targets[0].URL().Host; got != tt.wantHost {
++				t.Errorf("scrape URL host = %q, want %q", got, tt.wantHost)
++			}
++			b.Reset(targets[0].Labels(b))
++			b.Set(model.MetricNameLabel, "up")
++			sampleLabels := b.Labels()
++			if _, err := s.Append(0, sampleLabels, 1500, 1); err != nil {
++				t.Fatal(err)
++			}
++			if len(w.points) != 1 {
++				t.Fatalf("got %d emitted points, want 1", len(w.points))
++			}
++			if got := w.points[0].Tags()[model.InstanceLabel]; got != tt.wantInstance {
++				t.Errorf("emitted instance tag = %q, want %q", got, tt.wantInstance)
++			}
++			c.Blacklist = []string{tt.wantInstance}
++			s.storeConfigs([]Config{c})
++			if _, err := s.Append(0, sampleLabels, 2500, 1); err != nil {
++				t.Fatal(err)
++			}
++			if len(w.points) != 1 {
++				t.Errorf("blacklist %q failed to drop the next sample", tt.wantInstance)
++			}
++		})
++	}
++}
++
++func TestService_PromRejectsDuplicateJobNames(t *testing.T) {
++	first, second := fileDiscoverer("first"), fileDiscoverer("second")
++	a, b := newConfig("job"), newConfig("job")
++	a.DiscoverService, a.DiscoverID = first.Service(), first.ServiceID()
++	b.DiscoverService, b.DiscoverID = second.Service(), second.ServiceID()
++
++	s := &Service{discoverers: []Discoverer{first, second}}
++	pairs := s.pairs([]Config{a, b})
++	if len(pairs) != 2 {
++		t.Fatalf("got %d scraper/discoverer pairs, want 2", len(pairs))
++	}
++	conf, err := s.prom(pairs)
++	const want = `found multiple scrape configs with job name "db|rp|job"`
++	if conf != nil || err == nil || err.Error() != want {
++		t.Fatalf("got config=%t, err=%v; want no config and error %q", conf != nil, err, want)
++	}
++}
++
++func TestService_UpdateRejectsDuplicateJobsWithoutChangingBlacklist(t *testing.T) {
++	first, second := fileDiscoverer("first"), fileDiscoverer("second")
++	current := newConfig("job")
++	current.DiscoverService, current.DiscoverID = first.Service(), first.ServiceID()
++	current.Blacklist = []string{"previous:9100"}
++
++	s, err := NewService([]Config{current}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	w := &pointsWriter{}
++	s.PointsWriter = w
++	s.discoverers = []Discoverer{first, second}
++	t.Cleanup(func() { _ = s.Close() })
++	if err := s.Open(); err != nil {
++		t.Fatal(err)
++	}
++
++	candidate := current
++	candidate.Blacklist = []string{"candidate:9100"}
++	duplicate := candidate
++	duplicate.DiscoverService, duplicate.DiscoverID = second.Service(), second.ServiceID()
++	const want = `found multiple scrape configs with job name "db|rp|job"`
++	if err := s.Update([]interface{}{candidate, duplicate}); err == nil || err.Error() != want {
++		t.Fatalf("Update() error = %v, want %q", err, want)
++	}
++
++	for _, instance := range []string{"previous:9100", "candidate:9100"} {
++		_, err := s.Append(0, labels.FromStrings(
++			model.MetricNameLabel, "up",
++			model.JobLabel, encodeJobName(current.Database, current.RetentionPolicy, current.Name),
++			model.InstanceLabel, instance,
++		), 1500, 1)
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	if len(w.points) != 1 || w.points[0].Tags()[model.InstanceLabel] != "candidate:9100" {
++		t.Fatalf("got %d points (%v), want only candidate:9100", len(w.points), w.points)
++	}
++}
++
+ func TestService_NewService(t *testing.T) {
+ 	// Each service uses its own metrics registry, so creating more than one
+ 	// must not fail with duplicate metric registrations.
+--- a/services/static_discovery/service.go
++++ b/services/static_discovery/service.go
+@@ -127,13 +127,15 @@
+ 	}
+ 
+ 	sd := s.Configs[found].PromConfig()
+-	discoverer := &discovery.StaticProvider{TargetGroups: sd}
++	discoverer, err := sd.NewDiscoverer(discovery.DiscovererOptions{})
++	if err != nil {
++		return err
++	}
+ 
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	updates := make(chan []*targetgroup.Group)
+ 	go discoverer.Run(ctx, updates)
+ 
+-	var err error
+ 	select {
+ 	case _, ok := <-updates:
+ 		// Handle the case that a target provider exits and closes the channel

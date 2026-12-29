@@ -1,0 +1,46 @@
+Subject: Keep pre-v0.311 le and quantile label spelling in the vendored prometheus text parsers
+Origin: DHI-internal (build compatibility shim for the kapacitor package)
+Description: Stop the vendored prometheus v0.311.3 text and OpenMetrics parsers from rewriting classic histogram le and summary quantile values into OpenMetrics float form, so kapacitor's scraped tags keep the spelling they had at v0.52.1.
+Base-Tree: tarball https://proxy.golang.org/github.com/prometheus/prometheus/@v/v0.311.3.zip sha256:e2838c53e9f59896311917f5bbc8aa9a7db155cd7fc186e97237c9c2af35b39c path=github.com/prometheus/prometheus@v0.311.3
+Verify: cmd `patch --batch --forward --fuzz=0 -p1 --dry-run -d "$work" -i "$patch_file"` expect "checking file vendor/github.com/prometheus/prometheus/model/textparse/openmetricsparse.go"
+Forwarded: no (deliberate upstream canonicalisation; this DHI shim keeps the kapacitor tag contract)
+Drop-When: never: kapacitor's scraper contract and its TICKscripts match the pre-v0.311 le and quantile spelling; the shim goes away only when kapacitor accepts the canonical spelling
+
+Prometheus v0.311 always rewrites the le label of classic histograms and the quantile label of summaries with strconv-style OpenMetrics float formatting, so "1" becomes "1.0" and "0.50" becomes "0.5". The rewrite happens inside the text and OpenMetrics parsers, before the scrape appender sees the labels, so kapacitor cannot undo it afterwards. The patch replaces the two call sites with the raw label value. The normalisation function stays in place, unused, so the rest of the file is unchanged.
+
+To reproduce the two vendored files, run from the definitions repo root:
+
+    set -eu
+    patch_file="$PWD/package/main/kapacitor/patch/prometheus-0.311-label-spelling.patch"
+    work=$(mktemp -d)
+    module=github.com/prometheus/prometheus
+    curl -fsSL "https://proxy.golang.org/$module/@v/v0.311.3.zip" -o "$work/prometheus.zip"
+    echo "e2838c53e9f59896311917f5bbc8aa9a7db155cd7fc186e97237c9c2af35b39c  $work/prometheus.zip" | sha256sum -c
+    mkdir -p "$work/vendor/$module/model/textparse"
+    for parser in promparse.go openmetricsparse.go; do
+        unzip -p "$work/prometheus.zip" "$module@v0.311.3/model/textparse/$parser" > "$work/vendor/$module/model/textparse/$parser"
+    done
+    patch --batch --forward --fuzz=0 -p1 --dry-run -d "$work" -i "$patch_file"
+
+--- a/vendor/github.com/prometheus/prometheus/model/textparse/promparse.go
++++ b/vendor/github.com/prometheus/prometheus/model/textparse/promparse.go
+@@ -259,7 +259,7 @@
+ 		}
+ 		c := p.offsets[i+2] - p.start
+ 		d := p.offsets[i+3] - p.start
+-		value := normalizeFloatsInLabelValues(p.mtype, label, unreplace(s[c:d]))
++		value := unreplace(s[c:d])
+ 		p.builder.Add(label, value)
+ 	}
+ 
+--- a/vendor/github.com/prometheus/prometheus/model/textparse/openmetricsparse.go
++++ b/vendor/github.com/prometheus/prometheus/model/textparse/openmetricsparse.go
+@@ -240,7 +240,7 @@
+ 		}
+ 		c := p.offsets[i+2] - p.start
+ 		d := p.offsets[i+3] - p.start
+-		value := normalizeFloatsInLabelValues(p.mtype, label, unreplace(s[c:d]))
++		value := unreplace(s[c:d])
+ 		p.builder.Add(label, value)
+ 	}
+ 

@@ -4,9 +4,9 @@ image: dhi.io/pkg-kapacitor
 variant: runtime
 tags:
   - 1.8.9
-  - 1.8.9-r12
+  - 1.8.9-r13
   - 1.8.9-debian13
-  - 1.8.9-r12-debian13
+  - 1.8.9-r13-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -17,11 +17,13 @@ vars:
   GOLANG_VERSION: 1.26.12-4
   PACKAGE_NAME: kapacitor-1
   PACKAGE_SUFFIX: ""
-  REL: "12"
+  PROMETHEUS_VERSION: v0.311.3
+  REL: "13"
   RUSTC_VERSION: 1.101.0-0
   SEMVER_MAJOR_MINOR_VERSION: "1.8"
   SEMVER_MAJOR_VERSION: "1"
   SEMVER_VERSION: 1.8.9
+  SWAG_LOADING_VERSION: v0.31.0
   VERSION: 1.8.9
 contents:
   repositories:
@@ -88,6 +90,19 @@ contents:
               - go.opentelemetry.io/otel/sdk@v1.47.0
               - go.opentelemetry.io/otel/trace@v1.47.0
               - google.golang.org/grpc@v1.83.2
+        - name: record Go graph after strict pins
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            go list -mod=readonly -m -json all > "${source.dir}/go-graph-before-prometheus.json"
+        - name: update prometheus and its tidy dependency
+          uses: go/bump@v3
+          with:
+            deps:
+              - github.com/prometheus/prometheus@v0.311.3
+              - github.com/go-openapi/swag/loading@v0.31.0
+            downgrade: true
             download: true
         - name: sync vendor directory
           privileged: true
@@ -95,6 +110,27 @@ contents:
             set -eux -o pipefail
 
             go mod vendor
+            go list -mod=readonly -m -json all > "${source.dir}/go-graph-after-prometheus.json"
+        - name: verify Go module versions after vendoring
+          runs: |
+            set -eux -o pipefail
+
+            go run -mod=vendor "${source.dir}/helpers/verify-go-modules.go" \
+              "${source.dir}/go-graph-before-prometheus.json" \
+              "${source.dir}/go-graph-after-prometheus.json" \
+              vendor/modules.txt \
+              github.com/prometheus/prometheus@v0.311.3 \
+              github.com/go-openapi/swag/loading@v0.31.0
+        - name: patch prometheus 0.311 API
+          runs: |
+            set -eux -o pipefail
+
+            patch -p1 < ${source.dir}/patch/prometheus-0.311-compat.patch
+        - name: patch prometheus 0.311 label spelling
+          runs: |
+            set -eux -o pipefail
+
+            patch -p1 < ${source.dir}/patch/prometheus-0.311-label-spelling.patch
         - name: patch flux-core strict warnings
           runs: |
             set -eux -o pipefail
@@ -219,7 +255,7 @@ contents:
               - deb
             license: MIT
             name: kapacitor-1
-            rel: 12
+            rel: 13
             subpackages:
               - depends:
                   - libc6
@@ -242,11 +278,26 @@ contents:
           gid: 0
           source: package/main/kapacitor/patch/flux-core-strict-warnings.patch
         - type: file
+          path: ${source.dir}/patch/prometheus-0.311-compat.patch
+          uid: 0
+          gid: 0
+          source: package/main/kapacitor/patch/prometheus-0.311-compat.patch
+        - type: file
+          path: ${source.dir}/patch/prometheus-0.311-label-spelling.patch
+          uid: 0
+          gid: 0
+          source: package/main/kapacitor/patch/prometheus-0.311-label-spelling.patch
+        - type: file
           path: ${source.dir}/helpers/bin/cargo-wrapper.sh
           uid: 0
           gid: 0
           mode: "0755"
           source: package/main/kapacitor/bin/cargo-wrapper.sh
+        - type: file
+          path: ${source.dir}/helpers/verify-go-modules.go
+          uid: 0
+          gid: 0
+          source: package/main/kapacitor/testdata/verify-go-modules.go
 os-release:
   name: Docker Hardened Images (Debian)
   id: debian
