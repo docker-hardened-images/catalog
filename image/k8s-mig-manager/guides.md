@@ -1,14 +1,14 @@
 ## How to use this image
 
-All examples in this guide use the public image. If you've mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+The standard examples use the public image. If you've mirrored the repository for your own use (for example, to your
+Docker Hub namespace), update those commands to reference your mirror. FIPS deployments require an entitled mirror.
 
 For example:
 
 - Public image: `dhi.io/k8s-mig-manager:<tag>`
 - Mirrored image: `<your-namespace>/dhi-k8s-mig-manager:<tag>`
 
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+To pull the public image, first authenticate with `docker login dhi.io`.
 
 ### What's included in this K8s MIG Manager image
 
@@ -63,7 +63,7 @@ The operator's pods, including `nvidia-mig-manager`, run privileged with `hostPI
 your cluster enforces Pod Security Admission, label the operator's namespace with the `privileged` level as the
 [GPU Operator prerequisites](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/26.7/getting-started.html)
 describe; the `baseline` and `restricted` levels reject these pods. Create a pull secret for `dhi.io` in the namespace,
-then point the `migManager` values at this image:
+then point the `migManager` values at the standard image:
 
 ```bash
 $ helm repo add nvidia https://helm.ngc.nvidia.com/nvidia && helm repo update
@@ -76,13 +76,13 @@ $ helm upgrade --install gpu-operator nvidia/gpu-operator --version v26.7.3 \
   --set mig.strategy=mixed \
   --set migManager.repository=dhi.io \
   --set migManager.image=k8s-mig-manager \
-  --set migManager.version=<tag> \
+  --set migManager.version=0.15.2-debian13 \
   --set 'migManager.imagePullSecrets[0]=dhi-pull-secret'
 ```
 
-For a mirrored image, set `migManager.repository` to `<your-namespace>`, `migManager.image` to `dhi-k8s-mig-manager`,
-and create the secret for your registry. The operator runs the `nvidia-mig-manager` DaemonSet on MIG-capable GPU nodes.
-Check that it uses this image:
+For a mirrored standard image, set `migManager.repository` to `<your-namespace>`, `migManager.image` to
+`dhi-k8s-mig-manager`, and create and reference a pull secret for your registry. For FIPS, use the separate example
+below. The operator runs the `nvidia-mig-manager` DaemonSet on MIG-capable GPU nodes. Check that it uses this image:
 
 ```bash
 $ kubectl -n gpu-operator get daemonset nvidia-mig-manager \
@@ -161,10 +161,41 @@ The manager uses that file and doesn't generate a configuration.
   22.04 or Debian 12. Upstream's binary also runs on older hosts such as RHEL 8. Nodes where the GPU Operator installs
   the driver are not affected.
 - Upstream sets `SSL_CERT_FILE`, `OPENSSL_CONF`, `OPENSSL_MODULES` and `LD_LIBRARY_PATH=/lib/distroless/` from its base
-  image. This image doesn't set them and doesn't need them by default: the CA bundle is at
-  `/etc/ssl/certs/ca-certificates.crt`, the first path Go checks, `/lib/distroless/` doesn't exist in either image, and
-  NVML is loaded from the driver that the NVIDIA container runtime injects. A value that you set yourself still applies.
-  For example, the dynamic loader searches an `LD_LIBRARY_PATH` that you pass to the container.
+  image. The FIPS variants set the first three for their OpenSSL FIPS provider. The other variants don't set them and
+  don't need them by default: the CA bundle is at `/etc/ssl/certs/ca-certificates.crt`, the first path Go checks,
+  `/lib/distroless/` doesn't exist in either image, and NVML is loaded from the driver that the NVIDIA container runtime
+  injects. A value that you set yourself still applies. For example, the dynamic loader searches an `LD_LIBRARY_PATH`
+  that you pass to the container.
+
+## FIPS workload scope
+
+To deploy the FIPS variant with the GPU Operator, you must mirror the image using your Docker Hardened Images
+entitlement. Create a pull secret for the mirror in the `gpu-operator` namespace. Use this command in place of the
+standard Helm command above, replacing `<mirror-repository>` with the mirror's registry and namespace (for example,
+`docker.io/<your-namespace>`) and `<mirror-pull-secret>` with that secret's name. Changing only the tag leaves the chart
+pointing at `dhi.io` with the public registry's pull secret.
+
+```bash
+$ helm upgrade --install gpu-operator nvidia/gpu-operator --version v26.7.3 \
+  --namespace gpu-operator \
+  --set mig.strategy=mixed \
+  --set-string 'migManager.repository=<mirror-repository>' \
+  --set-string migManager.image=dhi-k8s-mig-manager \
+  --set-string migManager.version=0.15.2-debian13-fips \
+  --set-string 'migManager.imagePullSecrets[0]=<mirror-pull-secret>'
+```
+
+The manager, `nvidia-mig-parted` and `nvidia-ctk` use the Go FIPS module in its default FIPS mode, and OpenSSL loads its
+FIPS provider. The manager's Kubernetes API client negotiates FIPS-approved TLS cipher suites such as AES-GCM. It cannot
+connect to an API server that offers only ChaCha20-Poly1305.
+
+The FIPS workload includes the manager's CDI workflow (`CDI_ENABLED=true`), which uses `nvidia-ctk` to regenerate CDI
+specs and device nodes. The shipped legacy OCI `prestart` hook (`nvidia-container-runtime-hook`) is outside this scope:
+it can invoke `nvidia-container-cli`, which loads a non-FIPS build of `libnvidia-container`. Do not use the legacy hook
+path for workloads that require FIPS.
+
+The `fips-dev` variant's APT sources do not include the authenticated repository for the installed `-fips` packages, so
+`apt-get` in that variant cannot reinstall or upgrade them.
 
 ## Third-party notices
 
@@ -228,6 +259,10 @@ their tag.
   - Run as the root user
   - Include a shell and package manager
   - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
 
 To view the image variants and get more information about them, select the Tags tab for this repository, and then select
 a tag.
