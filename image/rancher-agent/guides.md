@@ -27,8 +27,8 @@ Rancher also runs the agent image for two short-lived workloads, which work unch
   cluster owns.
 
 Rancher deploys the agent of its own version. Use the hardened tag of the same version, for example `2.15.4` for Rancher
-v2.15.4. Tags exist for the 2.12, 2.13, 2.14 and 2.15 lines. The Debian-based tags also come in the upstream form, for
-example `v2.15.4`. The Alpine-based tags, for example `2.15.4-alpine`, do not.
+v2.15.4. Tags exist for the 2.12, 2.13, 2.14, 2.15 and 2.16 lines. The Debian-based tags also come in the upstream form,
+for example `v2.15.4`. The Alpine-based tags, for example `2.15.4-alpine`, do not.
 
 The entrypoint is the upstream `run.sh` script. On its own, without the variables Rancher sets, it stops with an error:
 
@@ -152,10 +152,11 @@ $ kubectl -n cattle-system get deployment cattle-cluster-agent \
 
 ### Air-gapped clusters: mirror the chart repositories
 
-The upstream image bundles a copy of Rancher's three chart repositories and falls back to it when it can't reach them.
-The hardened image doesn't, so the agent clones them from their URLs. A cluster that can't reach them can't install
-Rancher's system charts, `rancher-webhook` among them. Mirror the repositories to a Git server the cluster can reach,
-and give the agent their URLs.
+On 2.12 to 2.15, the upstream image bundles a copy of Rancher's three chart repositories and falls back to it when it
+can't reach them (from 2.16, upstream ships an empty `local-catalogs` directory populated at runtime by the
+`rancher-charts-copy` init container). The hardened image doesn't bundle the repositories, so the agent clones them from
+their URLs. A cluster that can't reach them can't install Rancher's system charts, `rancher-webhook` among them. Mirror
+the repositories to a Git server the cluster can reach, and give the agent their URLs.
 
 | ClusterRepo              | Upstream repository                     | Branch               | Variable                           |
 | ------------------------ | --------------------------------------- | -------------------- | ---------------------------------- |
@@ -232,17 +233,21 @@ $ kubectl get clusterrepos.catalog.cattle.io rancher-charts -o jsonpath='{.spec.
 - User: like upstream, every variant of the hardened image runs as root. The agent reads its credentials from a mount
   that only root can read, `run.sh` writes Rancher's CA certificate under `/etc/kubernetes/ssl/certs`, and the agent
   listens on ports 80 and 443.
-- Shell: runtime variants of the hardened image ship `bash`, because `run.sh` is a Bash script, along with the `git`,
-  `curl`, `jq`, `openssl` and `kubectl` that the agent and `run.sh` call.
-- Chart repositories: the upstream image bundles `rancher-charts`, `rancher-partner-charts` and `rancher-rke2-charts`
-  under `/var/lib/rancher-data/local-catalogs/v2`. The hardened image doesn't, and the `bundled` value of the
-  `system-catalog` setting has nothing to use. Air-gapped clusters need a mirror, as in
+- Shell: runtime variants of the hardened image ship `bash`, because `run.sh` is a Bash script, along with `kubectl`
+  and, on 2.12 to 2.15, the `git`, `curl`, `jq` and `openssl` that `run.sh` and the agent call. On 2.16, startup checks
+  moved into the agent's Go `preStart` path and chart repository clones use go-git in-process, though the hardened 2.16
+  image currently still ships the same package dependencies.
+- Chart repositories: on 2.12 to 2.15, the upstream image bundles `rancher-charts`, `rancher-partner-charts` and
+  `rancher-rke2-charts` under `/var/lib/rancher-data/local-catalogs/v2`. The hardened image doesn't, and the `bundled`
+  value of the `system-catalog` setting has nothing to use. On 2.16, upstream no longer bundles the repositories either
+  and ships an empty `/var/lib/rancher-data/local-catalogs` directory populated at runtime by the `rancher-charts-copy`
+  init container. Air-gapped clusters need a mirror, as in
   [Air-gapped clusters: mirror the chart repositories](#air-gapped-clusters-mirror-the-chart-repositories).
 - Troubleshooting tools: the upstream image includes tools such as `dig`, `xz`, `getfacl`, `vim`, `sar`, `less` and Bash
   completion. Runtime variants of the hardened image leave them out, except that the Alpine-based ones have `less` from
-  busybox. The `dev` variants add `dig`, `xz`, `getfacl`, `less` and a package manager to install others. Like upstream,
-  every variant includes `ssh`, which `git` runs for `ssh://` chart repositories, and `tar` and `gzip`, which
-  `kubectl cp` runs in the agent container.
+  busybox. The `dev` variants add `dig`, `xz`, `getfacl`, `less` and a package manager to install others. Every variant
+  includes `ssh` (which `git` runs for `ssh://` chart repositories on 2.12 to 2.15; 2.16 uses go-git in-process) and
+  `tar` and `gzip`, which `kubectl cp` runs in the agent container.
 - Scripts: the upstream 2.12 and 2.13 images include `kubectl-shell.sh` and `shell-setup.sh`, which later Rancher
   releases dropped. The hardened images don't include them on any line.
 - Tags: the Debian-based tags include the upstream tag form, such as `v2.15.4`, `v2.15.4-dev` and `v2.15.4-fips`. The
