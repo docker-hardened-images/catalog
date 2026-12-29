@@ -1,0 +1,58 @@
+Description: End the worker threads of hf_xet before the process exits.
+Origin: DHI-internal
+Base-Tree: tarball https://files.pythonhosted.org/packages/1b/ab/522a2ab67f27971a9d48ca666d4fca85ef7d5282d142e31fd087e27b1bbe/hf_xet-1.6.0.tar.gz sha256:2e58454a340b3556dfa4972d5451aff4fba8dd42a236600ba1a1d2b1514f0fef
+Forwarded: not-needed (upstream ships rustls, which has no exit handler)
+Verify: test tests/kserve_storage_initializer_payload_test.go::TestPackageDEB/HfXetExit
+Drop-When: never: hf-xet-native-tls.patch makes hf_xet use the system OpenSSL
+
+hf_xet keeps its worker threads until the process ends. OpenSSL frees its locks when the process exits, and a thread that
+takes one after that crashes the process, now and then, also after a complete download. End the threads in an exit handler
+of Python, which runs before the one of OpenSSL, with the function that hf_xet uses for Ctrl+C. Every download has
+returned by then, so that function joins all threads, and none of them runs after it. Linux can list a joined thread for
+a moment longer, so the test waits before it counts them.
+
+diff --git a/hf_xet/src/legacy/mod.rs b/hf_xet/src/legacy/mod.rs
+--- a/hf_xet/src/legacy/mod.rs
++++ b/hf_xet/src/legacy/mod.rs
+@@ -11,4 +11,5 @@
+ 
+ pub use functions::{download_files, force_sigint_shutdown, hash_files, upload_bytes, upload_files};
+ pub use progress_update::{PyItemProgressUpdate, PyTotalProgressUpdate};
++pub use runtime::shutdown_at_exit;
+ pub use types::{PyPointerFile, PyXetDownloadInfo, PyXetUploadInfo};
+diff --git a/hf_xet/src/legacy/runtime.rs b/hf_xet/src/legacy/runtime.rs
+--- a/hf_xet/src/legacy/runtime.rs
++++ b/hf_xet/src/legacy/runtime.rs
+@@ -108,6 +108,20 @@
+     }
+ }
+ 
++/// Ends the worker threads. OpenSSL frees its locks when the process exits, and a thread that takes one after that
++/// crashes.
++#[pyfunction]
++pub fn shutdown_at_exit(py: Python) {
++    py.detach(|| {
++        let maybe_runtime = MULTITHREADED_RUNTIME.write().unwrap().take();
++        if let Some((runtime_pid, ctx)) = maybe_runtime
++            && runtime_pid == std::process::id()
++        {
++            ctx.runtime.perform_sigint_shutdown();
++        }
++    });
++}
++
+ fn in_sigint_shutdown() -> bool {
+     SIGINT_DETECTED.load(Ordering::Relaxed)
+ }
+diff --git a/hf_xet/src/lib.rs b/hf_xet/src/lib.rs
+--- a/hf_xet/src/lib.rs
++++ b/hf_xet/src/lib.rs
+@@ -113,6 +113,8 @@
+     // Raise the soft file handle limits if possible
+     file_handle_limits::raise_nofile_soft_to_hard();
+ 
++    PyModule::import(py, "atexit")?.call_method1("register", (wrap_pyfunction!(legacy::shutdown_at_exit, m)?,))?;
++
+     #[cfg(feature = "profiling")]
+     {
+         profiling::start_profiler();
