@@ -4,7 +4,7 @@ image: dhi.io/pkg-terraform-mcp-server
 variant: runtime
 tags:
   - 1.4.1-alpine3.24
-  - 1.4.1-r11-alpine3.24
+  - 1.4.1-r12-alpine3.24
 platforms:
   - linux/amd64
   - linux/arm64
@@ -12,7 +12,7 @@ vars:
   COMMIT_SHA: 3781509a674482ca7e2821fab8159a25e3b29bdf
   GOLANG_VERSION: 1.26.12-r4
   PACKAGE_NAME: terraform-mcp-server
-  REL: "11"
+  REL: "12"
   SEMVER_MAJOR_MINOR_VERSION: "1.4"
   SEMVER_MAJOR_VERSION: "1"
   SEMVER_VERSION: 1.4.1
@@ -56,10 +56,30 @@ contents:
           with:
             deps:
               - github.com/mark3labs/mcp-go@v1.6.0
-              - go.opentelemetry.io/otel/trace@v1.47.0
-              - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel/trace@v1.48.0
+              - go.opentelemetry.io/otel/sdk@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp@v1.48.0
               - google.golang.org/grpc@v1.83.2
+        - name: record go module graph before tidy
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            go list -mod=readonly -m -json all > /tmp/terraform-mcp-modules-before.json
+        - name: tidy and download go dependencies
+          uses: go/bump@v3
+          with:
+            downgrade: true
             download: true
+        - name: check go module graph after tidy
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            go list -mod=readonly -m -json all > /tmp/terraform-mcp-modules-after.json
+            jq -ner --slurpfile before /tmp/terraform-mcp-modules-before.json \
+              --slurpfile after /tmp/terraform-mcp-modules-after.json \
+              -f /tmp/check-tidy-downgrades.jq > /tmp/terraform-mcp-graph-only
         - uses: go/hermetic@v1
         - name: build
           uses: go/build@v1
@@ -80,6 +100,22 @@ contents:
             output: ${target.dir}/usr/bin/terraform-mcp-server-dev
             packages: ./cmd/terraform-mcp-server
             strip: false
+        - name: verify excepted go modules are not linked
+          runs: |
+            set -eux -o pipefail
+
+            for binary in "${target.dir}/usr/bin/terraform-mcp-server" "${target.dir}/usr/bin/terraform-mcp-server-dev"; do
+              go version -m -json "$binary" > /tmp/terraform-mcp-buildinfo.json
+              jq -e --arg binary "$binary" --rawfile graph_only /tmp/terraform-mcp-graph-only '
+                ($graph_only | split("\n") | map(select(length > 0))) as $excluded
+                | if ($excluded | length) == 0 or (.Deps | type != "array" or length == 0) then
+                    error("missing dependency or exception data for \($binary)")
+                  else
+                    [.Deps[] | .Path, .Replace.Path | select(. as $path | $excluded | index($path))]
+                    | if length == 0 then true else error("\($binary) links graph-only module(s): \(join(", "))") end
+                  end
+              ' /tmp/terraform-mcp-buildinfo.json
+            done
         - uses: dhi/build-pkg:0
           with:
             description: Model Context Protocol server for the Terraform ecosystem
@@ -87,7 +123,7 @@ contents:
               - usr/bin/terraform-mcp-server
             license: MPL-2.0
             name: terraform-mcp-server
-            rel: 11
+            rel: 12
             subpackages:
               - files:
                   - path: usr/bin/terraform-mcp-server
@@ -95,6 +131,12 @@ contents:
                 name: terraform-mcp-server-dev
             url: https://github.com/hashicorp/terraform-mcp-server
             version: 1.4.1
+      paths:
+        - type: file
+          path: /tmp/check-tidy-downgrades.jq
+          uid: 0
+          gid: 0
+          source: package/main/terraform-mcp-server/alpine-3.24/check-tidy-downgrades.jq
 os-release:
   name: Docker Hardened Images (Alpine)
   id: alpine
