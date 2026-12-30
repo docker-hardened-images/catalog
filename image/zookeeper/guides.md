@@ -1,22 +1,35 @@
 ## Prerequisite
 
-All examples in this guide use the public image. If you've mirrored the repository for your own use (for example, to
-your Docker Hub namespace), update your commands to reference the mirrored image instead of the public one.
+The general usage examples use the public image. If you've mirrored the repository for your own use (for example, to
+your Docker Hub namespace), update those commands to reference the mirrored image instead of the public one.
 
 For example:
 
 - Public image: `dhi.io/<repository>:<tag>`
 - Mirrored image: `<your-namespace>/dhi-<repository>:<tag>`
 
-For the examples, you must first use `docker login dhi.io` to authenticate to the registry to pull the images.
+For public images, first use `docker login dhi.io`. For FIPS tags, follow the mirror instructions below.
+
+### Pull a ZooKeeper FIPS image
+
+FIPS runtime and dev tags require a
+[DHI Select or Enterprise subscription with FIPS access](https://docs.docker.com/dhi/explore/security-concepts/fips/#how-docker-hardened-images-support-fips-compliance).
+[Mirror the ZooKeeper repository](https://docs.docker.com/dhi/how-to/mirror/) into your entitled Docker Hub namespace
+and pull the tag from `<your-namespace>/dhi-zookeeper:3.9-jre25-debian13-fips`. Replace `your-namespace` below with your
+namespace, or use the actual repository name if you renamed the mirror:
+
+```bash
+docker login docker.io
+docker pull your-namespace/dhi-zookeeper:3.9-jre25-debian13-fips
+```
+
+For a mirror on another registry, use its hostname and repository path in the image reference. Authenticate to that
+registry with credentials that can read the mirrored repository. In Kubernetes, set `image` to the mirrored reference
+and use an `imagePullSecrets` entry for the same registry, with credentials for the mirror, not `dhi.io`.
 
 ### What's included in this Zookeeper Hardened image
 
-Apache ZooKeeper is a centralized service for maintaining configuration information, naming, distributed
-synchronization, and group services. It is widely used as the coordination backbone for distributed systems such as
-Apache Kafka, Apache Hadoop, and Apache Solr.
-
-This Docker Hardened ZooKeeper image includes:
+Apache ZooKeeper provides naming, configuration, and distributed coordination. This image includes:
 
 - `zkServer.sh`, `zkCli.sh`, and the rest of the standard ZooKeeper distribution under `/opt/zookeeper`
 - A bundled OpenJDK 25 JRE (Eclipse Temurin) at `/opt/java/openjdk/25-jre`
@@ -31,14 +44,14 @@ ZooKeeper 3.10 includes Javadocs under `/opt/zookeeper/docs/apidocs`, but does n
 and 3.9. If you use the rolling `3` tag, which now follows 3.10, see the
 [online ZooKeeper manual](https://zookeeper.apache.org/doc/current/) or use `3.9-jre25` if you need the bundled manual.
 
-The image does not declare any ports via `EXPOSE`, but ZooKeeper itself listens on:
+The FIPS variants declare the four ports below for automatic publishing with `docker run -P`. Ordinary variants do not
+declare ports; publish the ones you need explicitly with `-p`:
 
 - `2181` — client port
 - `8080` — AdminServer HTTP endpoint (enabled by default via `ZOO_ADMINSERVER_ENABLED=true`)
 - `2888`, `3888` — peer follower and leader-election ports (only in ensemble mode)
 
-For the following examples, replace `<tag>` with the image variant you want to run. To confirm the correct namespace and
-repository name of the mirrored repository, select **View in repository**.
+Replace `<tag>` with the variant you want to run. For mirrored images, **View in repository** shows the repository path.
 
 ### Start a ZooKeeper instance
 
@@ -57,6 +70,16 @@ $ docker run -d --name zookeeper -p 2181:2181 \
     -v zk-data:/var/zookeeper/data \
     -v zk-datalog:/var/zookeeper/datalog \
     dhi.io/zookeeper:<tag>
+```
+
+For runtime variants, make bind-mounted data and transaction log directories writable by UID 65532 before starting the
+container. See [FIPS dev startup](#fips-dev-startup) for the dev variant's ownership handling.
+
+If you override the entrypoint, invoke it by its absolute path:
+
+```bash
+$ docker run --rm --entrypoint /opt/zookeeper/bin/entrypoint.sh \
+    dhi.io/zookeeper:<tag> zkServer.sh start-foreground
 ```
 
 To check the server status from within the container:
@@ -218,8 +241,8 @@ spec:
             - "export ZOO_MY_ID=$((${POD_NAME##*-}+1)); exec /opt/zookeeper/bin/entrypoint.sh zkServer.sh start-foreground"
 ```
 
-The `imagePullSecrets` entry references a pull secret you must create first for `dhi.io`. See
-[DHI authentication in Kubernetes](https://docs.docker.com/dhi/how-to/k8s/).
+The `imagePullSecrets` entry references a pull secret you must create first for the registry specified in `image`. See
+[DHI authentication in Kubernetes](https://docs.docker.com/dhi/how-to/k8s/) for the public image shown here.
 
 **Important:** when you override the container `command`, use the absolute path `/opt/zookeeper/bin/entrypoint.sh`
 rather than the bare name `entrypoint.sh`. The image's default ENTRYPOINT relies on `PATH` (which includes
@@ -240,49 +263,25 @@ Verify roles and test replication the same way as in the Compose example, using 
 
 #### Configure with environment variables
 
-The `entrypoint.sh` wrapper translates a set of `ZOO_*` environment variables into the on-disk `zoo.cfg` configuration
-file. Common ones (defaults shown):
+The entrypoint translates `ZOO_*` variables into `zoo.cfg`. Common settings and defaults:
 
-| Variable                        | Default                              | Purpose                                                       |
-| ------------------------------- | ------------------------------------ | ------------------------------------------------------------- |
-| `ZOO_MY_ID`                     | (unset, defaults to 1 in standalone) | Unique server ID in an ensemble                               |
-| `ZOO_SERVERS`                   | (unset)                              | Comma- or space-separated server list for ensemble membership |
-| `ZOO_STANDALONE_ENABLED`        | `true`                               | Allow standalone-mode startup                                 |
-| `ZOO_TICK_TIME`                 | `2000`                               | ZooKeeper tick time in milliseconds                           |
-| `ZOO_INIT_LIMIT`                | `5`                                  | Time (in ticks) to allow followers to connect to the leader   |
-| `ZOO_SYNC_LIMIT`                | `2`                                  | Time (in ticks) to allow followers to sync with the leader    |
-| `ZOO_MAX_CLIENT_CNXNS`          | `60`                                 | Maximum concurrent client connections per IP                  |
-| `ZOO_ADMINSERVER_ENABLED`       | `true`                               | Enable the AdminServer HTTP endpoint on port 8080             |
-| `ZOO_AUTOPURGE_PURGEINTERVAL`   | `0` (disabled)                       | Hours between data autopurge runs                             |
-| `ZOO_AUTOPURGE_SNAPRETAINCOUNT` | `3`                                  | Number of snapshots to keep when purging                      |
-| `ZOO_DATA_DIR`                  | `/var/zookeeper/data`                | On-disk path for snapshots                                    |
-| `ZOO_DATA_LOG_DIR`              | `/var/zookeeper/datalog`             | On-disk path for the transaction log                          |
+- Ensemble membership: set `ZOO_MY_ID` to a unique server ID (defaults to `1` in standalone mode) and `ZOO_SERVERS` to a
+  space-separated list of `server.N=...` entries, as in the Compose example (unset by default). Do not use commas.
+  `ZOO_STANDALONE_ENABLED` defaults to `true`.
+- Timing: `ZOO_TICK_TIME` is `2000` ms. `ZOO_INIT_LIMIT` is `5` ticks for followers to connect; `ZOO_SYNC_LIMIT` is `2`
+  ticks for them to sync.
+- Clients and administration: `ZOO_MAX_CLIENT_CNXNS` is `60` per IP. `ZOO_ADMINSERVER_ENABLED=true` enables HTTP on
+  8080\.
+- Autopurge: `ZOO_AUTOPURGE_PURGEINTERVAL` is `0` hours (disabled); `ZOO_AUTOPURGE_SNAPRETAINCOUNT` keeps `3` snapshots.
+- Storage: `ZOO_DATA_DIR` is `/var/zookeeper/data` for snapshots; `ZOO_DATA_LOG_DIR` is `/var/zookeeper/datalog` for the
+  transaction log.
 
 For the full list of ZooKeeper configuration options, see https://zookeeper.apache.org/doc/current/zookeeperAdmin.html.
 
 ### Non-hardened images vs Docker Hardened Images
 
-#### Key differences
-
-| Feature         | Docker Official ZooKeeper           | Docker Hardened ZooKeeper                               |
-| --------------- | ----------------------------------- | ------------------------------------------------------- |
-| Security        | Standard base with common utilities | Minimal, hardened Debian 13 base                        |
-| Shell access    | Full shell available                | Bash and `/bin/sh` included (required by `zkServer.sh`) |
-| Package manager | `apk` / `apt` available             | No package manager in runtime variants                  |
-| User            | Runs as a low-numbered nonroot UID  | Runs as nonroot user (UID 65532)                        |
-| Attack surface  | Larger due to additional utilities  | Minimal — JRE + ZooKeeper distribution + shell only     |
-| Debugging       | Traditional shell debugging         | Use Docker Debug or Image Mount for troubleshooting     |
-| Compliance      | None                                | CIS                                                     |
-| Attestations    | None                                | SBOM, provenance, VEX metadata                          |
-
-#### Why bash is present
-
-Unlike most Docker Hardened Images, the ZooKeeper image **does include a shell** (bash and `/bin/sh`). This is a
-functional requirement: the ZooKeeper distribution ships its server as a set of bash scripts (`zkServer.sh`, `zkCli.sh`,
-`zkCleanup.sh`) that wrap the JVM invocation. Removing the shell would break the upstream distribution.
-
-The image still removes other typical attack-surface tooling — there is no package manager (`apt`, `apk`, `dpkg`), no
-`nc` (netcat), no `curl`, and no editors. For debugging, use
+The runtime image runs as UID 65532 and includes `bash` and `/bin/sh` for upstream launchers such as `zkServer.sh`,
+`zkCli.sh`, and `zkCleanup.sh`. It does not include a package manager, `nc`, `curl`, or editors. For debugging, use
 [Docker Debug](https://docs.docker.com/reference/cli/docker/debug/):
 
 ```bash
@@ -299,87 +298,183 @@ $ echo ruok | nc localhost 2181
 
 This image does not include `nc`. Use one of the following alternatives:
 
-- **HTTP via AdminServer** (port 8080): `curl http://localhost:8080/commands/ruok` — note that `curl` is also not
-  present in the runtime image, so this is typically called from outside the container or from an orchestration probe.
+- **HTTP via AdminServer** (port 8080): `curl http://localhost:8080/commands/ruok` — run this outside the runtime
+  container, which does not include `curl`, after publishing port 8080. See `/commands` for other commands, including
+  `mntr` for metrics.
 - **`zkServer.sh status`**: works inside the container with no extra tools.
 - **`zkCli.sh`** for application-level liveness: connect and run `ls /`.
 
+### ZooKeeper tags
+
+All lines bundle JRE 25. The 3.10 and 3.9 tags have a `-jre25` suffix; 3.8 retains plain version tags. ZooKeeper does
+not publish ordinary `dev` variants.
+
+| Line | Public runtime tag    | Subscription FIPS runtime tag | Subscription FIPS dev tag      |
+| ---- | --------------------- | ----------------------------- | ------------------------------ |
+| 3.10 | `3.10-jre25-debian13` | `3.10-jre25-debian13-fips`    | `3.10-jre25-debian13-fips-dev` |
+| 3.9  | `3.9-jre25-debian13`  | `3.9-jre25-debian13-fips`     | `3.9-jre25-debian13-fips-dev`  |
+| 3.8  | `3.8-debian13`        | `3.8-debian13-fips`           | `3.8-debian13-fips-dev`        |
+
+`3-jre25`, `3`, `3-debian`, and `3-debian13` select the latest 3.10.x release. `3.10-jre25` and `3.9-jre25` select the
+latest patch of their respective lines. ZooKeeper 3.9 and 3.8 do not publish bare major tags.
+
+### FIPS dev startup
+
+The `-fips-dev` container starts as root and includes `apt`. When started with `zkServer.sh`, the entrypoint changes
+ownership of the data, transaction log, and log directories to `zookeeper` (UID 65532), then runs the server as that
+user through `gosu`. Runtime variants still start directly as `nonroot` (UID 65532).
+
+### Configure ZooKeeper FIPS variants
+
+FIPS variants run ZooKeeper on a Temurin JRE configured with the Bouncy Castle FIPS providers. `BCFIPS` is the first
+Java security provider and TLS uses `BCJSSE`; the JDK's `SUN` provider stays listed after them. The OS-level OpenSSL
+FIPS provider is also installed and active. The following differences apply to FIPS variants:
+
+- `JDK_JAVA_OPTIONS` turns on Bouncy Castle approved-only mode, sets the BCFKS trust store
+  (`/usr/lib/bouncycastle/cacerts.bcfks`), and sets `-Dio.netty.handler.ssl.noOpenSsl=true` and
+  `-Dzookeeper.fips-mode=true`. ZooKeeper 3.9 and later already default to FIPS mode; on 3.8 the setting also makes TLS
+  clients verify the server host name with standard HTTPS endpoint identification. The Bouncy Castle jars reach
+  `zkServer.sh` and `zkCli.sh` through the image's `CLASSPATH`. The image's Java security file includes the Temurin FIPS
+  profile and disables the JDK's `DIGEST-MD5` and `GSSAPI` SASL mechanisms. If you set `JDK_JAVA_OPTIONS`,
+  `JAVA_TOOL_OPTIONS`, or `CLASSPATH`, append your options to the image values instead of replacing them. For
+  ZooKeeper's own JVM options, use `SERVER_JVMFLAGS` and `CLIENT_JVMFLAGS`.
+- Use suites supported by Bouncy Castle FIPS JSSE, such as `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` for TLS 1.2 with RSA
+  certificates. ChaCha20-Poly1305 is refused on the secure client port, by `zkCli.sh`, during quorum TLS election and
+  replication, and by the AdminServer HTTPS listener. For TLS-only quorum traffic, configure certificates on each peer,
+  set `sslQuorum=true`, and leave `portUnification=false`. The AdminServer still uses HTTP unless HTTPS is configured.
+- `ssl.sslProvider=OPENSSL` (Netty's OpenSSL engine, backed by the BoringSSL that netty-tcnative bundles) is not
+  supported. The server and `zkCli.sh` fail with
+  `OpenSSL was explicit disabled with -Dio.netty.handler.ssl.noOpenSsl=true`. Keep the default `JDK` provider. ZooKeeper
+  3.8 has no `ssl.sslProvider` setting and always uses the JDK provider.
+- Use PEM or BCFKS key stores and trust stores. A PKCS#12 key store created with `openssl pkcs12 -export` fails to load
+  with `failed to decrypt safe contents entry`.
+
+#### Migrate `digest` ACLs
+
+FIPS runtime and dev variants use SHA-256 by default for ZooKeeper's plain `digest` ACL scheme (`addauth digest`), which
+is separate from SASL `DIGEST-MD5`. The JVM rejects MD5 and MD2 even if you select them through
+`zookeeper.DigestAuthenticationProvider.digestAlg`; ZooKeeper refuses to start with either setting.
+
+Existing ACL IDs and `superDigest` values generated with another algorithm do not match SHA-256 identities. Before
+switching, plan to regenerate them for SHA-256 or migrate the ACLs to another supported scheme, such as `x509` with TLS
+client certificates. Use the same digest algorithm on all peers, and use TLS when sending `digest` credentials. Ordinary
+image tags retain their existing defaults.
+
+#### Migrate SASL authentication
+
+The FIPS runtime and dev variants disable SASL `DIGEST-MD5` and Kerberos (`GSSAPI`) for client connections and quorum
+peers on ZooKeeper 3.8, 3.9, and 3.10. They reject JAAS contexts that use `Krb5LoginModule` before Kerberos login or
+ticket acquisition. Use ordinary tags if you need either SASL mechanism. Before switching to a FIPS tag, migrate client
+authentication and ACLs to TLS client certificates (`x509`) and use mutual TLS between quorum peers. Then remove the
+corresponding JAAS configuration and SASL requirements. Do not override the image's Java security policy.
+
 ### Image variants
 
-Docker Hardened Images come in different variants depending on their intended use.
+Docker Hardened Images come in different variants depending on their intended use. Image variants are identified by
+their tag.
 
-The ZooKeeper image is published as runtime variants only. The 3.10 and 3.9 lines use a JRE-version suffix (`-jre25`) to
-indicate the bundled Java runtime, while the 3.8 line retains plain version tags. All lines bundle JRE 25. No `dev`,
-`fips`, or `fips-dev` variants are published for this image.
+- Runtime variants are designed to run your application in production. These images are intended to be used either
+  directly or as the FROM image in the final stage of a multi-stage build. These images typically:
 
-| Variant                      | Tag pattern                                                                                | User            | Compliance | Availability |
-| ---------------------------- | ------------------------------------------------------------------------------------------ | --------------- | ---------- | ------------ |
-| Runtime (3.10.x with JRE 25) | `3`, `3-debian`, `3-debian13`, `3-jre25`, `3.10-jre25`, `3.10.0-jre25`, `3-jre25-debian13` | nonroot (65532) | CIS        | Public       |
-| Runtime (3.9.x with JRE 25)  | `3.9-jre25`, `3.9.7-jre25`, `3.9-jre25-debian13`                                           | nonroot (65532) | CIS        | Public       |
-| Runtime (3.8.x with JRE 25)  | `3.8`, `3.8.8`, `3.8-debian13`                                                             | nonroot (65532) | CIS        | Public       |
+  - Run as a nonroot user
+  - Do not include a shell or a package manager
+  - Contain only the minimal set of libraries needed to run the app
 
-Tags include rolling aliases — `3-jre25` always points to the latest 3.10.x release with JRE 25, and `3.10-jre25` and
-`3.9-jre25` to the latest patch of each line. The bare major tags `3`, `3-debian`, and `3-debian13` are published by the
-3.10 line only, so they select the same latest 3.10.x release with JRE 25 as `3-jre25`. ZooKeeper 3.9 and 3.8 publish no
-bare major tag.
+- Build-time variants typically include `dev` in the tag name and are intended for use in the first stage of a
+  multi-stage Dockerfile. These images typically:
 
-To view all published tags and get more information about each variant, select the **Tags** tab for this repository.
+  - Run as the root user
+  - Include a shell and package manager
+  - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
+
+To view the image variants and get more information about them, select the Tags tab for this repository, and then select
+a tag.
 
 ### Migrate to a Docker Hardened Image
 
-To migrate your application to a Docker Hardened Image, you must update your Dockerfile or runtime configuration. At
-minimum, you must update the base image to a Docker Hardened Image. This and a few other common changes are listed in
-the following table of migration notes.
+To migrate your application to a Docker Hardened Image, you must update your Dockerfile. At minimum, you must update the
+base image in your existing Dockerfile to a Docker Hardened Image. This and a few other common changes are listed in the
+following table of migration notes.
 
-| Item               | Migration note                                                                                                                                                                                                                            |
-| :----------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Base image         | Replace your base image with `dhi.io/zookeeper:<tag>`. ZooKeeper 3.10 and 3.9 tags use the JRE-version suffix `-jre25` (the bare `3` alias excepted); ZooKeeper 3.8 retains plain version tags.                                           |
-| Package management | The runtime image doesn't contain a package manager. To install additional packages, build your own image `FROM dhi.io/zookeeper:<tag>` in a separate environment that has access to package management.                                  |
-| Non-root user      | The image runs as the nonroot user (UID 65532). Ensure that any mounted data, datalog, or configuration directories are writable by UID 65532.                                                                                            |
-| TLS certificates   | Docker Hardened Images contain standard TLS certificates by default. There is no need to install TLS certificates.                                                                                                                        |
-| Ports              | ZooKeeper listens on 2181 (client), 8080 (AdminServer), 2888 (follower), and 3888 (leader election). All are above 1024 and unaffected by the privileged-port restriction for nonroot containers.                                         |
-| Entry point        | The image ENTRYPOINT is `entrypoint.sh` (relying on PATH `/opt/zookeeper/bin`) and the default CMD is `zkServer.sh start-foreground`. When overriding `command:` in Kubernetes, use the absolute path `/opt/zookeeper/bin/entrypoint.sh`. |
-| Image pull secret  | For Kubernetes deployments, create a pull secret for `dhi.io` and reference it in `imagePullSecrets`.                                                                                                                                     |
-| netcat absence     | The image does not bundle `nc`. Replace \`echo ruok                                                                                                                                                                                       |
+| Item               | Migration note                                                                                                                                                                                                                                                                                                               |
+| :----------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Base image         | Replace your base images in your Dockerfile with a Docker Hardened Image.                                                                                                                                                                                                                                                    |
+| Package management | Non-dev images, intended for runtime, don't contain package managers. Use package managers only in images with a `dev` tag.                                                                                                                                                                                                  |
+| Non-root user      | By default, non-dev images, intended for runtime, run as the nonroot user. Ensure that necessary files and directories are accessible to the nonroot user.                                                                                                                                                                   |
+| Multi-stage build  | Utilize images with a `dev` tag for build stages and non-dev images for runtime. For binary executables, use a `static` image for runtime.                                                                                                                                                                                   |
+| TLS certificates   | Docker Hardened Images contain standard TLS certificates by default. There is no need to install TLS certificates.                                                                                                                                                                                                           |
+| Ports              | Non-dev hardened images run as a nonroot user by default. As a result, applications in these images can't bind to privileged ports (below 1024) when running in Kubernetes or in Docker Engine versions older than 20.10. To avoid issues, configure your application to listen on port 1025 or higher inside the container. |
+| Entry point        | Docker Hardened Images may have different entry points than images such as Docker Official Images. Inspect entry points for Docker Hardened Images and update your Dockerfile if necessary.                                                                                                                                  |
+| No shell           | By default, non-dev images, intended for runtime, don't contain a shell. Use dev images in build stages to run shell commands and then copy artifacts to the runtime stage.                                                                                                                                                  |
 
-### Troubleshoot migration
+The following steps outline the general migration process.
+
+1. Find hardened images for your app.
+
+   A hardened image may have several variants. Inspect the image tags and find the image variant that meets your needs.
+
+1. Update the base image in your Dockerfile.
+
+   Update the base image in your application's Dockerfile to the hardened image you found in the previous step. For
+   framework images, this is typically going to be an image tagged as `dev` because it has the tools needed to install
+   packages and dependencies.
+
+1. For multi-stage Dockerfiles, update the runtime image in your Dockerfile.
+
+   To ensure that your final image is as minimal as possible, you should use a multi-stage build. All stages in your
+   Dockerfile should use a hardened image. While intermediary stages will typically use images tagged as `dev`, your
+   final runtime stage should use a non-dev image variant.
+
+1. Install additional packages
+
+   Docker Hardened Images contain minimal packages in order to reduce the potential attack surface. You may need to
+   install additional packages in the Dockerfile. Inspect the image variants to identify which packages are already
+   installed.
+
+   Only images tagged as `dev` typically have package managers. You should use a multi-stage Dockerfile to install the
+   packages. Use the `dev` image in the build stage that uses a package manager. Then, if needed, copy any necessary
+   artifacts to the runtime stage.
+
+   For Alpine-based images, you can use `apk` to install packages. For Debian-based images, you can use `apt-get` to
+   install packages.
+
+### Troubleshooting migration
 
 The following are common issues that you may encounter during migration.
 
 #### General debugging
 
-The hardened image includes bash and `/bin/sh` (required for the ZooKeeper distribution's shell scripts) but does not
-include the typical Linux debugging toolchain (no `nc`, `curl`, `tcpdump`, `ps`, etc.). For deeper inspection, use
-[Docker Debug](https://docs.docker.com/reference/cli/docker/debug/):
-
-```bash
-$ docker debug zookeeper
-```
-
-For operational visibility without a debugger, the AdminServer at `http://<host>:8080/commands` exposes built-in
-commands like `ruok`, `srvr`, `stat`, `conf`, and `mntr` that report server health and configuration. The `mntr` command
-in particular is the canonical source of metrics for monitoring tools.
+The hardened images intended for runtime don't contain a shell nor any tools for debugging. The recommended method for
+debugging applications built with Docker Hardened Images is to use
+[Docker Debug](https://docs.docker.com/reference/cli/docker/debug/) to attach to these containers. Docker Debug provides
+a shell, common debugging tools, and lets you install other tools in an ephemeral, writable layer that only exists
+during the debugging session.
 
 #### Permissions
 
-The image runs as UID 65532. Volumes mounted to `/var/zookeeper/data` and `/var/zookeeper/datalog` must be writable by
-this UID. When using named Docker volumes, this works automatically. When using bind mounts on the host, ensure the host
-directory is owned by UID 65532 (or world-writable for testing).
+By default image variants intended for runtime, run as the nonroot user. Ensure that necessary files and directories are
+accessible to the nonroot user. You may need to copy files to different directories or change permissions so your
+application running as the nonroot user can access them.
 
 #### Privileged ports
 
-The image runs as nonroot, so the server cannot bind to ports below 1024. ZooKeeper's default ports (2181, 8080, 2888,
-3888\) are all above 1024 and unaffected.
+Non-dev hardened images run as a nonroot user by default. As a result, applications in these images can't bind to
+privileged ports (below 1024) when running in Kubernetes or in Docker Engine versions older than 20.10. To avoid issues,
+configure your application to listen on port 1025 or higher inside the container, even if you map it to a lower port on
+the host. For example, `docker run -p 80:8080 my-image` will work because the port inside the container is 8080, and
+`docker run -p 80:81 my-image` won't work because the port inside the container is 81.
+
+#### No shell
+
+By default, image variants intended for runtime don't contain a shell. Use `dev` images in build stages to run shell
+commands and then copy any necessary artifacts into the runtime stage. In addition, use Docker Debug to debug containers
+with no shell.
 
 #### Entry point
 
-The image's default ENTRYPOINT is `entrypoint.sh` and CMD is `zkServer.sh start-foreground`. The `entrypoint.sh` script
-lives at `/opt/zookeeper/bin/entrypoint.sh`, and is found via `PATH` for the default invocation. When you override
-`command:` in Kubernetes or pass `--entrypoint` to `docker run`, you must reference it by its absolute path:
-
-```bash
-$ docker run --rm --entrypoint /opt/zookeeper/bin/entrypoint.sh \
-    dhi.io/zookeeper:<tag> zkServer.sh start-foreground
-```
-
-To view the ENTRYPOINT and CMD for a specific tag, use `docker inspect`.
+Docker Hardened Images may have different entry points than images such as Docker Official Images. Use `docker inspect`
+to inspect entry points for Docker Hardened Images and update your Dockerfile if necessary.
