@@ -131,6 +131,48 @@ Before upgrading to v1.29.0, also check the following:
   explicitly, remove it from `--feature-gates` before rollout. The Machine controller still checks `VolumeAttachment`
   objects.
 
+### FIPS variants
+
+FIPS tags add `-fips` to the tag, for example `1.29.0-fips` and `1.29.0-fips-dev` on Debian and `1.29.0-alpine-fips` on
+Alpine. They require a Docker Hardened Images subscription that includes FIPS images: mirror the repository to your
+namespace and pull the FIPS tags from that mirror. In the clusterctl override above, set `repository` to your registry
+and namespace, `name: dhi-cluster-api-azure-controller`, and the FIPS tag. The FIPS tags take the same manifests, flags,
+security context, and mounts as the other tags.
+
+The manager in these tags is built with the Go Cryptographic Module and runs in FIPS mode by default. Its HTTPS
+connections to the Kubernetes API and Azure, and HTTPS requests to its webhook server on port 9443, use TLS 1.2 or TLS
+1.3 with FIPS-approved algorithms. The TLS handshake fails if the peer offers only non-approved cipher suites such as
+ChaCha20-Poly1305.
+
+On Azure VMs, `UserAssignedMSI` can obtain a token from the Azure Instance Metadata Service (IMDS) over link-local HTTP.
+That separate token exchange is not encrypted by TLS; FIPS mode does not turn it into HTTPS.
+
+The `AzureClusterIdentity` type decides whether CAPZ uses cryptography outside the validated module. With the FIPS tags,
+you can use:
+
+- `WorkloadIdentity`.
+- `ServicePrincipal` and `ManualServicePrincipal`, which authenticate with a client secret.
+- `ServicePrincipalCertificate` with an unencrypted PEM certificate and private key, and no password. Leave the
+  `password` key out of the credential Secret.
+- `UserAssignedMSI`.
+
+Don't use the following with the FIPS tags, because CAPZ decrypts them with `golang.org/x/crypto/pkcs12`, whose RC2 and
+3DES decryption is outside the validated module:
+
+- `ServicePrincipalCertificate` with a PKCS#12 (`.pfx`) certificate, or with any certificate password.
+- `UserAssignedIdentityCredential`, whose credential file always holds a PKCS#12 certificate.
+
+The FIPS images don't block these inputs. If you configure one, CAPZ accepts it and decrypts the certificate with
+cryptography outside the validated module.
+
+The manager does not use OpenSSL. Under the image's default configuration, the shipped `openssl` CLI loads the FIPS
+provider and rejects non-approved operations such as computing an MD5 digest. To list the providers loaded by the
+shipped CLI:
+
+```bash
+docker run --rm --entrypoint openssl <your-namespace>/dhi-cluster-api-azure-controller:<tag>-fips list -providers
+```
+
 ## Non-hardened images vs. Docker Hardened Images
 
 - **Runtime contract:** the runtime images keep upstream's entrypoint (`/manager`), user (`65532`), working directory
@@ -159,6 +201,10 @@ their tag.
   - Run as the root user
   - Include a shell and package manager
   - Are used to build or compile applications
+
+- FIPS variants include `fips` in the variant name and tag. They come in both runtime and build-time variants. These
+  variants use cryptographic modules that have been validated under FIPS 140, a U.S. government standard for secure
+  cryptographic operations.
 
 To view the image variants and get more information about them, select the Tags tab for this repository, and then select
 a tag.
