@@ -3,8 +3,8 @@
 image: dhi.io/pkg-langfuse
 variant: runtime
 tags:
-  - 2.95.12-r21
-  - 2.95.12-r21-debian13
+  - 2.95.12-r22
+  - 2.95.12-r22-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -12,12 +12,12 @@ dates:
   release: "2024-01-30"
 vars:
   COMMIT_SHA: 565ff73591365394a24e047973c15e69d6ffca93
-  DHI_VERSION: 2.95.12-21
+  DHI_VERSION: 2.95.12-22
   NODEJS_VERSION: 24.24.0-1
   PACKAGE_NAME: langfuse-2
   PNPM_VERSION: 9.5.0
   PRISMA_VERSION: 5.22.0
-  REL: "21"
+  REL: "22"
   SEMVER_MAJOR_MINOR_VERSION: "2.95"
   SEMVER_MAJOR_VERSION: "2"
   SEMVER_VERSION: 2.95.12
@@ -94,6 +94,7 @@ contents:
             turbo prune --scope=web --docker
             cd ./out
             cp -a json/. .
+            npm pkg set packageManager=pnpm@9.5.0
             node -e '
               const fs = require("fs");
               const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
@@ -103,7 +104,7 @@ contents:
               Object.assign(p.pnpm.overrides = p.pnpm.overrides || {}, {
                 "fast-uri":          "3.1.9",   // CVE-2026-75899, CVE-2026-75931, CVE-2026-75975, CVE-2026-76172, CVE-2026-84292, CVE-2026-110180, CVE-2026-110306 (HIGH/MED)
                 "langsmith":         "0.6.0",   // CVE-2026-45134 (HIGH), CVE-2026-40190, CVE-2026-41182 (MED)
-                "nodemailer":        "9.1.1",   // GHSA-2x7j-588g-ccc2 (HIGH); GHSA-8m3c-c648-2xjj fixed in 9.1.1
+                "nodemailer":        "10.1.4",  // GHSA-m943/8c8m/85x2 (fixed 10.1.4); GHSA-4ffr/g73g/4g23, CVE-2026-110871, CVE-2026-90776, GHSA-g57g (all <=10.0.x); same line as v3/v4
                 "brace-expansion":   "1.1.13",  // CVE-2026-33750 (MED), CVE-2025-5889 (LOW)
                 "fast-xml-parser":   "5.12.0",  // CVE-2026-41650 (MED), CVE-2026-126066 (LOW)
                 "ip-address":        "10.7.4",  // CVE-2026-111997 (MED)
@@ -121,7 +122,6 @@ contents:
                 "follow-redirects":  "1.16.2",  // CVE-2026-111755, CVE-2026-111756 (HIGH); CVE-2026-116689
                 "@babel/runtime":    "7.29.2",  // CVE-2025-27789 (MED)
                 "@langchain/core":   "0.3.80",  // CVE-2025-68665 (HIGH); same 0.3 line as resolved 0.3.18
-                "next":              "14.2.35", // CVE-2026-75604, GHSA-2464-fhr4-w9xw — fix requires Next 15+ (major)
                 "next-auth":         "4.24.15", // GHSA-XMF8-CVQR-RFGJ
                 "shell-quote":       "1.11.0",  // CVE-2026-102422 (CRITICAL)
                 "esbuild":           "0.28.1",  // GHSA-gv7w-rqvm-qjhr (HIGH)
@@ -158,6 +158,13 @@ contents:
             bumps: ${source.dir}/patch/pnpm-bumps-v2.json
             override-location: package.json
             pnpm-root: ${source.dir}/langfuse/out
+        - name: bump advisory dependencies (v2)
+          uses: pnpm/bump@v1
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/pnpm-advisory-bumps-v2.json
+            override-location: package.json
+            pnpm-root: ${source.dir}/langfuse/out
         - name: apply cron-parser compatibility patch (v2)
           work-dir: ${source.dir}/langfuse/out
           privileged: true
@@ -189,7 +196,16 @@ contents:
               const fs = require("fs");
               const f = "./web/next.config.mjs";
               let s = fs.readFileSync(f, "utf8");
-              const extra = "cpus: 1, workerThreads: false, outputFileTracingExcludes: { \"*\": [\"node_modules/@esbuild/**\"] },";
+              s = s.replace(/^\s*instrumentationHook: true,\n/m, "\n");
+              const externals = /serverComponentsExternalPackages:\s*(\[[^\]]*\]),/;
+              if (!externals.test(s)) throw new Error("expected Next.js server externals in " + f);
+              const [, serverExternalPackages] = s.match(externals);
+              s = s.replace(externals, "");
+              s = s.replace(/const nextConfig = \{/, `const nextConfig = {
+                serverExternalPackages: ${serverExternalPackages},
+                outputFileTracingRoot: new URL("..", import.meta.url).pathname,
+                outputFileTracingExcludes: { "*": ["node_modules/@esbuild/**"] },`);
+              const extra = "cpus: 1, workerThreads: false,";
               if (/experimental:\s*\{/.test(s)) {
                 s = s.replace(/experimental:\s*\{/, "experimental: { " + extra);
               } else {
@@ -207,6 +223,15 @@ contents:
                 s = s.replace(/const nextConfig = \{/, "const nextConfig = {\n  webpack: (config) => { config.optimization = { ...(config.optimization || {}), minimize: false }; return config; },");
               }
               s = s.replace(/export\s+default\s+withSentryConfig\([^]*$/, "export default nextConfig;\n");
+              fs.writeFileSync(f, s);
+            '
+            node -e '
+              const fs = require("fs");
+              const f = "./packages/shared/src/server/services/email/passwordReset/sendResetPasswordVerificationRequest.tsx";
+              const from = "result.rejected.concat(result.pending)";
+              let s = fs.readFileSync(f, "utf8");
+              if (!s.includes(from)) throw new Error("expected sendMail result expression not found in " + f);
+              s = s.replace(from, "result.rejected.concat(result.pending ?? [])");
               fs.writeFileSync(f, s);
             '
             HEAP_MB=$(node -e 'console.log(Math.min(5120, Math.floor(require("os").totalmem()/1024/1024*0.6)))')
@@ -281,7 +306,7 @@ contents:
           with:
             changelog:
               - Update bundled JavaScript dependencies and preserve BullMQ scheduling with cron-parser 5.
-            version: 2.95.12-21
+            version: 2.95.12-22
         - uses: dpkg/build@v1
           work-dir: ${source.dir}/langfuse-pkg
           with:
@@ -308,6 +333,11 @@ contents:
           uid: 0
           gid: 0
           source: package/main/langfuse/patch/pnpm-bumps-v4.json
+        - type: file
+          path: ${source.dir}/patch/pnpm-advisory-bumps-v2.json
+          uid: 0
+          gid: 0
+          source: package/main/langfuse/patch/pnpm-advisory-bumps-v2.json
         - type: file
           path: ${source.dir}/patch/cron-parser@5.10.1.patch
           uid: 0
