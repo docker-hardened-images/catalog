@@ -1,0 +1,114 @@
+Subject: Stabilize the Istio 1.29 ambient cluster lifecycle test
+
+Istio 1.29's index sync does not wait for remote cluster readiness. The test
+waits for both the cluster list and derived remote network collection and
+settles their handlers before taking a zero-remote baseline. The leak check
+runs over five first-add/last-remove cycles with the index still running.
+
+Origin: DHI-internal (Istio 1.29 test workaround)
+Base-Tree: git https://github.com/istio/istio.git cca610c61900bd48b5a7b3ee3d8af19ff265c495
+Verify: test pilot/pkg/serviceregistry/kube/controller/ambient/ambientindex_multicluster_test.go::TestMulticlusterAmbientIndex_ClusterLifecycleNoLeak
+Forwarded: not-needed (test workaround for the 1.29 sync behavior)
+Drop-When: never: remove when the 1.29 test waits for remote collection readiness and teardown before snapshotting its baseline
+Requires: upstream-leak-test-stack-buffer.patch
+
+diff --git a/pilot/pkg/serviceregistry/kube/controller/ambient/ambientindex_multicluster_test.go b/pilot/pkg/serviceregistry/kube/controller/ambient/ambientindex_multicluster_test.go
+--- a/pilot/pkg/serviceregistry/kube/controller/ambient/ambientindex_multicluster_test.go
++++ b/pilot/pkg/serviceregistry/kube/controller/ambient/ambientindex_multicluster_test.go
+@@ -18,6 +18,7 @@ import (
+ 	"reflect"
+ 	"strings"
+ 	"testing"
++	"testing/synctest"
+ 
+ 	corev1 "k8s.io/api/core/v1"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+@@ -31,6 +32,7 @@ import (
+ 	"istio.io/istio/pilot/pkg/serviceregistry/kube/controller/ambient/multicluster"
+ 	"istio.io/istio/pkg/cluster"
+ 	"istio.io/istio/pkg/config/constants"
++	"istio.io/istio/pkg/kube"
+ 	"istio.io/istio/pkg/kube/kclient/clienttest"
+ 	"istio.io/istio/pkg/kube/krt"
+ 	"istio.io/istio/pkg/ptr"
+@@ -983,35 +985,57 @@ func (a *ambientTestServer) AddSecret(secretName, clusterID string) {
+ // remote cluster does not leak any goroutines backing that cluster's derived krt collections
+ // (e.g. the per-cluster node locality collection) or the informer handlers they register.
+ //
+-// The ambient index (and its top-level stop channel) lives on the parent test, while the
+-// add/remove cycles run in a subtest wrapped in leak.Check.
++// The leak check runs before the ambient index shuts down so it catches any goroutines
++// that outlive their remote cluster, even if they would eventually stop with the index.
+ func TestMulticlusterAmbientIndex_ClusterLifecycleNoLeak(t *testing.T) {
+ 	test.SetForTest(t, &features.EnableAmbientMultiNetwork, true)
+-	s := newAmbientTestServer(t, testC, testNW, "")
++	t.Run("add-remove-cluster", func(t *testing.T) {
++		synctest.Test(t, testClusterLifecycleNoLeak)
++	})
++}
++
++func testClusterLifecycleNoLeak(t *testing.T) {
++	cl := kube.NewFakeClient()
++	s := newAmbientTestServerFromOptions(t, testNW, Options{
++		Client:    cl,
++		ClusterID: testC,
++		Flags: FeatureFlags{
++			DefaultAllowFromWaypoint:              features.DefaultAllowFromWaypoint,
++			EnableK8SServiceSelectWorkloadEntries: features.EnableK8SServiceSelectWorkloadEntries,
++		},
++	}, false)
+ 	clusters := s.remoteClusters
+ 
+-	waitRemoteClusters := func(n int) {
++	waitRemoteClusters := func(t *testing.T, n int) {
+ 		t.Helper()
+ 		assert.EventuallyEqual(t, func() int { return len(clusters.List()) }, n)
++		assert.EventuallyEqual(t, func() int { return len(s.networks.RemoteSystemNamespaceNetworks.List()) }, n)
+ 	}
+ 
+-	// Warm-up cycle: long-lived global collections lazily register a few dependency handlers the
+-	// first time they process a remote cluster. Do one add/remove up front so those one-time
+-	// registrations exist before leak.Check snapshots the baseline (they are fixed, not per-cycle).
+-	s.AddSecret("s1", "remote-cluster")
+-	waitRemoteClusters(1)
+-	s.DeleteSecret("s1")
+-	waitRemoteClusters(0)
+-
+-	t.Run("add-remove-cluster", func(t *testing.T) {
+-		leak.Check(t)
+-
+-		const iterations = 5
+-		for i := 0; i < iterations; i++ {
+-			s.AddSecret("s1", "remote-cluster")
+-			waitRemoteClusters(1)
+-			s.DeleteSecret("s1")
+-			waitRemoteClusters(0)
+-		}
+-	})
++	// Seed a warm-up cluster before starting the config client. Cluster discovery
++	// alone doesn't wait for the index's derived collections or their handlers.
++	s.AddSecret("warmup", "warmup-cluster")
++	t.Cleanup(cl.Shutdown)
++	t.Cleanup(func() { close(s.stop) })
++	cl.RunAndWait(test.NewStop(t))
++	assert.EventuallyEqual(t, s.HasSynced, true)
++	waitRemoteClusters(t, 1)
++
++	// Let global dependency handlers initialize before removing the warm-up
++	// cluster, then settle its teardown before taking the zero-remote baseline.
++	synctest.Wait()
++	s.DeleteSecret("warmup")
++	waitRemoteClusters(t, 0)
++	synctest.Wait()
++	leak.Check(t)
++
++	const iterations = 5
++	for i := 0; i < iterations; i++ {
++		s.AddSecret("s1", "remote-cluster")
++		waitRemoteClusters(t, 1)
++		synctest.Wait()
++		s.DeleteSecret("s1")
++		waitRemoteClusters(t, 0)
++		synctest.Wait()
++	}
+ }

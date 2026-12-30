@@ -1,0 +1,48 @@
+Subject: Run the Pilot permission-loss test on a virtual clock
+Origin: DHI-internal
+Description: Use Go's virtual clock for the permission-loss test so that a busy builder cannot exhaust the assertion's deadline while the fake lease client is waiting to run.
+Base-Tree: git https://github.com/istio/istio.git 6aa211025f72fd9e96f37d3b0b3a8502dedafacc
+Verify: test pilot/pkg/leaderelection/leaderelection_test.go::TestLeaderElectionNoPermission
+Forwarded: no
+Drop-When: never: remove when upstream makes the permission-loss test independent of wall-clock scheduling
+
+diff --git a/pilot/pkg/leaderelection/leaderelection_test.go b/pilot/pkg/leaderelection/leaderelection_test.go
+--- a/pilot/pkg/leaderelection/leaderelection_test.go
++++ b/pilot/pkg/leaderelection/leaderelection_test.go
+@@ -20,6 +20,7 @@ import (
+ 	"runtime"
+ 	"strings"
+ 	"testing"
++	"testing/synctest"
+ 	"time"
+ 
+ 	"go.uber.org/atomic"
+@@ -336,6 +337,11 @@ func TestLeaderElectionConfigMapRemoved(t *testing.T) {
+ }
+ 
+ func TestLeaderElectionNoPermission(t *testing.T) {
++	synctest.Test(t, testLeaderElectionNoPermission)
++}
++
++func testLeaderElectionNoPermission(t *testing.T) {
++	t.Helper()
+ 	client := fake.NewClientset()
+ 	watcher := &fakeDefaultWatcher{}
+ 	allowRbac := atomic.NewBool(true)
+@@ -350,6 +356,7 @@ func TestLeaderElectionNoPermission(t *testing.T) {
+ 	l, stop := createElection(t, "pod1", "", watcher, true, client, func(stop <-chan struct{}) {
+ 		completions.Add(1)
+ 	})
++	defer close(stop)
+ 	// Expect to run once
+ 	expectInt(t, completions.Load, 1)
+ 
+@@ -365,8 +372,6 @@ func TestLeaderElectionNoPermission(t *testing.T) {
+ 
+ 	// We should get the leader lock back
+ 	expectInt(t, completions.Load, 2)
+-
+-	close(stop)
+ }
+ 
+ func expectInt(t *testing.T, f func() int32, expected int32) {
