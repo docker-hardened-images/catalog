@@ -198,6 +198,8 @@ fi
 
 test -d api/server
 rm -rf api/test
+# Jest configuration and helpers require the dev dependencies pruned above.
+rm -f api/jest.* config/jest.*
 find api config -depth -type d -name __tests__ -exec rm -rf {} +
 find api config -type f -name '*.spec.js' -delete
 test -f api/server/index.js
@@ -262,9 +264,12 @@ if [ -d "$staged/api/node_modules/@types" ]; then
   rm -rf "$staged/api/node_modules/@types"
 fi
 
-src_left="$(find "$staged/packages" -type d -name src -print -quit)"
+# Workspace sources must not ship. A dependency's build/src can be its JS
+# entrypoint (for example @opentelemetry/resources). Check dependency sources
+# separately by extension below, after pruning them.
+src_left="$(find "$staged/packages" -type d -name node_modules -prune -o -name src -print -quit)"
 if [ -n "$src_left" ]; then
-  echo "[ERROR] TypeScript source remains in the staged packages tree: $src_left" >&2
+  echo "[ERROR] workspace source remains in the staged packages tree: $src_left" >&2
   exit 1
 fi
 if [ -d "$staged/.git" ]; then
