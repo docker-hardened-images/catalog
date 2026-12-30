@@ -4,9 +4,9 @@ image: dhi.io/pkg-homepage
 variant: runtime
 tags:
   - 1.13.2
-  - 1.13.2-r26
+  - 1.13.2-r27
   - 1.13.2-debian13
-  - 1.13.2-r26-debian13
+  - 1.13.2-r27-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -16,10 +16,11 @@ vars:
   COMMIT_SHA: 5d9ad0632b8cb6558d7a28e98b513bd783265388
   DHI_TEST_DEB_EXPECTED_FILES: /usr/lib/homepage/server.js /usr/lib/homepage/src/skeleton/services.yaml
   NEXT_SEMVER_VERSION: 7.8.6
+  NEXT_TAR_VERSION: 8.2.3
   NODEJS_VERSION: 24.24.0-1
   PACKAGE_NAME: homepage-1
-  PACKAGE_REL: "8"
-  REL: "26"
+  PACKAGE_REL: "9"
+  REL: "27"
   SEMVER_MAJOR_MINOR_VERSION: "1.13"
   SEMVER_MAJOR_VERSION: "1"
   SEMVER_VERSION: 1.13.2
@@ -85,6 +86,18 @@ contents:
                   license: ISC
             uid: 0
             gid: 0
+          - url: https://registry.npmjs.org/tar/-/tar-8.2.3.tgz
+            checksum: sha256:6daf1985a393659648aa9a3a7d845fb5157f88cb511437a943008ccecae65ea8
+            path: ${source.dir}/next-tar.tgz
+            spdx:
+              name: next-vendored-tar
+              version: 8.2.3
+              packages:
+                - name: tar
+                  purl: pkg:npm/tar@8.2.3
+                  license: BlueOak-1.0.0
+            uid: 0
+            gid: 0
       pipeline:
         - name: update entrypoint
           runs: |
@@ -136,6 +149,21 @@ contents:
             mkdir "$next_semver"
             tar -xzf "${source.dir}/next-semver.tgz" -C "$next_semver" --strip-components=1
 
+            next_tar=$(dirname "$(node -p "require.resolve('next/dist/compiled/tar')")")
+            printf '%s  %s\n' afc929b535e65468c4891a31b2243f3e6a24874707135b8e183ddc4e7cabba77 "$next_tar/index.min.js" | sha256sum --check
+            tar_source=$(mktemp -d)
+            tar -xzf "${source.dir}/next-tar.tgz" -C "$tar_source" --strip-components=1 \
+              package/dist/commonjs/index.min.js package/package.json package/LICENSE.md
+            install -m 0644 "$tar_source/dist/commonjs/index.min.js" "$next_tar/index.min.js"
+            node -e '
+              const assert = require("node:assert/strict");
+              const fs = require("node:fs");
+              const [manifest, source, version] = process.argv.slice(1);
+              const metadata = require(manifest);
+              assert.equal(require(source).version, version);
+              fs.writeFileSync(manifest, JSON.stringify({ ...metadata, version }) + "\n");
+            ' "$next_tar/package.json" "$tar_source/package.json" "8.2.3"
+
             NEXT_TELEMETRY_DISABLED=1 \
               NEXT_PUBLIC_BUILDTIME=$(date -u -d @${SOURCE_DATE_EPOCH} +'%FT%TZ') \
               NEXT_PUBLIC_VERSION=1.13.2 \
@@ -154,6 +182,35 @@ contents:
               assert.ok(require(dir).satisfies("1.2.3", "^1.0.0"));
               console.log("Next.js standalone includes semver " + version);
             ' "$staged_semver" "7.8.6"
+            staged_tar=$(find "${target.dir}/usr/lib/homepage/node_modules" -type d -path '*/next/dist/compiled/tar')
+            test -d "$staged_tar"
+            install -m 0644 "$tar_source/LICENSE.md" "$staged_tar/LICENSE"
+            node -e '
+              const assert = require("node:assert/strict");
+              const fs = require("node:fs");
+              const os = require("node:os");
+              const path = require("node:path");
+              const [staged, payload, bundle, archive, version] = process.argv.slice(1);
+              const resolve = (id) => require.resolve(id, { paths: [payload] });
+              const entry = resolve("next/dist/compiled/tar");
+              assert.equal(entry, path.join(staged, "index.min.js"));
+              assert.ok(fs.readFileSync(entry).equals(fs.readFileSync(bundle)));
+              assert.equal(require(path.join(staged, "package.json")).version, version);
+              const { downloadWasmSwc } = require(resolve("next/dist/lib/download-swc"));
+              const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "homepage-next-tar-"));
+              (async () => {
+                try {
+                  process.env.NEXT_SWC_PATH = tmp;
+                  fs.symlinkSync(archive, path.join(tmp, "swc-wasm-nodejs-" + version + ".tgz"));
+                  await downloadWasmSwc(version, tmp, "nodejs");
+                  assert.equal(require(path.join(tmp, "@next/swc-wasm-nodejs/package.json")).version, version);
+                  console.log("Next.js standalone extracted a cached archive with tar " + version);
+                } finally {
+                  fs.rmSync(tmp, { recursive: true, force: true });
+                }
+              })().catch((err) => { console.error(err); process.exitCode = 1; });
+            ' "$staged_tar" "${target.dir}/usr/lib/homepage" "$tar_source/dist/commonjs/index.min.js" \
+              "${source.dir}/next-tar.tgz" "8.2.3"
             mkdir -p "${target.dir}/usr/lib/homepage/.next/static"
             cp -a ./.next/static/. "${target.dir}/usr/lib/homepage/.next/static/"
             mkdir -p "${target.dir}/usr/lib/homepage/public"
@@ -178,7 +235,7 @@ contents:
               - deb
             license: GPL-3.0
             name: homepage-1
-            rel: 8
+            rel: 9
             url: https://github.com/gethomepage/homepage
             version: 1.13.2
         - name: publish legacy package name
@@ -195,7 +252,7 @@ contents:
               - deb
             license: GPL-3.0
             name: homepage
-            rel: 26
+            rel: 27
             url: https://github.com/gethomepage/homepage
             version: 1.13.2
       paths:
