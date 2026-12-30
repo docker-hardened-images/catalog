@@ -11,61 +11,13 @@ platforms:
   - linux/amd64
   - linux/arm64
 vars:
-  ARCH: '#{ target.arch == "amd64" ? "x64" : "arm64" }'
-  CHECKSUM: '#{ target.arch == "amd64" ? definition.vars.CHECKSUM_AMD64 : definition.vars.CHECKSUM_ARM64 }'
-  CHECKSUM_AMD64: sha256:64a6693919b85003f8af5da9485cd2e6ab1c1ded45f8ba72fa29eee65bebcf56
-  CHECKSUM_ARM64: sha256:6fb4e18801d175ed286fbcaf8fe184f0817ecb9bc39ed621e50eb335be82aa38
+  CURSOR_MIXIN_VERSION: 2026.12.29-c9d2c23-0
   DHI_TAGS_OVERWRITE: "true"
-  KIT_NAME: cursor
   NODE_VERSION: 24.24.0-1
   VERSION: 2026.12.29-c9d2c23
 contents:
   builds:
-    - name: install-cursor
-      contents:
-        packages:
-          - bash
-          - ca-certificates
-          - coreutils
-          - curl
-          - tar
-          - gzip
-          - libstdc++6
-        files:
-          - url: https://downloads.cursor.com/lab/2026.12.29-c9d2c23/linux/${ARCH}/agent-cli-package.tar.gz
-            checksum: ${CHECKSUM}
-            path: ${source.dir}/cursor.tar.gz
-            spdx:
-              name: cursor-agent
-              version: 2026.12.29-c9d2c23
-              packages:
-                - name: cursor-agent
-                  purl: pkg:generic/cursor/agent@2026.12.29-c9d2c23
-                  license: LicenseRef-Proprietary
-            uid: 0
-            gid: 0
-      pipeline:
-        - name: install
-          runs: |
-            set -eux -o pipefail
-
-            dir=/opt/cursor/versions/2026.12.29-c9d2c23
-            mkdir -p "$dir"
-            tar --strip-components=1 -xzf "${source.dir}/cursor.tar.gz" -C "$dir"
-            scratch=$(mktemp -d)
-            installed=$(HOME="$scratch" "$dir/cursor-agent" --version)
-            rm -rf "$scratch"
-            [ "$installed" = "2026.12.29-c9d2c23" ]
-      outputs:
-        - source: /opt/cursor
-          target: /opt/cursor
-          uid: 0
-          gid: 0
-        - source: /opt/docker/sbom/cursor-agent
-          target: /opt/docker/sbom/cursor-agent
-          uid: 0
-          gid: 0
-    - name: node-runtime
+    - name: install-cursor-mixin
       contents:
         repositories:
           - deb [signed-by=/usr/share/keyrings/dhi-deb-main.gpg] http://dhi.io/deb/debian/main trixie main
@@ -73,33 +25,105 @@ contents:
           - https://dhi.io/keyring/dhi-deb-gpg.D46852F6925E9F71.key
         packages:
           - bash
+          - ca-certificates
           - coreutils
           - grep
-          - nodejs-24=24.24.0-1
+          - libstdc++6
           - sed
+          - zlib1g
+          - cursor-mixin=2026.12.29-c9d2c23-0
+          - nodejs-24=24.24.0-1
       pipeline:
-        - name: stage the nodejs-24 record
+        - name: collect the consumed payload
           runs: |
             set -eux -o pipefail
 
-            d="${source.dir}/nodejs-24"
-            mkdir -p "$d/etc" "$d/var/lib/dpkg"
-            sed -n '/^Package: nodejs-24$/,/^$/p' /var/lib/dpkg/status > "$d/var/lib/dpkg/status"
-            grep -qx "Version: 24.24.0-1" "$d/var/lib/dpkg/status"
-            cp /etc/os-release "$d/etc/os-release"
-        - name: nodejs-24 sbom
+            mkdir -p /out/opt /out/usr/local/bin "${source.dir}/cursor-mixin-sbom/etc" "${source.dir}/cursor-mixin-sbom/var/lib/dpkg"
+            cp -a /opt/cursor /out/opt/cursor
+            cp /usr/bin/node /out/usr/local/bin/node
+            sed -n '/^Package: \(cursor-mixin\|nodejs-24\)$/,/^$/p' /var/lib/dpkg/status > "${source.dir}/cursor-mixin-sbom/var/lib/dpkg/status"
+            grep -qx "Version: 2026.12.29-c9d2c23-0" "${source.dir}/cursor-mixin-sbom/var/lib/dpkg/status"
+            grep -qx "Version: 24.24.0-1" "${source.dir}/cursor-mixin-sbom/var/lib/dpkg/status"
+            cp /etc/os-release "${source.dir}/cursor-mixin-sbom/etc/os-release"
+            scratch=$(mktemp -d)
+            installed=$(HOME="$scratch" /out/opt/cursor/versions/2026.12.29-c9d2c23/cursor-agent --version)
+            rm -rf "$scratch"
+            [ "$installed" = "2026.12.29-c9d2c23" ]
+        - name: bundled cursor-agent SBOM
+          uses: spdx@v1
+          with:
+            license: LicenseRef-Proprietary
+            name: cursor-agent
+            purl: pkg:generic/cursor/agent@2026.12.29-c9d2c23
+            version: 2026.12.29-c9d2c23
+        - name: bundled node runtime SBOM
+          runs: |
+            set -eux -o pipefail
+
+            node_version=$(/out/opt/cursor/versions/2026.12.29-c9d2c23/node --version | sed 's/^v//')
+            printf '%s\n' "$node_version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'
+            sbom=/opt/docker/sbom/cursor-agent-node
+            mkdir -p "$sbom"
+            cat > "$sbom/.spdx.cursor-agent-node.json" << EOF
+            {
+              "SPDXID": "SPDXRef-DOCUMENT",
+              "spdxVersion": "SPDX-2.3",
+              "creationInfo": {
+                "created": "1970-01-01T00:00:00Z",
+                "creators": ["Organization: Docker, Inc.", "Tool: dhi/build"]
+              },
+              "name": "SPDX document for cursor-agent-node $node_version",
+              "dataLicense": "CC0-1.0",
+              "documentNamespace": "https://dhi.docker.com/spdx/cursor-agent-node-$node_version",
+              "packages": [
+                {
+                  "name": "cursor-agent-node",
+                  "SPDXID": "SPDXRef-cursor-agent-node",
+                  "versionInfo": "$node_version",
+                  "downloadLocation": "NOASSERTION",
+                  "filesAnalyzed": false,
+                  "licenseConcluded": "NOASSERTION",
+                  "licenseDeclared": "MIT",
+                  "externalRefs": [
+                    {
+                      "referenceCategory": "PACKAGE-MANAGER",
+                      "referenceType": "purl",
+                      "referenceLocator": "pkg:generic/node@$node_version"
+                    }
+                  ]
+                }
+              ],
+              "relationships": [
+                {
+                  "spdxElementId": "SPDXRef-DOCUMENT",
+                  "relatedSpdxElement": "SPDXRef-cursor-agent-node",
+                  "relationshipType": "DESCRIBES"
+                }
+              ]
+            }
+            EOF
+            grep -Fq "\"versionInfo\": \"$node_version\"" "$sbom/.spdx.cursor-agent-node.json"
+            grep -Fq "\"referenceLocator\": \"pkg:generic/node@$node_version\"" "$sbom/.spdx.cursor-agent-node.json"
+        - name: runtime SBOM
           uses: sbom@v1
           with:
-            prefix: nodejs-24
-            source: ${source.dir}/nodejs-24
+            prefix: cursor-mixin
+            source: ${source.dir}/cursor-mixin-sbom
       outputs:
-        - source: /usr/bin/node
-          target: /usr/local/bin/node
+        - source: /out
+          target: /
           uid: 0
           gid: 0
-          mode: "0755"
-        - source: /opt/docker/sbom/nodejs-24
-          target: /opt/docker/sbom/nodejs-24
+        - source: /opt/docker/sbom/cursor-mixin
+          target: /opt/docker/sbom/cursor-mixin
+          uid: 0
+          gid: 0
+        - source: /opt/docker/sbom/cursor-agent
+          target: /opt/docker/sbom/cursor-agent
+          uid: 0
+          gid: 0
+        - source: /opt/docker/sbom/cursor-agent-node
+          target: /opt/docker/sbom/cursor-agent-node
           uid: 0
           gid: 0
 environment:
