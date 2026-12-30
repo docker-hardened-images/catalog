@@ -4,7 +4,7 @@ image: dhi.io/pkg-filebeat
 variant: runtime
 tags:
   - 9.5.9-alpine3.24
-  - 9.5.9-r1-alpine3.24
+  - 9.5.9-r2-alpine3.24
 platforms:
   - linux/amd64
   - linux/arm64
@@ -15,7 +15,7 @@ vars:
   GOLANG_MAJOR_MINOR_VERSION: "1.27"
   GOLANG_VERSION: 1.27.5-r3
   PACKAGE_NAME: filebeat-9.5
-  REL: "1"
+  REL: "2"
   SEMVER_MAJOR_MINOR_VERSION: "9.5"
   SEMVER_MAJOR_VERSION: "9"
   SEMVER_VERSION: 9.5.9
@@ -60,16 +60,89 @@ contents:
             uid: 0
             gid: 0
       pipeline:
+        - name: record Go module versions before the OTLP bump
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            go list -mod=readonly -m -json all > "${source.dir}/filebeat-modules-before.json"
+        - name: preserve indirect Go module versions during the OTLP bump
+          uses: go/bump@v3
+          with:
+            deps:
+              - github.com/go-openapi/runtime@v0.33.2
+              - github.com/go-openapi/errors@v0.22.9
+              - github.com/go-openapi/strfmt@v0.27.2
+              - honnef.co/go/tools@v0.8.2
+            pin-only: true
         - name: go dependencies (9.5 only)
           uses: go/bump@v3
           work-dir: /go/src/github.com/elastic/beats/
           with:
             deps:
-              - golang.org/x/net@v0.64.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp@v1.48.0
+              - golang.org/x/net@v0.65.0
               - github.com/andybalholm/brotli@v1.2.7
               - github.com/go-jose/go-jose/v4@v4.1.6
               - github.com/google/cel-go@v0.30.0
+        - name: record Go module versions after the OTLP pins
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            go list -mod=readonly -m -json all > "${source.dir}/filebeat-modules-pinned.json"
+        - name: tidy and download Go dependencies after the OTLP bump
+          uses: go/bump@v3
+          with:
+            downgrade: true
             download: true
+        - name: restore indirect Go module versions after tidy
+          uses: go/bump@v3
+          work-dir: /go/src/github.com/elastic/beats/
+          with:
+            deps:
+              - github.com/go-openapi/runtime@v0.33.2
+              - github.com/go-openapi/errors@v0.22.9
+              - github.com/go-openapi/strfmt@v0.27.2
+              - honnef.co/go/tools@v0.8.2
+            pin-only: true
+        - name: reject unexpected Go module downgrades before compilation
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            go list -mod=readonly -m -json all > "${source.dir}/filebeat-modules-after.json"
+            jq -en --slurpfile before "${source.dir}/filebeat-modules-before.json" \
+              --slurpfile pinned "${source.dir}/filebeat-modules-pinned.json" \
+              --slurpfile after "${source.dir}/filebeat-modules-after.json" '
+              def graph:
+                map(select(.Main != true) | {key: .Path, value: (.Replace // .)}) | from_entries;
+              def numeric_key: [length, .];
+              def version_key:
+                (capture("^v(?<major>0|[1-9][0-9]*)\\.(?<minor>0|[1-9][0-9]*)\\.(?<patch>0|[1-9][0-9]*)(?:-(?<pre>[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$")
+                  // error("invalid Go module version: \(.)"))
+                | [(.major | numeric_key), (.minor | numeric_key), (.patch | numeric_key),
+                   (if .pre == null then [1]
+                    else [0, (.pre | split(".") | map(
+                      if test("^[0-9]+$") then [0, numeric_key] else [1, .] end))]
+                    end)];
+              ([$before, $pinned] | map(graph)) as $baselines | ($after | graph) as $new
+              | if any($baselines[], $new; length == 0) then error("empty Go module graph") else . end
+              | [$baselines[] | to_entries[] | .key as $module | .value as $from | $new[$module] as $to
+                | if $to == null then empty
+                  elif $to.Path != $from.Path then error("\($module): module source changed")
+                  elif $to.Version == $from.Version then empty
+                  elif ($to.Version | version_key) >= ($from.Version | version_key) then empty
+                  elif [$module, $to.Path, $from.Version, $to.Version] ==
+                    ["github.com/go-openapi/analysis", "github.com/go-openapi/analysis", "v1.0.0", "v0.25.0"] then empty
+                  else "\($module) downgraded from \($from.Version) to \($to.Version)"
+                  end]
+              | if length == 0 then true else error(unique | join("\n")) end
+            '
         - name: build filebeat
           uses: go/build@v1
           work-dir: /go/src/github.com/elastic/beats/x-pack/filebeat
@@ -135,7 +208,7 @@ contents:
               - usr/share/filebeat
             license: Elastic-2.0
             name: filebeat-9.5
-            rel: 1
+            rel: 2
             subpackages:
               - description: Filebeat development package
                 files:
