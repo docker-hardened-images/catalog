@@ -4,9 +4,9 @@ image: dhi.io/pkg-docker-compose-plugin
 variant: runtime
 tags:
   - 5.8.1
-  - 5.8.1-r6
+  - 5.8.1-r7
   - 5.8.1-debian13
-  - 5.8.1-r6-debian13
+  - 5.8.1-r7-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -16,7 +16,7 @@ vars:
   COMMIT_SHA: 60046ef6022f64924562cb01806aaee0353ea5a1
   GOLANG_MAJOR_MINOR_VERSION: "1.26"
   GOLANG_VERSION: 1.26.12-4
-  REL: "6"
+  REL: "7"
   SEMVER_MAJOR_MINOR_VERSION: "5.8"
   SEMVER_MAJOR_VERSION: "5"
   SEMVER_VERSION: 5.8.1
@@ -59,6 +59,12 @@ contents:
             uid: 0
             gid: 0
       pipeline:
+        - name: record compose module graph before dependency updates
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            go list -m -json all > /tmp/compose-modules-before.json
         - name: update compose go dependencies
           uses: go/bump@v3
           with:
@@ -66,6 +72,12 @@ contents:
               - golang.org/x/net@v0.64.0
               - go.opentelemetry.io/otel/trace@v1.47.0
               - go.opentelemetry.io/otel/sdk@v1.47.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp@v1.48.0
+            downgrade: true
             download: true
         - name: test compose after dependency updates
           runs: |
@@ -81,6 +93,20 @@ contents:
             output: ${target.dir}/usr/libexec/docker/cli-plugins/docker-compose
             packages: ./cmd
             tags: e2e
+        - name: verify compose dependency downgrades and linked security pins
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            go list -m -json all > /tmp/compose-modules-after.json
+            go version -m -json "${target.dir}/usr/libexec/docker/cli-plugins/docker-compose" > /tmp/compose-buildinfo.json
+            yq -r '.contents.builds[] | select(.name == "docker-compose-plugin") | .pipeline[] | select(.uses == "go/bump@v3") | .with.deps[]' \
+              "$DHI_DEFINITION_PATH" > /tmp/compose-pins
+            jq -enr --slurpfile before /tmp/compose-modules-before.json \
+              --slurpfile after /tmp/compose-modules-after.json \
+              --slurpfile binary /tmp/compose-buildinfo.json \
+              --rawfile pins /tmp/compose-pins \
+              -f /tmp/check-go-dependencies.jq
         - uses: dhi/build-pkg:0
           with:
             description: Docker Compose (V2) plugin for the Docker CLI
@@ -90,9 +116,15 @@ contents:
               - deb
             license: Apache-2.0
             name: docker-compose-plugin
-            rel: 6
+            rel: 7
             url: https://github.com/docker/compose
             version: 5.8.1
+      paths:
+        - type: file
+          path: /tmp/check-go-dependencies.jq
+          uid: 0
+          gid: 0
+          source: package/main/docker-compose-plugin/debian-13/check-go-dependencies.jq
 os-release:
   name: Docker Hardened Images (Debian)
   id: debian
