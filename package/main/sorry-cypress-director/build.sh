@@ -156,7 +156,7 @@ for bad in bn.js@4.12.0 debug@4.2.0; do
   test -z "$(find . -path "*/node_modules/${n}/package.json" -exec node -p "require(process.argv[1]).version" {} \; | grep -x "${v}")"
 done
 
-for pin in axios@0.36.0 express@4.22.2 body-parser@1.20.9 path-to-regexp@0.1.13 qs@6.16.1 form-data@4.0.6 node-forge@1.4.4 lodash@4.18.1 fast-xml-parser@5.12.1 uuid@11.1.1 async@3.2.6 cipher-base@1.0.7 sha.js@2.4.12 pbkdf2@3.1.7 proxy-addr@2.0.8 elliptic@6.6.1 browserify-sign@4.2.6 follow-redirects@1.16.2 universal-github-app-jwt@2.2.2 jws@4.0.1 @octokit/rest@21.1.1 @octokit/auth-app@7.2.1 @octokit/request@9.2.4 @octokit/endpoint@10.1.4 @octokit/request-error@6.1.8 @octokit/plugin-paginate-rest@11.6.0 @tootallnate/once@2.0.1 decode-uri-component@0.5.1 semver@7.8.6; do
+for pin in axios@0.36.0 express@4.22.2 body-parser@1.20.9 path-to-regexp@0.1.13 qs@6.16.1 form-data@4.0.6 node-forge@1.5.0 lodash@4.18.1 fast-xml-parser@5.12.1 uuid@11.1.1 async@3.2.6 cipher-base@1.0.7 sha.js@2.4.12 pbkdf2@3.1.7 proxy-addr@2.0.8 elliptic@6.6.1 browserify-sign@4.2.6 follow-redirects@1.16.2 universal-github-app-jwt@2.2.2 jws@4.0.1 @octokit/rest@21.1.1 @octokit/auth-app@7.2.1 @octokit/request@9.2.4 @octokit/endpoint@10.1.4 @octokit/request-error@6.1.8 @octokit/plugin-paginate-rest@11.6.0 @tootallnate/once@2.0.1 decode-uri-component@0.5.1 semver@7.8.6; do
   name="${pin%@*}"
   want="${pin##*@}"
   found="$(find . -path "*/node_modules/${name}/package.json" -exec node -p "require(process.argv[1]).version" {} \; | sort -u | tr '\n' ' ')"
