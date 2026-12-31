@@ -4,9 +4,9 @@ image: dhi.io/pkg-librechat
 variant: runtime
 tags:
   - 0.9.0
-  - 0.9.0-r0
+  - 0.9.0-r1
   - 0.9.0-debian13
-  - 0.9.0-r0-debian13
+  - 0.9.0-r1-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -32,7 +32,7 @@ vars:
   LIBVIPS_VERSION: 8.18.7
   NODEJS_VERSION: 24.24.0-1
   NPM_VERSION: 11.21.3-11
-  REL: "0"
+  REL: "1"
   SEMVER_MAJOR_MINOR_VERSION: "0.9"
   SEMVER_MAJOR_VERSION: "0"
   SEMVER_VERSION: 0.9.0
@@ -158,6 +158,47 @@ contents:
             options: -p1
             patches:
               - ${source.dir}/patch/hyperdx-rum-recorder-4.patch
+        - name: move advisory-fixed packages to patched versions
+          uses: npm/bump@v2
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/npm-bumps.json
+            lockfile-only: true
+            npm-root: ${source.dir}/librechat
+            omit-dev: false
+        - name: relock advisory-fixed packages
+          work-dir: ${source.dir}/librechat
+          privileged: true
+          environment:
+            npm_config_ignore_scripts: "true"
+          runs: |
+            set -eux -o pipefail
+
+            npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+            npm update @grpc/grpc-js --package-lock-only --ignore-scripts --no-audit --no-fund
+            node -e '
+              const floors = { "ws": "8.23.4", "js-yaml": "4.3.3", "@grpc/grpc-js": "1.14.6", "mongoose": "9.13.5", "ua-parser-js": "1.0.42" };
+              const cmp = (a, b) => {
+                const x = a.split(".").map(Number), y = b.split(".").map(Number);
+                for (let i = 0; i < 3; i++) { if (x[i] !== y[i]) return x[i] - y[i]; }
+                return 0;
+              };
+              const packages = require("./package-lock.json").packages;
+              let bad = 0, seen = {};
+              for (const [path, entry] of Object.entries(packages)) {
+                for (const name of Object.keys(floors)) {
+                  if (path === "node_modules/" + name || path.endsWith("/node_modules/" + name)) {
+                    seen[name] = (seen[name] || 0) + 1;
+                    if (cmp(entry.version, floors[name]) < 0) { console.error("below floor:", path, entry.version); bad++; }
+                  }
+                }
+              }
+              for (const name of Object.keys(floors)) {
+                if (!seen[name]) { console.error("missing from lock:", name); bad++; }
+              }
+              if (bad) process.exit(1);
+              console.log("relock floors ok", JSON.stringify(seen));
+            '
         - name: install and build
           privileged: true
           runs: |
@@ -552,7 +593,7 @@ contents:
               - deb
             license: MIT
             name: librechat-0
-            rel: 0
+            rel: 1
             url: https://librechat.ai
             version: 0.9.0
       paths:
@@ -580,6 +621,12 @@ contents:
           gid: 0
           mode: "0644"
           source: package/main/librechat/patch/hyperdx-rum-recorder-4.patch
+        - type: file
+          path: ${source.dir}/patch/npm-bumps.json
+          uid: 0
+          gid: 0
+          mode: "0644"
+          source: package/main/librechat/patch/npm-bumps.json
 os-release:
   name: Docker Hardened Images (Debian)
   id: debian
