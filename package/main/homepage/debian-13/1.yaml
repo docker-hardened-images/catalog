@@ -4,9 +4,9 @@ image: dhi.io/pkg-homepage
 variant: runtime
 tags:
   - 1.13.2
-  - 1.13.2-r27
+  - 1.13.2-r28
   - 1.13.2-debian13
-  - 1.13.2-r27-debian13
+  - 1.13.2-r28-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -17,10 +17,11 @@ vars:
   DHI_TEST_DEB_EXPECTED_FILES: /usr/lib/homepage/server.js /usr/lib/homepage/src/skeleton/services.yaml
   NEXT_SEMVER_VERSION: 7.8.6
   NEXT_TAR_VERSION: 8.2.3
+  NEXT_WS_VERSION: 8.23.4
   NODEJS_VERSION: 24.24.0-1
   PACKAGE_NAME: homepage-1
-  PACKAGE_REL: "9"
-  REL: "27"
+  PACKAGE_REL: "10"
+  REL: "28"
   SEMVER_MAJOR_MINOR_VERSION: "1.13"
   SEMVER_MAJOR_VERSION: "1"
   SEMVER_VERSION: 1.13.2
@@ -98,6 +99,18 @@ contents:
                   license: BlueOak-1.0.0
             uid: 0
             gid: 0
+          - url: https://registry.npmjs.org/ws/-/ws-8.23.4.tgz
+            checksum: sha256:59990f8b4b3109a7ad3ce00796bf5bfc59a87e2897e9d104b799e0517339ac76
+            path: ${source.dir}/next-ws.tgz
+            spdx:
+              name: next-vendored-ws
+              version: 8.23.4
+              packages:
+                - name: ws
+                  purl: pkg:npm/ws@8.23.4
+                  license: MIT
+            uid: 0
+            gid: 0
       pipeline:
         - name: update entrypoint
           runs: |
@@ -164,6 +177,12 @@ contents:
               fs.writeFileSync(manifest, JSON.stringify({ ...metadata, version }) + "\n");
             ' "$next_tar/package.json" "$tar_source/package.json" "8.2.3"
 
+            next_ws=$(dirname "$(node -p "require.resolve('next/dist/compiled/ws')")")
+            printf '%s  %s\n' af354cb13a11abe910cdbcb70943cb450b01b24f322026ae3f88d428d148395d "$next_ws/index.js" | sha256sum --check
+            rm -r "$next_ws"
+            mkdir "$next_ws"
+            tar -xzf "${source.dir}/next-ws.tgz" -C "$next_ws" --strip-components=1
+
             NEXT_TELEMETRY_DISABLED=1 \
               NEXT_PUBLIC_BUILDTIME=$(date -u -d @${SOURCE_DATE_EPOCH} +'%FT%TZ') \
               NEXT_PUBLIC_VERSION=1.13.2 \
@@ -211,6 +230,35 @@ contents:
               })().catch((err) => { console.error(err); process.exitCode = 1; });
             ' "$staged_tar" "${target.dir}/usr/lib/homepage" "$tar_source/dist/commonjs/index.min.js" \
               "${source.dir}/next-tar.tgz" "8.2.3"
+            staged_ws=$(find "${target.dir}/usr/lib/homepage/node_modules" -type d -path '*/next/dist/compiled/ws')
+            test -d "$staged_ws"
+            printf '%s  %s\n' "$(sha256sum < "$next_ws/index.js" | cut -d ' ' -f 1)" "$staged_ws/index.js" | sha256sum --check
+            cp -a "$next_ws/." "$staged_ws/"
+            timeout 15s node -e '
+              const assert = require("node:assert/strict");
+              const { once } = require("node:events");
+              const path = require("node:path");
+              const [staged, payload, version] = process.argv.slice(1);
+              const entry = require.resolve("next/dist/compiled/ws", { paths: [payload] });
+              assert.equal(entry, path.join(staged, "index.js"));
+              assert.equal(require(path.join(staged, "package.json")).version, version);
+              const WebSocket = require(entry);
+              const server = new WebSocket.WebSocketServer({ host: "127.0.0.1", port: 0 });
+              (async () => {
+                await once(server, "listening");
+                server.on("connection", (peer) => peer.on("message", (data) => peer.send(data)));
+                const client = new WebSocket("ws://127.0.0.1:" + server.address().port);
+                await once(client, "open");
+                client.send("homepage");
+                const [message] = await once(client, "message");
+                assert.equal(message.toString(), "homepage");
+                client.close();
+                await once(client, "close");
+                server.close();
+                await once(server, "close");
+                console.log("Next.js standalone completed a WebSocket round trip with ws " + version);
+              })().catch((err) => { console.error(err); process.exit(1); });
+            ' "$staged_ws" "${target.dir}/usr/lib/homepage" "8.23.4"
             mkdir -p "${target.dir}/usr/lib/homepage/.next/static"
             cp -a ./.next/static/. "${target.dir}/usr/lib/homepage/.next/static/"
             mkdir -p "${target.dir}/usr/lib/homepage/public"
@@ -235,7 +283,7 @@ contents:
               - deb
             license: GPL-3.0
             name: homepage-1
-            rel: 9
+            rel: 10
             url: https://github.com/gethomepage/homepage
             version: 1.13.2
         - name: publish legacy package name
@@ -252,7 +300,7 @@ contents:
               - deb
             license: GPL-3.0
             name: homepage
-            rel: 27
+            rel: 28
             url: https://github.com/gethomepage/homepage
             version: 1.13.2
       paths:
