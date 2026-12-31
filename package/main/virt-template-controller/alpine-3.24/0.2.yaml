@@ -1,0 +1,334 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-virt-template-controller
+variant: runtime
+tags:
+  - 0.2-alpine3.24
+  - 0.2.5-alpine3.24
+  - 0.2.5-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: c938d2653d57da0702c4491077c1a9ae3194f201
+  ENGINE: /go/src/kubevirt.io/virt-template/staging/src/kubevirt.io/virt-template-engine
+  GO_LICENSE_SHA256: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  GO_PATENTS_SHA256: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+  GO_RELEASE: 1.26.12
+  GOLANG_VERSION: 1.26.12-r4
+  PACKAGE_NAME: virt-template-controller-0.2
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.2"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.2.5
+  SRC: /go/src/kubevirt.io/virt-template
+  VERSION: 0.2.5
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: virt-template-controller-0.2
+      work-dir: /go/src/kubevirt.io/virt-template
+      environment:
+        GOTOOLCHAIN: local
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - mawk
+          - golang-1.26=1.26.12-r4
+          - golang-1.26-oci-config=1.26.12-r4
+        files:
+          - url: git+https://github.com/kubevirt/virt-template.git#v0.2.5
+            checksum: c938d2653d57da0702c4491077c1a9ae3194f201
+            path: /go/src/kubevirt.io/virt-template
+            spdx:
+              name: virt-template-controller
+              version: 0.2.5
+              packages:
+                - name: kubevirt.io/virt-template
+                  purl: pkg:golang/kubevirt.io/virt-template@0.2.5
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.12/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.12/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: use module mode
+          runs: |
+            set -eux -o pipefail
+
+            rm go.work go.work.sum
+            rm -r vendor
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps: []
+            download: true
+        - name: raise go directive (0.1 and 0.2)
+          runs: |
+            set -eux -o pipefail
+
+            case "$(awk '$1 == "go" {print $2; exit}' go.mod)" in
+              1.25 | 1.25.*) go mod edit -go=1.26.0 ;;
+              1.26 | 1.26.*) ;;
+              *)
+                echo "unexpected go directive; revisit this step and the toolchain line" >&2
+                exit 1
+                ;;
+            esac
+            grep -Eq '^go 1\.26(\.[0-9]+)?$' go.mod
+        - name: update go dependencies (0.1 and 0.2)
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.48.0
+              - github.com/go-openapi/swag/yamlutils@v0.28.0
+            download: true
+            pin-only: true
+        - name: update go dependencies (0.2 only)
+          uses: go/bump@v3
+          with:
+            deps:
+              - github.com/google/cel-go@v0.30.0
+            downgrade: true
+            download: true
+            pin-only: true
+        - name: download engine test modules
+          uses: go/bump@v3
+          work-dir: /go/src/kubevirt.io/virt-template/staging/src/kubevirt.io/virt-template-engine
+          with:
+            deps: []
+            download: true
+        - name: test
+          environment:
+            CGO_ENABLED: "0"
+            GOWORK: "off"
+          runs: |
+            set -eux -o pipefail
+
+            go test -mod=readonly -count=1 ./internal/apimachinery/...
+        - name: test engine
+          work-dir: /go/src/kubevirt.io/virt-template/staging/src/kubevirt.io/virt-template-engine
+          environment:
+            CGO_ENABLED: "0"
+            GOWORK: "off"
+          runs: |
+            set -eux -o pipefail
+
+            go test -mod=readonly -count=1 ./...
+        - uses: go/hermetic@v1
+        - name: build
+          uses: go/build@v1
+          environment:
+            GOFLAGS: -buildvcs=false
+          with:
+            cgo_enabled: 0
+            extra-args: -mod=readonly
+            fips: false
+            ldflags:
+              - -w
+            output: ${target.dir}/usr/bin/virt-template-controller
+            packages: ./cmd
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            bin=${target.dir}/usr/bin/virt-template-controller
+            test -x "$bin"
+            go version -m "$bin" > /tmp/buildinfo.txt
+            cat /tmp/buildinfo.txt
+            test "$(head -n 1 /tmp/buildinfo.txt)" = "$bin: go1.26.12"
+            awk '$1 == "path" && $2 == "kubevirt.io/virt-template/cmd" { f = 1 } END { exit !f }' /tmp/buildinfo.txt
+            awk '$1 == "mod" && $2 == "kubevirt.io/virt-template" { f = 1 } END { exit !f }' /tmp/buildinfo.txt
+            grep -F -- 'CGO_ENABLED=0' /tmp/buildinfo.txt
+            grep -F -- '-trimpath=true' /tmp/buildinfo.txt
+            if [ "false" = "true" ]; then
+              grep -F 'GOFIPS140' /tmp/buildinfo.txt
+            else
+              ! grep -F 'GOFIPS140' /tmp/buildinfo.txt
+            fi
+            for m in api:./api engine:./staging/src/kubevirt.io/virt-template-engine; do
+              awk -v p="kubevirt.io/virt-template-${m%%:*}" -v r="${m#*:}" '
+                $1 == "dep" { cur = $2 }
+                $1 == "=>" && cur == p && $2 == r && $3 == "(devel)" { f = 1 }
+                END { exit !f }
+              ' /tmp/buildinfo.txt
+            done
+            ! grep -F 'kubevirt.io/virt-template-client-go' /tmp/buildinfo.txt
+
+            "$bin" --help > /tmp/help.txt 2>&1
+            grep -E -- '-{1,2}health-probe-bind-address' /tmp/help.txt
+            grep -E -- '-{1,2}webhook-cert-path' /tmp/help.txt
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            bin=${target.dir}/usr/bin/virt-template-controller
+            lic=${target.dir}/usr/share/licenses/virt-template-controller
+
+            pinned=1.26.12-r4
+            test "1.26.12" = "${pinned%-r*}"
+            test "$(go env GOVERSION)" = "go1.26.12"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+            grep -q 'Additional IP Rights Grant (Patents)' /go/src/go-license/PATENTS
+            grep -q 'Apache License' LICENSE
+            grep -q 'Version 2.0' LICENSE
+
+            go version -m "$bin" | awk '
+              $1 == "dep" { if (line != "") print line; line = $2 " " $3 }
+              $1 == "=>" { line = line " => " $2 " " $3 }
+              END { if (line != "") print line }
+            ' | sort -u > /tmp/bin-mods.txt
+            go list -mod=readonly -deps \
+              -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}}{{with .Replace}} => {{.Path}} {{or .Version "(devel)"}}{{end}}{{end}}{{end}}' ./cmd \
+              | awk 'NF' | sort -u > /tmp/list-mods.txt
+            diff /tmp/bin-mods.txt /tmp/list-mods.txt
+
+            go list -mod=readonly -deps \
+              -f '{{with .Module}}{{if not .Main}}{{with .Replace}}{{if .Version}}{{.Path}}{{else}}local{{end}}{{else}}{{.Path}}{{end}} {{.Path}} {{.Dir}}{{end}}{{end}}' ./cmd \
+              | awk 'NF' | sort -u > /tmp/mod-dirs.txt
+            test "$(wc -l < /tmp/mod-dirs.txt)" -eq "$(wc -l < /tmp/bin-mods.txt)"
+            go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{$.Dir}}{{end}}{{end}}' ./cmd \
+              | awk 'NF' | sort -u > /tmp/pkg-dirs.txt
+
+            grants() {
+              find "$1" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \
+                -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) ! -iname '*.go'
+            }
+
+            install -d "$lic/third_party/go"
+            install -m 0644 LICENSE "$lic/LICENSE"
+            install -m 0644 /go/src/go-license/LICENSE "$lic/third_party/go/LICENSE"
+            install -m 0644 /go/src/go-license/PATENTS "$lic/third_party/go/PATENTS"
+            install -m 0644 /tmp/bin-mods.txt "$lic/MODULES.txt"
+
+            : > /tmp/local-mods.txt
+            while read -r key path dir; do
+              test -n "$dir"
+              test -d "$dir"
+              if [ "$key" = local ]; then
+                case "$dir" in /go/src/kubevirt.io/virt-template/*) ;; *)
+                  echo "$path resolves outside the source tree: $dir" >&2
+                  exit 1
+                  ;;
+                esac
+                if grants "$dir" | grep -q .; then
+                  echo "$path now ships its own notice in $dir" >&2
+                  exit 1
+                fi
+                echo "$path" >> /tmp/local-mods.txt
+                continue
+              fi
+              dest="$lic/third_party/$key"
+              install -d "$dest"
+              grants "$dir" | while read -r f; do install -m 0644 "$f" "$dest/"; done
+              if ! find "$dest" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \) | grep -q .; then
+                echo "no license file for $path in $dir" >&2
+                exit 1
+              fi
+              awk -v d="$dir" 'index($0, d "/") == 1' /tmp/pkg-dirs.txt | while read -r p; do
+                while [ "$p" != "$dir" ]; do
+                  rel=${p#"$dir"/}
+                  grants "$p" | while read -r f; do install -D -m 0644 "$f" "$dest/$rel/${f##*/}"; done
+                  p=${p%/*}
+                done
+              done
+            done < /tmp/mod-dirs.txt
+            sort -o /tmp/local-mods.txt /tmp/local-mods.txt
+            printf '%s\n' kubevirt.io/virt-template-api kubevirt.io/virt-template-engine | cmp - /tmp/local-mods.txt
+
+            test -f "$lic/third_party/k8s.io/apimachinery/third_party/forked/golang/LICENSE"
+            test -f "$lic/third_party/k8s.io/apimachinery/third_party/forked/golang/PATENTS"
+            test -f "$lic/third_party/google.golang.org/grpc/NOTICE.txt"
+            test -f "$lic/third_party/go.yaml.in/yaml/v2/LICENSE.libyaml"
+            if grep -rlE 'Mozilla Public License|GNU (Lesser )?General Public License' "$lic/third_party"; then
+              echo "a copyleft grant needs a source-offer decision" >&2
+              exit 1
+            fi
+        - name: virt-template-api sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: virt-template-api
+            purl: pkg:golang/kubevirt.io/virt-template-api@0.2.5
+            version: 0.2.5
+        - name: virt-template-engine sbom
+          uses: spdx@v1
+          with:
+            license: Apache-2.0
+            name: virt-template-engine
+            purl: pkg:golang/kubevirt.io/virt-template-engine@0.2.5
+            version: 0.2.5
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            out=${target.dir}/opt/docker/sbom/virt-template-controller
+            install -d "$out"
+            for n in virt-template-controller virt-template-api virt-template-engine; do
+              test -s "/opt/docker/sbom/$n/.spdx.$n.json"
+              install -m 0644 "/opt/docker/sbom/$n/.spdx.$n.json" "$out/"
+            done
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!virt-template-controller-0.1'
+                - '!virt-template-controller-0.1-fips'
+                - '!virt-template-controller-0.3'
+                - '!virt-template-controller-0.3-fips'
+                - '!virt-template-controller-0.2-fips'
+            commit: c938d2653d57da0702c4491077c1a9ae3194f201
+            deb:
+              conflicts:
+                - virt-template-controller-0.1
+                - virt-template-controller-0.1-fips
+                - virt-template-controller-0.3
+                - virt-template-controller-0.3-fips
+                - virt-template-controller-0.2-fips
+              replaces:
+                - virt-template-controller-0.1
+                - virt-template-controller-0.1-fips
+                - virt-template-controller-0.3
+                - virt-template-controller-0.3-fips
+                - virt-template-controller-0.2-fips
+            description: KubeVirt controller that reconciles VirtualMachineTemplates and VirtualMachineTemplateRequests
+            files:
+              - usr/bin/virt-template-controller
+              - usr/share/licenses/virt-template-controller
+              - opt/docker/sbom/virt-template-controller
+            license: Apache-2.0
+            name: virt-template-controller-0.2
+            provides: virt-template-controller=$pkg_full_version
+            rel: 0
+            replaces: virt-template-controller
+            url: https://github.com/kubevirt/virt-template
+            version: 0.2.5
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
