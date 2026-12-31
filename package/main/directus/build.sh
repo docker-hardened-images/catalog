@@ -115,6 +115,10 @@ node -e '
     // knex fills its optional mysql2 peer from this catalog line, so the
     // lockfile re-resolve below moves those copies with the catalog pin.
     ["mysql2: 3.24.4", "mysql2: 3.25.0", "mysql2: 3.25.0", "CVE-2026-139877"],
+    // The direct importers declare js-yaml as a catalog: specifier, which a
+    // version selector in patch/pnpm-bumps.json does not match; the lockfile
+    // re-resolve below moves them with the catalog pin.
+    ["js-yaml: 4.3.2", "js-yaml: 4.3.3", "js-yaml: 4.3.3", "CVE-2026-162278"],
   ]) {
     const line = "\n  " + from + "\n";
     const currentLine = "\n  " + current + "\n";
