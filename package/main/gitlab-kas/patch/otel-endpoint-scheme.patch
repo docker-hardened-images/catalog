@@ -1,0 +1,105 @@
+Subject: Preserve the KAS-configured OTLP transport
+Origin: DHI-internal (KAS exporter compatibility)
+Base-Tree: git https://gitlab.com/gitlab-org/cluster-integration/gitlab-agent.git a43afb51f6770c7904d3a7475db18db71f5b8585
+Verify: test internal/cmd/kas/dhi_tracing_https_test.go::TestTracingHTTPSWithSharedOTLPEndpoint
+Forwarded: no
+Drop-When: never: no upstream release has been identified that applies the KAS-configured scheme explicitly
+
+OpenTelemetry reads the shared endpoint environment before applying KAS's options.
+Pass the configured URL so its scheme takes precedence. Keep WithURLPath to
+preserve KAS's existing path normalization and the default /v1/traces.
+
+diff --git a/internal/cmd/kas/command.go b/internal/cmd/kas/command.go
+--- a/internal/cmd/kas/command.go
++++ b/internal/cmd/kas/command.go
+@@ -900,8 +900,8 @@
+ 	case "http":
+-		otlpOptions = append(otlpOptions, otlptracehttp.WithInsecure())
++		// WithEndpointURL selects plaintext for an explicit http URL.
+ 	default:
+ 		return nil, fmt.Errorf("unsupported schema of tracing url %q, only `http` and `https` are permitted", u.Scheme)
+ 	}
+ 
+-	otlpOptions = append(otlpOptions, otlptracehttp.WithEndpoint(u.Host), otlptracehttp.WithURLPath(u.Path))
++	otlpOptions = append(otlpOptions, otlptracehttp.WithEndpointURL(u.String()), otlptracehttp.WithURLPath(u.Path))
+ 
+diff --git a/internal/cmd/kas/dhi_tracing_https_test.go b/internal/cmd/kas/dhi_tracing_https_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/cmd/kas/dhi_tracing_https_test.go
+@@ -0,0 +1,75 @@
++package kas
++
++import (
++	"encoding/json"
++	"encoding/pem"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++	"gitlab.com/gitlab-org/cluster-integration/gitlab-agent/v19/pkg/kascfg"
++	"google.golang.org/protobuf/encoding/protojson"
++)
++
++func TestTracingHTTPSWithSharedOTLPEndpoint(t *testing.T) {
++	t.Setenv("GITLAB_TRACING", "")
++	t.Setenv("OTEL_CONFIG_FILE", "")
++	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
++	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
++	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_INSECURE", "false")
++	t.Setenv("OTEL_TRACES_SAMPLER", "always_on")
++
++	for _, tc := range []struct {
++		name, path, wantPath string
++	}{
++		{"custom path", "/collector/spans", "/collector/spans"},
++		{"default path", "", "/v1/traces"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got := make(chan struct{}, 1)
++			collector := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if r.Method != http.MethodPost || r.URL.Path != tc.wantPath {
++					http.Error(w, "unexpected OTLP request", http.StatusBadRequest)
++					return
++				}
++				select {
++				case got <- struct{}{}:
++				default:
++				}
++				w.Header().Set("Content-Type", "application/x-protobuf")
++			}))
++			t.Cleanup(collector.Close)
++
++			ca := filepath.Join(t.TempDir(), "collector-ca.pem")
++			cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: collector.Certificate().Raw})
++			require.NoError(t, os.WriteFile(ca, cert, 0o600))
++
++			raw, err := json.Marshal(map[string]string{
++				"otlp_endpoint":            collector.URL + tc.path,
++				"otlp_ca_certificate_file": ca,
++			})
++			require.NoError(t, err)
++			var tracing kascfg.TracingCF
++			require.NoError(t, protojson.Unmarshal(raw, &tracing))
++
++			o := &options{
++				log: slog.Default(),
++				configuration: &kascfg.ConfigurationFile{
++					Observability: &kascfg.ObservabilityCF{
++						Tracing: &tracing,
++					},
++				},
++			}
++			obs, stop, err := o.constructObservabilityTools(t.Context(), 1234)
++			require.NoError(t, err, "initialize KAS observability with HTTPS tracing")
++			_, span := obs.tracer.Start(t.Context(), "test span")
++			span.End()
++			require.NoError(t, stop(), "flush and stop the tracer")
++			require.Len(t, got, 1, "collector should receive an HTTPS export on %s using the configured CA", tc.wantPath)
++		})
++	}
++}
