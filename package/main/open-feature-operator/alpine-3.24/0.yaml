@@ -1,0 +1,562 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-open-feature-operator
+variant: runtime
+tags:
+  - 0.9.4-alpine3.24
+  - 0.9.4-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+dates:
+  release: "2022-05-30"
+vars:
+  COMMIT_SHA: 3fe689c5ce6fc73d3add8ef2e37583db7ab506a5
+  GO_LICENSE_SHA256: 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  GO_PATENTS_SHA256: 96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+  GO_UPSTREAM_VERSION: 1.27.5
+  GOLANG_VERSION: 1.27.5-r3
+  PACKAGE_NAME: open-feature-operator-0
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.9"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.9.4
+  VERSION: 0.9.4
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: open-feature-operator-0
+      work-dir: /go/src/github.com/open-feature/open-feature-operator
+      environment:
+        CGO_ENABLED: "0"
+        GOTOOLCHAIN: local
+        GOWORK: "off"
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - jq
+          - mawk
+          - sed
+          - golang-1.27=1.27.5-r3
+          - golang-1.27-oci-config=1.27.5-r3
+        files:
+          - url: git+https://github.com/open-feature/open-feature-operator.git#v0.9.4
+            checksum: 3fe689c5ce6fc73d3add8ef2e37583db7ab506a5
+            path: /go/src/github.com/open-feature/open-feature-operator
+            spdx:
+              name: open-feature-operator
+              version: 0.9.4
+              packages:
+                - name: open-feature-operator
+                  purl: pkg:golang/github.com/open-feature/open-feature-operator@0.9.4
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.27.5/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: check go toolchain
+          runs: |
+            set -eux -o pipefail
+
+            go env GOVERSION GOTOOLCHAIN GOFLAGS CGO_ENABLED GOWORK
+            test "$(go env GOVERSION)" = "go1.27.5"
+            test "$(go env GOTOOLCHAIN)" = local
+            test "$(go env GOWORK)" = off
+        - name: raise go directive for updated dependencies
+          runs: |
+            set -eux -o pipefail
+
+            grep -q '^go 1.25.0$' go.mod
+            go mod edit -go=1.26.0
+            grep -q '^go 1.26.0$' go.mod
+            grep -q '^godebug default=go1.25$' go.mod
+            if grep -qE '^[[:space:]]*(replace|exclude|toolchain)([[:space:]]|\()' go.mod; then
+              echo "go.mod has replace, exclude or toolchain directives; the in-tree build would not match upstream" >&2
+              exit 1
+            fi
+            go mod edit -json | jq -r '.Require[] | .Path + " " + .Version' | LC_ALL=C sort -u > /go/upstream-requires.txt
+            test -s /go/upstream-requires.txt
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - golang.org/x/net@v0.64.0
+              - golang.org/x/text@v0.44.0
+              - google.golang.org/grpc@v1.85.0
+              - go.opentelemetry.io/otel@v1.48.0
+              - go.opentelemetry.io/otel/sdk@v1.48.0
+              - go.opentelemetry.io/otel/trace@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.48.0
+              - github.com/klauspost/compress@v1.20.2
+            downgrade: true
+            download: true
+            pin-only: true
+            tidy: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+              export GODEBUG=fips140=on
+            fi
+
+            pkgs=$(GOFLAGS=-mod=readonly GOPROXY=off go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./internal/...)
+            test "$(printf '%s\n' "$pkgs" | awk 'NF' | wc -l)" -eq 9
+            GOFLAGS=-mod=readonly GOPROXY=off go test -count=1 ./internal/...
+        - name: build
+          uses: go/build@v1
+          with:
+            extra-env: GOFLAGS=-buildvcs=false
+            fips: false
+            ldflags:
+              - -w
+            output: ${target.dir}/usr/bin/open-feature-operator
+            packages: ./cmd
+        - name: build dev
+          uses: go/build@v1
+          with:
+            extra-env: GOFLAGS=-buildvcs=false
+            fips: false
+            ldflags:
+              - -w
+            output: ${target.dir}/usr/bin/open-feature-operator-dev
+            packages: ./cmd
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            runtime=${target.dir}/usr/bin/open-feature-operator
+            devbin=${target.dir}/usr/bin/open-feature-operator-dev
+            gofips140=
+            if [ "false" = "true" ]; then
+              gofips140=v1.0.0
+            fi
+            test -x "$runtime"
+            test -x "$devbin"
+
+            build_setting() {
+              awk -v s="$2" '$1=="build" && $2==s {found=1} END {exit !found}' "$1"
+            }
+            ldflag_words() {
+              awk '$1=="build" && index($2, "-ldflags=")==1 {sub(/^[^=]*=/, ""); print}' "$1" | tr ' "' '\n\n' | awk 'NF'
+            }
+            bin_mods() {
+              awk '
+                $1=="dep" {if (p != "") print p, v; p=$2; v=$3; next}
+                $1=="=>" {if ($2 ~ /^\.\.?\//) v="(devel)"; else {p=$2; v=$3}; next}
+                END {if (p != "") print p, v}' "$1" | LC_ALL=C sort -u
+            }
+            at_least() {
+              test "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2"
+            }
+
+            GOFIPS140=$gofips140 GOFLAGS=-mod=readonly GOPROXY=off go list -deps \
+              -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}}{{end}}{{end}}' ./cmd \
+              | awk 'NF' | LC_ALL=C sort -u > /tmp/list-deps.txt
+            test -s /tmp/list-deps.txt
+
+            for bin in "$runtime" "$devbin"; do
+              go version -m "$bin" > /tmp/buildinfo.txt
+              cat /tmp/buildinfo.txt
+              head -n 1 /tmp/buildinfo.txt | grep -F ": go1.27.5" > /dev/null
+              awk '$1=="path" && $2=="github.com/open-feature/open-feature-operator/cmd" {found=1} END {exit !found}' /tmp/buildinfo.txt
+              awk '$1=="mod" && $2=="github.com/open-feature/open-feature-operator" && $3=="(devel)" {found=1} END {exit !found}' /tmp/buildinfo.txt
+              build_setting /tmp/buildinfo.txt CGO_ENABLED=0
+              if grep -qE 'vcs\.|\+dirty' /tmp/buildinfo.txt; then
+                echo "$bin: VCS stamping leaked into build info" >&2
+                exit 1
+              fi
+              if grep -qF -- '-X ' /tmp/buildinfo.txt; then
+                echo "$bin: an -X stamp reached the link" >&2
+                exit 1
+              fi
+              if grep -qE '^[[:space:]]+=>' /tmp/buildinfo.txt; then
+                echo "$bin: a module replacement reached the build" >&2
+                exit 1
+              fi
+              bin_mods /tmp/buildinfo.txt > /tmp/bin-mods.txt
+              diff /tmp/list-deps.txt /tmp/bin-mods.txt
+              grep -qxF 'github.com/open-feature/open-feature-operator/api v0.2.50' /tmp/bin-mods.txt
+              for want in golang.org/x/net:v0.64.0 golang.org/x/text:v0.44.0 google.golang.org/grpc:v1.85.0 \
+                go.opentelemetry.io/otel:v1.48.0 go.opentelemetry.io/otel/sdk:v1.48.0 \
+                go.opentelemetry.io/otel/trace:v1.48.0 go.opentelemetry.io/otel/exporters/otlp/otlptrace:v1.48.0 \
+                go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc:v1.48.0 \
+                github.com/klauspost/compress:v1.20.2 github.com/google/cel-go:v0.22.0; do
+                grep -qxF "${want%%:*} ${want#*:}" /tmp/bin-mods.txt
+              done
+              grep -E '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=' /tmp/buildinfo.txt
+              if [ "false" = "true" ]; then
+                grep -qE '^[[:space:]]+build[[:space:]]+GOFIPS140=v1\.0\.0(-[0-9a-f]+)?$' /tmp/buildinfo.txt
+                grep -qE '^[[:space:]]+build[[:space:]]+DefaultGODEBUG=(.*,)?fips140=on(,|$)' /tmp/buildinfo.txt
+              elif grep -q fips140 /tmp/buildinfo.txt; then
+                echo "$bin: FIPS build settings on a non-FIPS build" >&2
+                exit 1
+              fi
+            done
+
+            go version -m "$runtime" > /tmp/runtime-buildinfo.txt
+            go version -m "$devbin" > /tmp/dev-buildinfo.txt
+            bin_mods /tmp/runtime-buildinfo.txt > /tmp/runtime-mods.txt
+            bin_mods /tmp/dev-buildinfo.txt > /tmp/dev-mods.txt
+            diff /tmp/runtime-mods.txt /tmp/dev-mods.txt
+            wc -l /tmp/runtime-mods.txt
+
+            test -s /go/upstream-requires.txt
+            if grep '^github.com/rogpeppe/go-internal ' /tmp/runtime-mods.txt; then
+              echo "go-internal is linked; recheck the tidy downgrade from v1.14.1 to v1.12.0" >&2
+              exit 1
+            fi
+            while read -r path version; do
+              want=$(awk -v p="$path" '$1==p {print $2}' /go/upstream-requires.txt)
+              [ -n "$want" ] || continue
+              if ! at_least "$version" "$want"; then
+                echo "$path ships at $version, below upstream's $want" >&2
+                exit 1
+              fi
+            done < /tmp/runtime-mods.txt
+
+            build_setting /tmp/runtime-buildinfo.txt -trimpath=true
+            ldflag_words /tmp/runtime-buildinfo.txt | grep -Fx -- -w > /dev/null
+            if ldflag_words /tmp/runtime-buildinfo.txt | grep -x -- -s; then
+              echo "the runtime build must not pass -s; upstream keeps the symbol table" >&2
+              exit 1
+            fi
+            if grep -F -- '-trimpath' /tmp/dev-buildinfo.txt; then
+              echo "the dev build must not use -trimpath" >&2
+              exit 1
+            fi
+            if ldflag_words /tmp/dev-buildinfo.txt | grep -x -e -s -e -w; then
+              echo "the dev build must keep its symbols" >&2
+              exit 1
+            fi
+            go tool nm "$runtime" > /tmp/runtime-nm.txt
+            go tool nm "$devbin" > /tmp/dev-nm.txt
+            awk '$3=="main.main" {found=1} END {exit !found}' /tmp/runtime-nm.txt
+            awk '$3=="main.main" {found=1} END {exit !found}' /tmp/dev-nm.txt
+            for nm in /tmp/runtime-nm.txt /tmp/dev-nm.txt; do
+              if grep -E 'github\.com/google/cel-go/ext\.(NativeTypes|ParseStructTag)' "$nm"; then
+                echo "a cel-go GHSA-gcjh-h69q-9w9g symbol is linked; revisit the README and VEX" >&2
+                exit 1
+              fi
+            done
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/open-feature/open-feature-operator
+            runtime=${target.dir}/usr/bin/open-feature-operator
+            lic=${target.dir}/usr/share/licenses/open-feature-operator
+            goroot=$(go env GOROOT)
+            gofips140=
+            if [ "false" = "true" ]; then
+              gofips140=v1.0.0
+            fi
+
+            notice_files() {
+              find "$1" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \
+                -o -iname 'NOTICE*' -o -iname 'PATENTS*' \) -printf '%f\n' | LC_ALL=C sort
+            }
+
+            test -s "$src/LICENSE"
+            grep -q 'Apache License' "$src/LICENSE"
+            grep -q 'Version 2.0' "$src/LICENSE"
+            test "$(go env GOVERSION)" = "go1.27.5"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+            grep -q 'Additional IP Rights Grant (Patents)' /go/src/go-license/PATENTS
+            install -D -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -d "$lic/third_party/go"
+            install -m 0644 /go/src/go-license/LICENSE /go/src/go-license/PATENTS "$lic/third_party/go/"
+
+            go version -m "$runtime" | awk '$1=="dep" {print $2, $3}' | LC_ALL=C sort -u > /tmp/bin-mods.txt
+            GOFIPS140=$gofips140 GOFLAGS=-mod=readonly GOPROXY=off go list -deps \
+              -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' ./cmd \
+              | awk 'NF' | LC_ALL=C sort -u > /tmp/dep-mods-dirs.txt
+            awk '{print $1, $2}' /tmp/dep-mods-dirs.txt | LC_ALL=C sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+
+            GOFIPS140=$gofips140 GOFLAGS=-mod=readonly GOPROXY=off go list -deps -f '{{if .Standard}}{{.ImportPath}}{{end}}' ./cmd \
+              | awk -F/ '$1=="vendor" && $2=="golang.org" && $3=="x" {print $4}' | LC_ALL=C sort -u > /tmp/std-vendor.txt
+            test -s /tmp/std-vendor.txt
+            while read -r mod; do
+              dest="$lic/third_party/go/vendor/golang.org/x/$mod"
+              install -d "$dest"
+              install -m 0644 "$goroot/src/vendor/golang.org/x/$mod/LICENSE" "$goroot/src/vendor/golang.org/x/$mod/PATENTS" "$dest/"
+            done < /tmp/std-vendor.txt
+
+            : > /tmp/root-notices.txt
+            while read -r path version dir; do
+              test -d "$dir"
+              notice_files "$dir" > /tmp/root-selected.txt
+              if ! grep -qiE '^(LICEN[CS]E|COPYING)' /tmp/root-selected.txt; then
+                echo "no root license for $path $version in $dir" >&2
+                exit 1
+              fi
+              dest="$lic/third_party/$path@$version"
+              install -d "$dest"
+              while read -r name; do
+                install -m 0644 "$dir/$name" "$dest/$name"
+                cmp "$dir/$name" "$dest/$name"
+                echo "$path@$version $name" >> /tmp/root-notices.txt
+              done < /tmp/root-selected.txt
+              find "$dest" -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort > /tmp/root-staged.txt
+              diff /tmp/root-selected.txt /tmp/root-staged.txt
+            done < /tmp/dep-mods-dirs.txt
+
+            GOFIPS140=$gofips140 GOFLAGS=-mod=readonly GOPROXY=off go list -deps \
+              -f '{{with .Module}}{{if not .Main}}{{$.Dir}} {{.Dir}} {{.Path}} {{.Version}}{{end}}{{end}}' ./cmd \
+              | awk 'NF == 4' | LC_ALL=C sort -u > /tmp/pkg-dirs.txt
+            test -s /tmp/pkg-dirs.txt
+            : > /tmp/nested-notices.unsorted
+            while read -r pkgdir moddir modpath modversion; do
+              case "$pkgdir" in "$moddir" | "$moddir"/*) ;; *)
+                echo "$pkgdir is outside $moddir" >&2
+                exit 1
+                ;;
+              esac
+              d="$pkgdir"
+              while [ "$d" != "$moddir" ]; do
+                notice_files "$d" | while read -r name; do
+                  rel=${d#$moddir/}/$name
+                  install -D -m 0644 "$d/$name" "$lic/third_party/$modpath@$modversion/$rel"
+                  echo "$modpath $rel" >> /tmp/nested-notices.unsorted
+                done
+                d=$(dirname "$d")
+              done
+            done < /tmp/pkg-dirs.txt
+            LC_ALL=C sort -u /tmp/nested-notices.unsorted > /tmp/nested-notices.txt
+
+            LC_ALL=C sort > /tmp/nested-notices.expected << 'EOF'
+            github.com/klauspost/compress internal/snapref/LICENSE
+            github.com/klauspost/compress zstd/internal/xxhash/LICENSE.txt
+            github.com/prometheus/client_golang internal/github.com/golang/gddo/LICENSE
+            k8s.io/apimachinery third_party/forked/golang/LICENSE
+            k8s.io/apimachinery third_party/forked/golang/PATENTS
+            k8s.io/kube-openapi pkg/internal/third_party/go-json-experiment/json/LICENSE
+            k8s.io/kube-openapi pkg/internal/third_party/govalidator/LICENSE
+            k8s.io/kube-openapi pkg/validation/errors/LICENSE
+            k8s.io/kube-openapi pkg/validation/spec/LICENSE
+            k8s.io/kube-openapi pkg/validation/strfmt/LICENSE
+            k8s.io/utils internal/third_party/forked/golang/LICENSE
+            k8s.io/utils internal/third_party/forked/golang/PATENTS
+            sigs.k8s.io/yaml goyaml.v2/LICENSE
+            sigs.k8s.io/yaml goyaml.v2/LICENSE.libyaml
+            sigs.k8s.io/yaml goyaml.v2/NOTICE
+            EOF
+            if ! diff /tmp/nested-notices.expected /tmp/nested-notices.txt; then
+              echo "nested notices changed; review the new grants and update the expected list" >&2
+              exit 1
+            fi
+
+            awk '{print $1 "@" $2}' /tmp/bin-mods.txt | LC_ALL=C sort -u > /tmp/want-dirs.txt
+            find "$lic/third_party" -mindepth 1 -type d -name '*@*' -prune -printf '%P\n' | LC_ALL=C sort -u > /tmp/have-dirs.txt
+            diff /tmp/want-dirs.txt /tmp/have-dirs.txt
+
+            if grep -rl -i -E 'GNU (Lesser |Library |Affero )?General Public|Mozilla Public License|Eclipse Public License|CDDL' "$lic"; then
+              echo "copyleft license text among the bundled notices" >&2
+              exit 1
+            fi
+
+            cat /tmp/bin-mods.txt /tmp/root-notices.txt /tmp/nested-notices.txt /tmp/std-vendor.txt
+            sha256sum /tmp/bin-mods.txt /tmp/root-notices.txt /tmp/nested-notices.txt
+            wc -l /tmp/bin-mods.txt /tmp/root-notices.txt /tmp/nested-notices.txt /tmp/std-vendor.txt
+
+            install -d "${target.dir}/dev/usr/share/licenses"
+            cp -a "$lic" "${target.dir}/dev/usr/share/licenses/"
+        - name: check api identity
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/open-feature/open-feature-operator
+            moddir=$(GOFLAGS=-mod=readonly GOPROXY=off go list -m -f '{{.Dir}}' github.com/open-feature/open-feature-operator/api)
+            test -n "$moddir"
+            test -d "$moddir"
+            test "$(GOFLAGS=-mod=readonly GOPROXY=off go list -m -f '{{.Version}}' github.com/open-feature/open-feature-operator/api)" = v0.2.50
+            (cd "$src/api" && find . -type f \( -name '*.go' -o -name go.mod \) | LC_ALL=C sort) > /tmp/api-tree.txt
+            (cd "$moddir" && find . -type f \( -name '*.go' -o -name go.mod \) | LC_ALL=C sort) > /tmp/api-module.txt
+            test -s /tmp/api-tree.txt
+            diff /tmp/api-tree.txt /tmp/api-module.txt
+            while read -r f; do
+              cmp "$src/api/$f" "$moddir/$f"
+            done < /tmp/api-tree.txt
+            wc -l /tmp/api-tree.txt
+        - name: record api module files
+          work-dir: /go/src/github.com/open-feature/open-feature-operator/api
+          runs: |
+            set -eux -o pipefail
+
+            sha256sum go.mod go.sum > /tmp/api-modfiles.sha256
+            cat /tmp/api-modfiles.sha256
+        - name: prefetch api test modules
+          uses: go/bump@v3
+          work-dir: /go/src/github.com/open-feature/open-feature-operator/api
+          environment:
+            GOMODCACHE: /go/api-test-modcache
+          with:
+            deps: []
+            download: true
+            pin-only: true
+        - name: check api module files
+          work-dir: /go/src/github.com/open-feature/open-feature-operator/api
+          runs: |
+            set -eux -o pipefail
+
+            sha256sum -c /tmp/api-modfiles.sha256
+            test -d /go/api-test-modcache/golang.org/x/net@v0.34.0
+        - name: test api
+          work-dir: /go/src/github.com/open-feature/open-feature-operator/api
+          environment:
+            GOMODCACHE: /go/api-test-modcache
+          runs: |
+            set -eux -o pipefail
+
+            if [ "false" = "true" ]; then
+              export GOFIPS140=v1.0.0
+              export GODEBUG=fips140=on
+            fi
+
+            GOFLAGS=-mod=readonly GOPROXY=off go test -count=1 ./...
+        - name: stage binary for sbom scan
+          runs: |
+            set -eux -o pipefail
+
+            rm -rf /tmp/sbom-bin
+            install -D -m 0755 "${target.dir}/usr/bin/open-feature-operator" /tmp/sbom-bin/open-feature-operator
+        - name: binary sbom
+          uses: sbom@v1
+          with:
+            prefix: open-feature-operator-binscan
+            source: /tmp/sbom-bin
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            S=/opt/docker/sbom
+            srcdoc=$S/open-feature-operator/.spdx.open-feature-operator.json
+            scan=$S/open-feature-operator-binscan/.spdx.open-feature-operator-binscan.json
+            product='pkg:golang/github.com/open-feature/open-feature-operator@0.9.4'
+            work=$(mktemp -d)
+            test -s "$srcdoc"
+            test -s "$scan"
+            grep -qF "\"$product\"" "$srcdoc"
+
+            norm() {
+              sed -e 's#^pkg:golang/##' -e 's/?.*$//' -e 's/%2[bB]/+/g' | tr 'A-Z' 'a-z'
+            }
+
+            go version -m "${target.dir}/usr/bin/open-feature-operator" | awk '$1=="dep" {print $2 "@" $3}' | tr 'A-Z' 'a-z' \
+              | LC_ALL=C sort -u > "$work/linked.txt"
+            test -s "$work/linked.txt"
+            jq -r '.packages[]? | .externalRefs[]? | select(.referenceType == "purl") | .referenceLocator' "$scan" \
+              | grep '^pkg:golang/' | norm | LC_ALL=C sort -u > "$work/scan.txt"
+            cat "$work/scan.txt"
+            grep -qx "stdlib@v1.27.5" "$work/scan.txt"
+            test "$(grep -c '^stdlib@' "$work/scan.txt")" -eq 1
+            grep -v -e '^stdlib@' -e '^github.com/open-feature/open-feature-operator@' "$work/scan.txt" > "$work/scan-mods.txt"
+            if [ "false" = "true" ]; then
+              sed -i '/^golang\.org\/fips140@/d' "$work/scan-mods.txt"
+            elif grep '^golang\.org/fips140@' "$work/scan.txt"; then
+              echo "the non-FIPS scan names a FIPS module snapshot" >&2
+              exit 1
+            fi
+            diff "$work/linked.txt" "$work/scan-mods.txt"
+
+            jq -s --arg main 'github.com/open-feature/open-feature-operator@' '
+              def key: ascii_downcase | sub("^pkg:golang/"; "") | sub("\\?.*$"; "") | gsub("%2[bB]"; "+");
+              def purls: [.externalRefs[]? | select(.referenceType == "purl") | .referenceLocator];
+              .[0] as $src | .[1] as $scan
+              | $src
+              | .packages = ((.packages // []) + ([
+                  $scan.packages[]?
+                  | select(any(.externalRefs[]?; .referenceType == "purl" and (.referenceLocator | startswith("pkg:golang/"))))
+                  | select(any(.externalRefs[]?; .referenceType == "purl" and ((.referenceLocator | key) | startswith($main))) | not)
+                ] | unique_by(purls | map(key))))
+            ' "$srcdoc" "$scan" > "$work/assembled.json"
+            jq -r '.packages[]? | .externalRefs[]? | select(.referenceType == "purl") | .referenceLocator' "$work/assembled.json" > "$work/purls.txt"
+            test -z "$(norm < "$work/purls.txt" | LC_ALL=C sort | uniq -d)"
+            test -z "$(jq -r '.packages[]?.SPDXID' "$work/assembled.json" | LC_ALL=C sort | uniq -d)"
+            test "$(grep -c '^pkg:golang/github.com/open-feature/open-feature-operator@' "$work/purls.txt")" -eq 1
+            grep -qxF "$product" "$work/purls.txt"
+            grep '^pkg:golang/' "$work/purls.txt" | norm | grep -v -e '^stdlib@' -e '^github.com/open-feature/open-feature-operator@' -e '^golang.org/fips140@' \
+              | LC_ALL=C sort -u > "$work/assembled-mods.txt"
+            diff "$work/linked.txt" "$work/assembled-mods.txt"
+            wc -l "$work/linked.txt" "$work/purls.txt"
+
+            for root in "${target.dir}" "${target.dir}/dev"; do
+              install -D -m 0644 "$work/assembled.json" "$root/opt/docker/sbom/open-feature-operator/.spdx.open-feature-operator.json"
+            done
+            rm -r "$S/open-feature-operator-binscan" /tmp/sbom-bin "$work"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!open-feature-operator-0-dev'
+                - '!open-feature-operator-0-fips'
+                - '!open-feature-operator-0-fips-dev'
+            commit: 3fe689c5ce6fc73d3add8ef2e37583db7ab506a5
+            deb:
+              conflicts:
+                - open-feature-operator-0-dev
+                - open-feature-operator-0-fips
+                - open-feature-operator-0-fips-dev
+            description: OpenFeature Operator, a Kubernetes operator that deploys flagd and injects it into workloads from OpenFeature custom resources
+            files:
+              - usr/bin/open-feature-operator
+              - usr/share/licenses/open-feature-operator
+              - opt/docker/sbom/open-feature-operator
+            license: Apache-2.0
+            name: open-feature-operator-0
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!open-feature-operator-0'
+                    - '!open-feature-operator-0-fips'
+                    - '!open-feature-operator-0-fips-dev'
+                deb:
+                  conflicts:
+                    - open-feature-operator-0
+                    - open-feature-operator-0-fips
+                    - open-feature-operator-0-fips-dev
+                description: OpenFeature Operator debug build with symbols and source paths
+                files:
+                  - path: usr/bin/open-feature-operator
+                    source: usr/bin/open-feature-operator-dev
+                  - path: usr/share/licenses/open-feature-operator
+                    source: dev/usr/share/licenses/open-feature-operator
+                  - path: opt/docker/sbom/open-feature-operator
+                    source: dev/opt/docker/sbom/open-feature-operator
+                name: open-feature-operator-0-dev
+            url: https://github.com/open-feature/open-feature-operator
+            version: 0.9.4
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
