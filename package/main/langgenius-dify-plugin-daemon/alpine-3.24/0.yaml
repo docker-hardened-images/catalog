@@ -1,0 +1,421 @@
+# syntax=dhi.io/build:2-alpine3.24
+
+image: dhi.io/pkg-langgenius-dify-plugin-daemon
+variant: runtime
+tags:
+  - 0.6.20-alpine3.24
+  - 0.6.20-r0-alpine3.24
+platforms:
+  - linux/amd64
+  - linux/arm64
+vars:
+  COMMIT_SHA: f27cfb06764446d0a73db8880711153555b477cf
+  GO_LICENSE_SHA256: 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  GO_PATENTS_SHA256: 96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+  GOLANG_UPSTREAM_VERSION: 1.26.12
+  GOLANG_VERSION: 1.26.12-r4
+  REL: "0"
+  SEMVER_MAJOR_MINOR_VERSION: "0.6"
+  SEMVER_MAJOR_VERSION: "0"
+  SEMVER_VERSION: 0.6.20
+  VERSION: 0.6.20
+contents:
+  repositories:
+    - https://dhi.io/apk/alpine/v3.24/main
+    - https://dhi.io/apk/alpine/v3.23/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+    - https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+  keyring:
+    - https://dhi.io/keyring/dhi-apk@docker-0F81AD7700D99184.rsa.pub
+  packages:
+    - alpine-baselayout-data
+  builds:
+    - name: langgenius-dify-plugin-daemon-0
+      work-dir: /go/src/github.com/langgenius/dify-plugin-daemon
+      contents:
+        packages:
+          - busybox
+          - bash
+          - ca-certificates-bundle
+          - coreutils
+          - findutils
+          - golang-1.26=1.26.12-r4
+          - golang-1.26-oci-config=1.26.12-r4
+          - mawk
+        files:
+          - url: git+https://github.com/langgenius/dify-plugin-daemon.git#0.6.20
+            checksum: f27cfb06764446d0a73db8880711153555b477cf
+            path: /go/src/github.com/langgenius/dify-plugin-daemon
+            spdx:
+              name: langgenius-dify-plugin-daemon
+              version: 0.6.20
+              packages:
+                - name: dify-plugin-daemon
+                  purl: pkg:golang/github.com/langgenius/dify-plugin-daemon@0.6.20
+                  license: Apache-2.0
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.12/LICENSE
+            checksum: sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+            path: /go/src/go-license/LICENSE
+            uid: 0
+            gid: 0
+          - url: https://raw.githubusercontent.com/golang/go/go1.26.12/PATENTS
+            checksum: sha256:96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc
+            path: /go/src/go-license/PATENTS
+            uid: 0
+            gid: 0
+      pipeline:
+        - name: check go toolchain
+          runs: |
+            set -eux -o pipefail
+
+            go env GOVERSION GOTOOLCHAIN GOFLAGS CGO_ENABLED
+            test "$(go env GOVERSION)" = "go1.26.12"
+            test "$(go env GOTOOLCHAIN)" = local
+        - name: update go dependencies
+          uses: go/bump@v3
+          with:
+            deps:
+              - go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.48.0
+              - go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.48.0
+            download: true
+        - uses: go/hermetic@v1
+        - name: test
+          runs: |
+            set -eux -o pipefail
+
+            test "$(go env GOTOOLCHAIN)" = local
+            go list -e ./pkg/... ./cmd/... ./internal/types/... > /tmp/all-pkgs.txt
+            grep -v -x \
+              -e github.com/langgenius/dify-plugin-daemon/cmd/commandline/signature \
+              -e github.com/langgenius/dify-plugin-daemon/cmd/license/sign \
+              -e github.com/langgenius/dify-plugin-daemon/pkg/license/private_key \
+              -e github.com/langgenius/dify-plugin-daemon/pkg/plugin_packager \
+              -e github.com/langgenius/dify-plugin-daemon/pkg/plugin_packager/signer \
+              -e github.com/langgenius/dify-plugin-daemon/pkg/utils/cache \
+              -e github.com/langgenius/dify-plugin-daemon/pkg/utils/cache/helper \
+              /tmp/all-pkgs.txt > /tmp/test-pkgs.txt
+            test "$(wc -l < /tmp/all-pkgs.txt)" -eq "$(($(wc -l < /tmp/test-pkgs.txt) + 7))"
+            env -u GODEBUG CGO_ENABLED=0 go test $(cat /tmp/test-pkgs.txt)
+        - name: build dify-plugin-daemon
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -X github.com/langgenius/dify-plugin-daemon/pkg/manifest.VersionX=0.6.20
+              - -X github.com/langgenius/dify-plugin-daemon/pkg/manifest.BuildTimeX=$(date -ud @${SOURCE_DATE_EPOCH} +%Y-%m-%dT%H:%M:%S%z)
+            output: ${target.dir}/usr/bin/dify-plugin-daemon
+            packages: ./cmd/server
+        - name: build dify-plugin
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -X main.VersionX=0.6.20
+            output: ${target.dir}/usr/bin/dify-plugin
+            packages: ./cmd/commandline
+        - name: build dify-plugin-daemon dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -X github.com/langgenius/dify-plugin-daemon/pkg/manifest.VersionX=0.6.20
+              - -X github.com/langgenius/dify-plugin-daemon/pkg/manifest.BuildTimeX=$(date -ud @${SOURCE_DATE_EPOCH} +%Y-%m-%dT%H:%M:%S%z)
+            output: ${target.dir}/usr/bin/dify-plugin-daemon-dev
+            packages: ./cmd/server
+            strip: false
+        - name: build dify-plugin dev
+          uses: go/build@v1
+          with:
+            cgo_enabled: 0
+            fips: false
+            ldflags:
+              - -X main.VersionX=0.6.20
+            output: ${target.dir}/usr/bin/dify-plugin-dev
+            packages: ./cmd/commandline
+            strip: false
+        - name: verify build info
+          runs: |
+            set -eux -o pipefail
+
+            bindir=${target.dir}/usr/bin
+            build_setting() {
+              awk -v s="$2" '$1=="build" && $2==s {found=1} END {exit !found}' "$1"
+            }
+            ldflag_words() {
+              awk '$1=="build" && index($2, "-ldflags=")==1 {sub(/^[^=]*=/, ""); print}' "$1" | tr ' "' '\n\n' | awk 'NF'
+            }
+
+            for name in dify-plugin-daemon dify-plugin; do
+              runtime=$bindir/$name
+              devbin=$bindir/$name-dev
+              test -x "$runtime"
+              test -x "$devbin"
+              go version -m "$runtime" > "/tmp/$name-runtime.txt"
+              go version -m "$devbin" > "/tmp/$name-dev.txt"
+              cat "/tmp/$name-runtime.txt" "/tmp/$name-dev.txt"
+
+              build_setting "/tmp/$name-runtime.txt" -trimpath=true
+              ldflag_words "/tmp/$name-runtime.txt" | grep -x -- -w > /dev/null
+              if ldflag_words "/tmp/$name-runtime.txt" | grep -x -- -s; then
+                echo "$name must keep its symbol table, as upstream's build does" >&2
+                exit 1
+              fi
+              if grep -F -- '-trimpath' "/tmp/$name-dev.txt"; then
+                echo "the $name dev build must not use -trimpath" >&2
+                exit 1
+              fi
+              if ldflag_words "/tmp/$name-dev.txt" | grep -x -e -s -e -w; then
+                echo "the $name dev build must keep its symbols and DWARF" >&2
+                exit 1
+              fi
+
+              for f in "/tmp/$name-runtime.txt" "/tmp/$name-dev.txt"; do
+                head -n 1 "$f" | grep -qF ": go1.26.12"
+                build_setting "$f" CGO_ENABLED=0
+                if [ "false" = "true" ]; then
+                  awk '$1=="build" && index($2, "GOFIPS140=v1.0.0-")==1 {found=1} END {exit !found}' "$f"
+                elif grep 'GOFIPS140=' "$f"; then
+                  echo "GOFIPS140 must only be set on the FIPS build" >&2
+                  exit 1
+                fi
+              done
+
+              awk '$1=="dep"{print $2, $3}' "/tmp/$name-runtime.txt" | sort > "/tmp/$name-runtime-mods.txt"
+              awk '$1=="dep"{print $2, $3}' "/tmp/$name-dev.txt" | sort > "/tmp/$name-dev-mods.txt"
+              test -s "/tmp/$name-runtime-mods.txt"
+              diff "/tmp/$name-runtime-mods.txt" "/tmp/$name-dev-mods.txt"
+            done
+
+            awk '$1=="path" && $2=="github.com/langgenius/dify-plugin-daemon/cmd/server" {found=1} END {exit !found}' /tmp/dify-plugin-daemon-runtime.txt
+            awk '$1=="path" && $2=="github.com/langgenius/dify-plugin-daemon/cmd/commandline" {found=1} END {exit !found}' /tmp/dify-plugin-runtime.txt
+            for f in /tmp/dify-plugin-daemon-runtime.txt /tmp/dify-plugin-daemon-dev.txt; do
+              ldflag_words "$f" | grep -x -- 'github.com/langgenius/dify-plugin-daemon/pkg/manifest.VersionX=0.6.20' > /dev/null
+              ldflag_words "$f" | grep -E -x -- 'github.com/langgenius/dify-plugin-daemon/pkg/manifest.BuildTimeX=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}\+0000' > /dev/null
+            done
+            for f in /tmp/dify-plugin-runtime.txt /tmp/dify-plugin-dev.txt; do
+              ldflag_words "$f" | grep -x -- 'main.VersionX=0.6.20' > /dev/null
+            done
+            for b in "$bindir"/*; do
+              grep -aqF '0.6.20' "$b"
+              if grep -aqE -- '-----BEGIN (RSA |EC )?PRIVATE KEY-----' "$b"; then
+                echo "$b must not embed a private key" >&2
+                exit 1
+              fi
+              go tool nm "$b" | awk '$3=="time/tzdata.loadFromEmbeddedTZData" {found=1} END {exit !found}'
+            done
+
+            go tool nm "$bindir/dify-plugin-daemon-dev" > /tmp/dev-nm.txt
+            awk '$3=="main.main" {found=1} END {exit !found}' /tmp/dev-nm.txt
+            if [ "false" = "true" ]; then
+              grep -qF 'crypto/internal/fips140/v1.0.0' /tmp/dev-nm.txt
+            elif grep -qF 'crypto/internal/fips140/v1.0.0' /tmp/dev-nm.txt; then
+              echo "the plain build must not link the FIPS module" >&2
+              exit 1
+            fi
+        - name: stage licenses
+          runs: |
+            set -eux -o pipefail
+
+            src=/go/src/github.com/langgenius/dify-plugin-daemon
+            bindir=${target.dir}/usr/bin
+            lic=${target.dir}/usr/share/licenses/langgenius-dify-plugin-daemon-0
+            devlic=${target.dir}/usr/share/licenses/langgenius-dify-plugin-daemon-0-dev
+            modcache=$(go env GOMODCACHE)
+            goroot=$(go env GOROOT)
+
+            notice_files() {
+              find "$1" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \
+                -o -iname 'NOTICE*' -o -iname 'PATENTS*' -o -iname 'AUTHORS*' \)
+            }
+            root_license() {
+              find "$1" -maxdepth 1 -type f ! -name '*.go' \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' \) | sort | head -n 1
+            }
+
+            test -s "$src/LICENSE"
+            grep -q 'Apache License' "$src/LICENSE"
+            test "$(go env GOVERSION)" = "go1.26.12"
+            grep -q 'Copyright 2009 The Go Authors' /go/src/go-license/LICENSE
+            grep -q 'Additional IP Rights Grant (Patents)' /go/src/go-license/PATENTS
+
+            { go version -m "$bindir/dify-plugin-daemon"; go version -m "$bindir/dify-plugin"; } \
+              | awk '$1=="dep"{print $2, $3}' | sort -u > /tmp/bin-mods.txt
+            CGO_ENABLED=0 go list -deps \
+              -f '{{if .Module}}{{if not .Module.Main}}{{.Dir}} {{.Module.Path}} {{.Module.Version}} {{.Module.Dir}}{{end}}{{end}}' \
+              ./cmd/server ./cmd/commandline | awk 'NF' | sort -u > /tmp/dep-pkgs.txt
+            awk '{print $2, $3}' /tmp/dep-pkgs.txt | sort -u > /tmp/dep-mods.txt
+            diff /tmp/bin-mods.txt /tmp/dep-mods.txt
+            awk '{print $2, $3, $4}' /tmp/dep-pkgs.txt | sort -u > /tmp/dep-mod-dirs.txt
+            test "$(wc -l < /tmp/dep-mod-dirs.txt)" -eq "$(wc -l < /tmp/bin-mods.txt)"
+
+            install -d "$lic/third_party/go"
+            install -m 0644 "$src/LICENSE" "$lic/LICENSE"
+            install -m 0644 /go/src/go-license/LICENSE /go/src/go-license/PATENTS "$lic/third_party/go/"
+
+            CGO_ENABLED=0 go list -deps -f '{{if .Standard}}{{.ImportPath}}{{end}}' ./cmd/server ./cmd/commandline \
+              | awk -F/ '$1=="vendor" && $2=="golang.org" && $3=="x" {print $4}' | sort -u > /tmp/std-vendor.txt
+            test -s /tmp/std-vendor.txt
+            while read -r mod; do
+              dest="$lic/third_party/go/vendor/golang.org/x/$mod"
+              install -d "$dest"
+              install -m 0644 "$goroot/src/vendor/golang.org/x/$mod/LICENSE" "$goroot/src/vendor/golang.org/x/$mod/PATENTS" "$dest/"
+            done < /tmp/std-vendor.txt
+
+            while read -r path version mdir; do
+              test -d "$mdir"
+              if [ -z "$(root_license "$mdir")" ]; then
+                echo "no root license for $path $version in $mdir" >&2
+                exit 1
+              fi
+            done < /tmp/dep-mod-dirs.txt
+
+            : > /tmp/notices.txt
+            while read -r dir path version mdir; do
+              case "$dir" in
+                "$mdir" | "$mdir"/*) ;;
+                *)
+                  echo "$dir is outside module root $mdir" >&2
+                  exit 1
+                  ;;
+              esac
+              d=$dir
+              while :; do
+                notice_files "$d" | awk -v p="$path" -v v="$version" -v m="$mdir" '{print p, v, m, substr($0, length(m) + 2)}' >> /tmp/notices.txt
+                [ "$d" = "$mdir" ] && break
+                d=$(dirname "$d")
+              done
+            done < /tmp/dep-pkgs.txt
+            sort -u /tmp/notices.txt > /tmp/notices-sorted.txt
+
+            while read -r path version mdir rel; do
+              dest="$lic/third_party/$path@$version/$(dirname "$rel")"
+              install -d "$dest"
+              install -m 0644 "$mdir/$rel" "$dest/"
+            done < /tmp/notices-sorted.txt
+
+            modules=$lic/third_party/MODULES.txt
+            sources=$lic/SOURCES
+            : > "$modules"
+            printf '%s\n' \
+              'Modules under the Mozilla Public License 2.0 compiled into dify-plugin-daemon or dify-plugin, all unmodified.' \
+              'Columns: module path, version, status, module source archive, go.sum hash.' \
+              '' > "$sources"
+            while read -r path version mdir; do
+              root=$(root_license "$mdir")
+              text=$(tr '[:upper:]' '[:lower:]' < "$root" | tr -s '[:space:]' ' ')
+              case "$text" in
+                *'endorse or promote'*) endorse=yes ;;
+                *) endorse=no ;;
+              esac
+              if grep -q 'Mozilla Public License' "$root"; then
+                family=MPL-2.0
+              elif grep -q 'Apache License' "$root"; then
+                family=Apache-2.0
+              elif grep -q 'Permission is hereby granted, free of charge' "$root"; then
+                family=MIT
+              elif grep -q 'Permission to use, copy, modify, and/or distribute' "$root"; then
+                family=ISC
+              elif grep -q 'Redistribution and use' "$root" && [ "$endorse" = yes ]; then
+                family=BSD-3-Clause
+              elif grep -q 'Redistribution and use' "$root"; then
+                family=BSD-2-Clause
+              else
+                family=other
+              fi
+              files=$(awk -v p="$path" -v v="$version" '$1==p && $2==v {print $4}' /tmp/notices-sorted.txt | paste -sd, -)
+              test -n "$files"
+              printf '%s\t%s\t%s\t%s\n' "$path" "$version" "$family" "$files" >> "$modules"
+              if [ "$family" = MPL-2.0 ]; then
+                escaped=$(printf '%s\n' "$path" | awk '{out=""; for (i = 1; i <= length($0); i++) {c = substr($0, i, 1); if (c ~ /[A-Z]/) out = out "!" tolower(c); else out = out c}; print out}')
+                h1=$(awk -v p="$path" -v v="$version" '$1==p && $2==v {print $3}' "$src/go.sum")
+                case "$h1" in h1:*=) ;; *)
+                  echo "no go.sum h1 for $path $version" >&2
+                  exit 1
+                  ;;
+                esac
+                test "$h1" = "$(cat "$modcache/cache/download/$escaped/@v/$version.ziphash")"
+                printf '%s\t%s\tunmodified\thttps://proxy.golang.org/%s/@v/%s.zip\t%s\n' "$path" "$version" "$escaped" "$version" "$h1" >> "$sources"
+              fi
+            done < /tmp/dep-mod-dirs.txt
+
+            awk -F '\t' '$3=="other"' "$modules" > /tmp/unclassified.txt
+            if [ -s /tmp/unclassified.txt ]; then
+              cat /tmp/unclassified.txt
+              echo "unclassified module licenses" >&2
+              exit 1
+            fi
+            test "$(wc -l < "$modules")" -eq "$(wc -l < /tmp/bin-mods.txt)"
+            grep -q 'unmodified' "$sources"
+            while read -r path version; do
+              test -d "$lic/third_party/$path@$version"
+            done < /tmp/bin-mods.txt
+
+            cp -a "$lic" "$devlic"
+        - name: stage sbom
+          runs: |
+            set -eux -o pipefail
+
+            sbom=/opt/docker/sbom/langgenius-dify-plugin-daemon
+            find "$sbom" -type f
+            grep -rqF '"pkg:golang/github.com/langgenius/dify-plugin-daemon@0.6.20"' "$sbom"
+            install -d "${target.dir}/opt/docker/sbom/langgenius-dify-plugin-daemon-0" "${target.dir}/opt/docker/sbom/langgenius-dify-plugin-daemon-0-dev"
+            cp -a "$sbom/." "${target.dir}/opt/docker/sbom/langgenius-dify-plugin-daemon-0/"
+            cp -a "$sbom/." "${target.dir}/opt/docker/sbom/langgenius-dify-plugin-daemon-0-dev/"
+        - uses: dhi/build-pkg:0
+          with:
+            apk:
+              depends:
+                - '!langgenius-dify-plugin-daemon-0-dev'
+                - '!langgenius-dify-plugin-daemon-0-fips'
+                - '!langgenius-dify-plugin-daemon-0-fips-dev'
+            commit: f27cfb06764446d0a73db8880711153555b477cf
+            conflicts:
+              - langgenius-dify-plugin-daemon-0-dev
+              - langgenius-dify-plugin-daemon-0-fips
+              - langgenius-dify-plugin-daemon-0-fips-dev
+            depends:
+              - ca-certificates-bundle
+            description: Dify Plugin Daemon, the server that installs and runs Dify plugins, and its dify-plugin CLI
+            files:
+              - usr/bin/dify-plugin-daemon
+              - usr/bin/dify-plugin
+              - usr/share/licenses/langgenius-dify-plugin-daemon-0
+              - opt/docker/sbom/langgenius-dify-plugin-daemon-0
+            license: Apache-2.0
+            name: langgenius-dify-plugin-daemon-0
+            rel: 0
+            subpackages:
+              - apk:
+                  depends:
+                    - '!langgenius-dify-plugin-daemon-0'
+                    - '!langgenius-dify-plugin-daemon-0-fips'
+                    - '!langgenius-dify-plugin-daemon-0-fips-dev'
+                conflicts:
+                  - langgenius-dify-plugin-daemon-0
+                  - langgenius-dify-plugin-daemon-0-fips
+                  - langgenius-dify-plugin-daemon-0-fips-dev
+                depends:
+                  - ca-certificates-bundle
+                description: Dify Plugin Daemon and dify-plugin debug builds with symbols and DWARF
+                files:
+                  - path: usr/bin/dify-plugin-daemon
+                    source: usr/bin/dify-plugin-daemon-dev
+                  - path: usr/bin/dify-plugin
+                    source: usr/bin/dify-plugin-dev
+                  - usr/share/licenses/langgenius-dify-plugin-daemon-0-dev
+                  - opt/docker/sbom/langgenius-dify-plugin-daemon-0-dev
+                name: langgenius-dify-plugin-daemon-0-dev
+            url: https://github.com/langgenius/dify-plugin-daemon
+            version: 0.6.20
+os-release:
+  name: Docker Hardened Images (Alpine)
+  id: alpine
+  version-id: "3.24"
+  pretty-name: Docker Hardened Images/Alpine Linux v3.24
+  home-url: https://docker.com/products/hardened-images/
+  bug-report-url: https://docker.com/support/
