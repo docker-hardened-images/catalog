@@ -3,8 +3,8 @@
 image: dhi.io/pkg-langfuse
 variant: runtime
 tags:
-  - 2.95.12-r22
-  - 2.95.12-r22-debian13
+  - 2.95.12-r23
+  - 2.95.12-r23-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -12,12 +12,12 @@ dates:
   release: "2024-01-30"
 vars:
   COMMIT_SHA: 565ff73591365394a24e047973c15e69d6ffca93
-  DHI_VERSION: 2.95.12-22
+  DHI_VERSION: 2.95.12-23
   NODEJS_VERSION: 24.24.0-1
   PACKAGE_NAME: langfuse-2
   PNPM_VERSION: 9.5.0
   PRISMA_VERSION: 5.22.0
-  REL: "22"
+  REL: "23"
   SEMVER_MAJOR_MINOR_VERSION: "2.95"
   SEMVER_MAJOR_VERSION: "2"
   SEMVER_VERSION: 2.95.12
@@ -138,9 +138,6 @@ contents:
                 "rollup@4":          "4.71.1",  // CVE-2026-27606 (HIGH)
                 "dd-trace":          "5.131.1", // CVE-2026-116693 (HIGH)
                 "kysely":            "0.28.17", // CVE-2026-32763, CVE-2026-33468, CVE-2026-44635 (HIGH)
-                // CVE-2026-59892 is fixed only in @opentelemetry/propagator-jaeger 2.9.0; keep upstream 1.26.0.
-                "js-yaml@3":         "3.15.2",  // CVE-2026-59869, CVE-2026-84375, GHSA-5p4m-2wfm-xmqj (HIGH)
-                "js-yaml@4":         "4.3.2",   // CVE-2026-59869, CVE-2026-84375, GHSA-5p4m-2wfm-xmqj (HIGH)
                 "vite@5":            "5.4.21",
               });
               fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
@@ -183,6 +180,42 @@ contents:
             '
             pnpm install --lockfile-only --ignore-scripts
             pnpm install --frozen-lockfile --ignore-scripts
+        - name: pin webpack peer (v2)
+          work-dir: ${source.dir}/langfuse/out
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            webpack_version=$(jq -er '.[0].version' "${source.dir}/patch/pnpm-webpack-bumps-v2.json")
+            jq --arg version "$webpack_version" \
+              '.devDependencies = (.devDependencies // {}) | .devDependencies.webpack = $version' \
+              package.json > package.json.tmp
+            mv package.json.tmp package.json
+            pnpm install --no-frozen-lockfile --ignore-scripts
+        - name: bump webpack (v2)
+          uses: pnpm/bump@v1
+          privileged: true
+          with:
+            bumps: ${source.dir}/patch/pnpm-webpack-bumps-v2.json
+            override-location: package.json
+            pnpm-root: ${source.dir}/langfuse/out
+        - name: verify webpack after frozen reinstall (v2)
+          work-dir: ${source.dir}/langfuse/out
+          privileged: true
+          runs: |
+            set -eux -o pipefail
+
+            export PATH="$(npm config get prefix)/bin:${PATH}"
+            webpack_version=$(jq -er '.[0].version' "${source.dir}/patch/pnpm-webpack-bumps-v2.json")
+            pnpm install --lockfile-only --ignore-scripts
+            rm -rf node_modules
+            pnpm install --frozen-lockfile --ignore-scripts
+            found=0
+            for manifest in node_modules/.pnpm/webpack@*/node_modules/webpack/package.json; do
+              found=1
+              jq -e --arg version "$webpack_version" '.version == $version' "$manifest" > /dev/null
+            done
+            test "$found" = 1
         - name: build and stage web (v2), after dependency bump
           work-dir: ${source.dir}/langfuse/out
           privileged: true
@@ -306,7 +339,7 @@ contents:
           with:
             changelog:
               - Update bundled JavaScript dependencies and preserve BullMQ scheduling with cron-parser 5.
-            version: 2.95.12-22
+            version: 2.95.12-23
         - uses: dpkg/build@v1
           work-dir: ${source.dir}/langfuse-pkg
           with:
@@ -338,6 +371,11 @@ contents:
           uid: 0
           gid: 0
           source: package/main/langfuse/patch/pnpm-advisory-bumps-v2.json
+        - type: file
+          path: ${source.dir}/patch/pnpm-webpack-bumps-v2.json
+          uid: 0
+          gid: 0
+          source: package/main/langfuse/patch/pnpm-webpack-bumps-v2.json
         - type: file
           path: ${source.dir}/patch/cron-parser@5.10.1.patch
           uid: 0
