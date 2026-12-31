@@ -257,13 +257,18 @@ while IFS= read -r activate; do
     rm "${activate}"
 done < /tmp/activates
 
-ui="${SITE}/prefect/server/ui/index.html"
-test -f "${ui}"
-grep -q 'Prefect Server' "${ui}"
-if [ "${PACKAGE_LINE}" = "3" ]; then
-    test -f "${SITE}/prefect/server/ui-v2/index.html"
-    grep -q 'Prefect Server' "${SITE}/prefect/server/ui-v2/index.html"
-fi
+# Prefect 3.10 removed the legacy UI; older releases still need their original bundles.
+case "${VERSION}" in
+    2.*) ui_bundles=(ui) ;;
+    3.[0-9].*) ui_bundles=(ui ui-v2) ;;
+    3.*) ui_bundles=(ui-v2) ;;
+    *) echo "unexpected Prefect version: ${VERSION}" >&2; exit 1 ;;
+esac
+for bundle in "${ui_bundles[@]}"; do
+    ui="${SITE}/prefect/server/${bundle}/index.html"
+    test -f "${ui}"
+    grep -q 'Prefect Server' "${ui}"
+done
 
 got=$("${VENV}/bin/python" -c 'import prefect; print(prefect.__version__)')
 test "${got}" = "${VERSION}"
