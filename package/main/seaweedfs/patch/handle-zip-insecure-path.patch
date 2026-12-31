@@ -1,18 +1,25 @@
-Subject: Continue processing zip readers with rejected member names
+Subject: Handle ZIP reader path warnings in extraction and directory tests
 
-Origin: DHI-internal (Go 1.26 compatibility)
-Description: Treat zip.ErrInsecurePath as a per-member warning because SanitizeZipMemberName independently rejects non-local names before opening archive members.
-Base-Tree: git https://github.com/seaweedfs/seaweedfs.git b65832bdc9bbbcf3682465b1be598627ac386206
-Verify: cmd `go test ./weed/server -run '^TestExtractZipArchivePut$'` expect "ok"
-Forwarded: no (the 4.49 release and current upstream branch still reject the complete archive under Go 1.26)
-Drop-When: upstream >= 4.50 (once extractZipArchive handles zip.ErrInsecurePath)
+Origin: DHI-internal (Go 1.26 and later compatibility)
+Description: Check member names individually with SanitizeZipMemberName in the extractor and the directory comparison test. Keep all other ZIP reader errors fatal.
+Base-Tree: git https://github.com/seaweedfs/seaweedfs.git 5bf9deb9ada88f2914da752299aea04c8de224f6
+Verify: cmd `GODEBUG=zipinsecurepath=0 go test ./weed/filer ./weed/server -run '^(TestZipDirectoryMatchesArchiveZip|TestExtractZipArchivePut)$'` expect "ok"
+Forwarded: no (downstream Go toolchain compatibility)
+Drop-When: upstream >= 4.60 (once both extraction and the comparison test work with ZIP path validation enabled)
 
-Go 1.26 enables archive path validation by default and returns a usable zip reader together with zip.ErrInsecurePath. Continuing with that reader lets the existing sanitizer reject only unsafe members while preserving valid files from the same archive.
+Go returns a usable reader together with zip.ErrInsecurePath. Retaining that reader lets the extractor filter member names and lets the directory test compare the full filtered member list without changing its assertions.
 
 --- a/weed/server/filer_server_handlers_extract.go
 +++ b/weed/server/filer_server_handlers_extract.go
-@@ -74,2 +74,2 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
+@@ -85,2 +85,2 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 -	zr, err := zip.NewReader(ra, size)
 -	if err != nil {
 +	zr, err := zip.NewReader(ra, size)
++	if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
+--- a/weed/filer/archive_index_test.go
++++ b/weed/filer/archive_index_test.go
+@@ -249,2 +249,2 @@ func checkZipDirectory(t *testing.T, name string, archive []byte) {
+-	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+-	if err != nil {
++	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
 +	if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
