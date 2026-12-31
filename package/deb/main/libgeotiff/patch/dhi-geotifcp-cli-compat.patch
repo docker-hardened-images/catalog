@@ -1,0 +1,314 @@
+Subject: Preserve geotifcp world-file import, 8-to-4-bit conversion, and multi-page output
+Origin: DHI-internal (Debian 1.7.4 CLI compatibility)
+Base-Tree: debian libgeotiff 1.7.4-1
+Requires: dhi-cve-2026-138214-tiff-tools-xtiff-output.patch
+Verify: cmd `make check` expect "multi-page copy: two directories with distinct pixels"
+Forwarded: no (compatibility for the Debian 1.7.4 interface)
+Drop-When: debian libgeotiff >= 1.7.5 (reassess the CLI contract when adopting the new upstream release)
+
+Expose the existing world-file handler and retain low-nibble truncation with
+checked scanline sizes. The conversion does not call the general copy paths.
+Write each output directory after a successful copy, before advancing the input.
+
+--- a/bin/geotifcp.c
++++ b/bin/geotifcp.c
+@@ -88,6 +88,7 @@
+ static int outtiled = -1;
+ static uint32_t tilewidth;
+ static uint32_t tilelength;
++static bool convert_8_to_4;
+ 
+ static uint16_t config;
+ static uint16_t compression;
+@@ -513,12 +514,15 @@
+ 
+     *mp++ = 'w';
+     *mp = '\0';
+-    while ((c = getopt(argc, argv, "m:,:b:c:f:l:o:p:r:w:g:4:v:aistBLMC8xh")) != -1)
++    while ((c = getopt(argc, argv, "m:,:b:c:e:f:l:o:p:r:w:g:4:v:adistBLMC8xh")) != -1)
+     {
+         switch (c)
+         {
+             case 'e':
+                 worldfile = optarg;
++                break;
++            case 'd':
++                convert_8_to_4 = true;
+                 break;
+             case 'g':		/* GeoTIFF metadata file */
+                 geofile = optarg;
+@@ -739,7 +743,7 @@
+             tilewidth = deftilewidth;
+             tilelength = deftilelength;
+             g3opts = defg3opts;
+-            if (!tiffcp(in, out))
++            if (!tiffcp(in, out) || !TIFFWriteDirectory(out))
+             {
+                 TIFFClose(in);
+                 AbandonOutput(out, argv[argc - 1], outremovable);
+@@ -1219,6 +1223,7 @@
+ 	" -g file	install GeoTIFF metadata from <file>\n"
+     " -4 proj4_str	install GeoTIFF metadata from proj4 string\n"
+     " -e file	install positioning info from ESRI Worldfile <file>\n"
++    " -d              truncate 8-bit grayscale or palette samples to 4 bits (strips only)\n"
+     " -v v:k:m      force the GeoTIFF version numbers (v=version, k=key_major, m=minor_rev)\n"
+     " -a              append to output instead of overwriting\n"
+     " -o offset       set initial directory offset\n"
+@@ -1655,6 +1660,53 @@
+     return FALSE;
+ }
+ 
++static int copy8To4(TIFF *in, TIFF *out, uint32_t width, uint32_t length)
++{
++    const uint64_t packed_size = width / 2 + width % 2;
++    const tmsize_t in_size = TIFFScanlineSize(in);
++    const tmsize_t out_size = TIFFScanlineSize(out);
++    uint8_t *src, *dst;
++    int ok = FALSE;
++
++    if (in_size <= 0 || out_size <= 0 || (uint64_t)in_size != width ||
++        (uint64_t)out_size != packed_size)
++    {
++        TIFFError(TIFFFileName(in), "Invalid scanline size for -d");
++        return FALSE;
++    }
++
++    src = limitMalloc(in_size);
++    dst = limitMalloc(out_size);
++    if (!src || !dst)
++        goto done;
++
++    for (uint32_t row = 0; row < length; ++row)
++    {
++        if (TIFFReadScanline(in, src, row, 0) < 0)
++        {
++            if (!ignore)
++                goto done;
++            memset(src, 0, in_size);
++        }
++
++        for (uint32_t x = 0; x < width; ++x)
++        {
++            const uint8_t sample = src[x] & 0x0f;
++            if (x % 2 == 0)
++                dst[x / 2] = sample << 4;
++            else
++                dst[x / 2] |= sample;
++        }
++        if (TIFFWriteScanline(out, dst, row, 0) < 0)
++            goto done;
++    }
++    ok = TRUE;
++done:
++    _TIFFfree(src);
++    _TIFFfree(dst);
++    return ok;
++}
++
+ /* PODD */
+ 
+ static int tiffcp(TIFF *in, TIFF *out)
+@@ -1668,7 +1720,35 @@
+ 
+     CopyField(TIFFTAG_IMAGEWIDTH, width);
+     CopyField(TIFFTAG_IMAGELENGTH, length);
+-    CopyField(TIFFTAG_BITSPERSAMPLE, bitspersample);
++    if (convert_8_to_4)
++    {
++        uint16_t sampleformat, planar;
++
++        TIFFGetFieldDefaulted(in, TIFFTAG_BITSPERSAMPLE, &bitspersample);
++        TIFFGetFieldDefaulted(in, TIFFTAG_SAMPLESPERPIXEL, &samplesperpixel);
++        TIFFGetFieldDefaulted(in, TIFFTAG_SAMPLEFORMAT, &sampleformat);
++        TIFFGetFieldDefaulted(in, TIFFTAG_PLANARCONFIG, &planar);
++        TIFFGetFieldDefaulted(in, TIFFTAG_PHOTOMETRIC, &input_photometric);
++        if (bitspersample != 8 || samplesperpixel != 1 ||
++            sampleformat != SAMPLEFORMAT_UINT || planar != PLANARCONFIG_CONTIG ||
++            (input_photometric != PHOTOMETRIC_MINISBLACK &&
++             input_photometric != PHOTOMETRIC_MINISWHITE &&
++             input_photometric != PHOTOMETRIC_PALETTE) ||
++            TIFFIsTiled(in) || outtiled == 1 || bias ||
++            (config != (uint16_t)-1 && config != PLANARCONFIG_CONTIG))
++        {
++            TIFFError(TIFFFileName(in),
++                      "-d requires single-sample, unsigned 8-bit grayscale or "
++                      "palette input and contiguous strips, without bias");
++            return FALSE;
++        }
++        if (TIFFSetField(out, TIFFTAG_BITSPERSAMPLE, 4) != 1)
++            return FALSE;
++    }
++    else
++    {
++        CopyField(TIFFTAG_BITSPERSAMPLE, bitspersample);
++    }
+     CopyField(TIFFTAG_SAMPLESPERPIXEL, samplesperpixel);
+     /* TransferFunction, copied below, needs ExtraSamples to know whether
+      * one or three curves are expected. */
+@@ -1859,7 +1939,7 @@
+     {
+         CopyField(TIFFTAG_PLANARCONFIG, config);
+     }
+-    if (samplesperpixel <= 4)
++    if (!convert_8_to_4 && samplesperpixel <= 4)
+     {
+         CopyTag(TIFFTAG_TRANSFERFUNCTION, 4, TIFF_SHORT);
+     }
+@@ -1930,11 +2010,12 @@
+             {
+                 TIFFSetField(out, TIFFTAG_PREDICTOR, predictor);
+             }
+-            else if (input_compression == COMPRESSION_LZW ||
+-                     input_compression == COMPRESSION_ADOBE_DEFLATE ||
+-                     input_compression == COMPRESSION_DEFLATE ||
+-                     input_compression == COMPRESSION_LZMA ||
+-                     input_compression == COMPRESSION_ZSTD)
++            else if (!convert_8_to_4 &&
++                     (input_compression == COMPRESSION_LZW ||
++                      input_compression == COMPRESSION_ADOBE_DEFLATE ||
++                      input_compression == COMPRESSION_DEFLATE ||
++                      input_compression == COMPRESSION_LZMA ||
++                      input_compression == COMPRESSION_ZSTD))
+             {
+                 CopyField(TIFFTAG_PREDICTOR, predictor);
+             }
+@@ -2118,6 +2199,10 @@
+ 
+     for (p = tags; p < &tags[NTAGS]; p++)
+     {
++        if (convert_8_to_4 &&
++            (p->tag == TIFFTAG_MINSAMPLEVALUE || p->tag == TIFFTAG_MAXSAMPLEVALUE ||
++             p->tag == TIFFTAG_SMINSAMPLEVALUE || p->tag == TIFFTAG_SMAXSAMPLEVALUE))
++            continue;
+         CopyTag(p->tag, p->count, p->type);
+     }
+ 
+@@ -2128,6 +2213,9 @@
+ 
+     if( worldfile )
+         ApplyWorldFile( worldfile, out);
++
++    if (convert_8_to_4)
++        return copy8To4(in, out, width, length);
+ 
+     cf = pickCopyFunc(in, out, bitspersample, samplesperpixel);
+     return (cf ? (*cf)(in, out, length, width, samplesperpixel) : FALSE);
+--- a/test/Makefile.am
++++ b/test/Makefile.am
+@@ -7,6 +7,11 @@
+ # Test scripts
+ TESTLISTGEO = $(THIS_DIR)/testlistgeo
+ TESTGEOTIFCP = $(THIS_DIR)/testgeotifcp
++
++check_PROGRAMS = geotifcp_compat
++geotifcp_compat_SOURCES = geotifcp_compat.c
++geotifcp_compat_CPPFLAGS = -I$(top_srcdir)/libxtiff @TIFF_INC@
++geotifcp_compat_LDADD = ../libgeotiff.la
+ 
+ EXTRA_DIST = testlistgeo testlistgeo_out.dist \
+ 	     testgeotifcp testgeotifcp_out.dist \
+@@ -62,4 +67,14 @@
+ check-local:
+ 	$(TESTLISTGEO) $(LISTGEOEXE)
+ 	$(TESTGEOTIFCP) $(GEOTIFCPEXE) $(LISTGEOEXE)
++	set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
++	  ./geotifcp_compat create "$$tmp/in.tif"; \
++	  printf '%s\n' 2 0 0 -3 101 199 > "$$tmp/in.tfw"; \
++	  $(GEOTIFCPEXE) -e "$$tmp/in.tfw" "$$tmp/in.tif" "$$tmp/geo.tif"; \
++	  ./geotifcp_compat position "$$tmp/geo.tif"; \
++	  $(GEOTIFCPEXE) -d "$$tmp/in.tif" "$$tmp/4bit.tif"; \
++	  ./geotifcp_compat depth "$$tmp/4bit.tif"; \
++	  ./geotifcp_compat create-multipage "$$tmp/multipage.tif"; \
++	  $(GEOTIFCPEXE) "$$tmp/multipage.tif" "$$tmp/copied.tif"; \
++	  ./geotifcp_compat multipage "$$tmp/copied.tif"
+ 
+--- /dev/null
++++ b/test/geotifcp_compat.c
+@@ -0,0 +1,87 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "xtiffio.h"
++
++#define CHECK(expr)                                                         \
++    do {                                                                    \
++        if (!(expr)) {                                                      \
++            fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr);        \
++            exit(EXIT_FAILURE);                                             \
++        }                                                                   \
++    } while (0)
++
++int main(int argc, char **argv)
++{
++    TIFF *tif;
++    uint16_t bits, count;
++    uint32_t width, height;
++    double *values;
++    uint8_t input[2][2][3] = {
++        {{0x12, 0x3f, 0xa5}, {0x9e, 0xb0, 0x41}},
++        {{0x08, 0x10, 0x18}, {0xf0, 0xe0, 0xd0}},
++    };
++    const uint8_t expected[2][2] = {{0x2f, 0x50}, {0xe0, 0x10}};
++    const double scale[] = {2, 3, 0};
++    const double tiepoint[] = {0.5, 0.5, 0, 101, 199, 0};
++
++    CHECK(argc == 3);
++    if (strcmp(argv[1], "create") == 0 || strcmp(argv[1], "create-multipage") == 0) {
++        const unsigned pages = strcmp(argv[1], "create-multipage") == 0 ? 2 : 1;
++
++        CHECK((tif = XTIFFOpen(argv[2], "w")) != NULL);
++        for (unsigned page = 0; page < pages; ++page) {
++            CHECK(TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, 3));
++            CHECK(TIFFSetField(tif, TIFFTAG_IMAGELENGTH, 2));
++            CHECK(TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 8));
++            CHECK(TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1));
++            CHECK(TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG));
++            CHECK(TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK));
++            CHECK(TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 2));
++            for (uint32_t row = 0; row < 2; ++row)
++                CHECK(TIFFWriteScanline(tif, input[page][row], row, 0) == 1);
++            CHECK(TIFFWriteDirectory(tif) == 1);
++        }
++    } else {
++        CHECK((tif = XTIFFOpen(argv[2], "r")) != NULL);
++        if (strcmp(argv[1], "position") == 0) {
++            CHECK(TIFFGetField(tif, TIFFTAG_GEOPIXELSCALE, &count, &values));
++            CHECK(count == 3 && memcmp(values, scale, sizeof(scale)) == 0);
++            CHECK(TIFFGetField(tif, TIFFTAG_GEOTIEPOINTS, &count, &values));
++            CHECK(count == 6 && memcmp(values, tiepoint, sizeof(tiepoint)) == 0);
++            puts("world file: pixel scale (2, 3, 0), tiepoint (0.5, 0.5, 0, 101, 199, 0)");
++        } else if (strcmp(argv[1], "multipage") == 0) {
++            CHECK(TIFFNumberOfDirectories(tif) == 2);
++            for (unsigned page = 0; page < 2; ++page) {
++                uint8_t pixels[3];
++
++                CHECK(TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &width) && width == 3);
++                CHECK(TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &height) && height == 2);
++                CHECK(TIFFScanlineSize(tif) == sizeof(pixels));
++                for (uint32_t row = 0; row < height; ++row) {
++                    CHECK(TIFFReadScanline(tif, pixels, row, 0) == 1);
++                    CHECK(memcmp(pixels, input[page][row], sizeof(pixels)) == 0);
++                }
++                if (page == 0)
++                    CHECK(TIFFReadDirectory(tif) == 1);
++            }
++            puts("multi-page copy: two directories with distinct pixels");
++        } else {
++            uint8_t packed[2];
++
++            CHECK(strcmp(argv[1], "depth") == 0);
++            CHECK(TIFFGetField(tif, TIFFTAG_BITSPERSAMPLE, &bits) && bits == 4);
++            CHECK(TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &width) && width == 3);
++            CHECK(TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &height) && height == 2);
++            CHECK(TIFFScanlineSize(tif) == sizeof(packed));
++            for (uint32_t row = 0; row < height; ++row) {
++                CHECK(TIFFReadScanline(tif, packed, row, 0) == 1);
++                CHECK(memcmp(packed, expected[row], sizeof(packed)) == 0);
++            }
++            puts("conversion: BitsPerSample=4, both odd-width rows match");
++        }
++    }
++    XTIFFClose(tif);
++    return EXIT_SUCCESS;
++}
