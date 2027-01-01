@@ -4,9 +4,9 @@ image: dhi.io/pkg-gitlab-exporter
 variant: runtime
 tags:
   - 16.10.0
-  - 16.10.0-r81
+  - 16.10.0-r82
   - 16.10.0-debian13
-  - 16.10.0-r81-debian13
+  - 16.10.0-r82-debian13
 platforms:
   - linux/amd64
   - linux/arm64
@@ -14,7 +14,7 @@ dates:
   release: "2025-07-30"
 vars:
   COMMIT_SHA: 097af4de40aeac4003f4163116bb1a016cf5bac2
-  REL: "81"
+  REL: "82"
   RUBY_MAJOR_MINOR_VERSION: "3.3"
   RUBY_VERSION: 3.3.14-28
   SEMVER_MAJOR_MINOR_VERSION: "16.10"
@@ -37,6 +37,7 @@ contents:
           - ca-certificates
           - coreutils
           - findutils
+          - grep
           - sed
           - git
           - patch
@@ -112,6 +113,17 @@ contents:
             options: -p1
             patches:
               - ${source.dir}/patch/dhi-sidekiq7-redis-client.patch
+        - name: pin puma to the patched 8.0 line
+          runs: |
+            set -eux -o pipefail
+
+            if ! grep -Fq 'add_runtime_dependency "puma", "8.0.2"' gitlab-exporter.gemspec; then
+              echo 'upstream gemspec no longer pins Puma 8.0.2; review the Puma override' >&2
+              exit 1
+            fi
+
+            sed -i 's/add_runtime_dependency "puma", "8.0.2"/add_runtime_dependency "puma", "8.0.6"/' gitlab-exporter.gemspec
+            grep -Fq 'add_runtime_dependency "puma", "8.0.6"' gitlab-exporter.gemspec
         - name: bump vulnerable gems in the lock
           privileged: true
           runs: |
@@ -120,10 +132,16 @@ contents:
             bundle config set --local path vendor/bundle
             bundle config set --local without 'development test'
             bundle config set --local force_ruby_platform true
-            bundle lock --update sidekiq sinatra rack json --conservative
+            bundle lock --update sidekiq sinatra rack json puma --conservative
 
             if grep -Eq '^    rack \(([0-2]\.|3\.[01]\.|3\.2\.[0-8]\))' Gemfile.lock; then
               echo 'Gemfile.lock still resolves rack below 3.2.9' >&2
+              exit 1
+            fi
+
+            locked_puma=$(sed -n 's/^    puma (\(.*\))$/\1/p' Gemfile.lock)
+            if [ "$locked_puma" != '8.0.6' ]; then
+              echo "expected exactly Puma 8.0.6 in Gemfile.lock (found: '$locked_puma'); review the Puma override" >&2
               exit 1
             fi
         - name: install pinned gems
@@ -183,7 +201,7 @@ contents:
               - deb
             license: MIT
             name: gitlab-exporter
-            rel: 81
+            rel: 82
             url: https://gitlab.com/gitlab-org/ruby/gems/gitlab-exporter
             version: 16.10.0
       paths:
